@@ -3,6 +3,7 @@
 
 mod actions;
 mod app;
+mod audio;
 mod detect;
 mod events;
 mod fire;

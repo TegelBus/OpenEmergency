@@ -879,8 +879,11 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     {
                         return Ok(v);
                     }
-                    inst.settings.insert(name.clone(), argv);
-                    return Ok(Value::Void);
+                    if name.starts_with("Set") {
+                        inst.settings.insert(name.clone(), argv);
+                        return Ok(Value::Void);
+                    }
+                    // anything else is a free function (StrCompare, …)
                 }
                 if self.prog.objects.contains_key(name) {
                     // constructing a script object as a value is not supported

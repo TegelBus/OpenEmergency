@@ -504,6 +504,7 @@ pub struct Requests {
     pub execute: Vec<(String, i64, i64, i64)>,
     pub select: Vec<i64>,
     pub deselect: Vec<i64>,
+    pub sounds: Vec<crate::audio::SoundRequest>,
 }
 
 /// The world as scripts see it, for one call.
@@ -522,6 +523,19 @@ pub struct ScriptWorld<'a> {
     pub spawner: &'a mut dyn Spawner,
     pub next_id: &'a mut u32,
     pub hydrants: &'a [(u32, Vec3)],
+    pub dummies: &'a mut Vec<Dummy>,
+    pub next_sound: &'a mut i64,
+}
+
+/// An object made by a script (`Game::CreateObject`): not drawn, but it has
+/// a place, a value and actions. Mods hang their siren sounds on them.
+pub struct Dummy {
+    pub id: u32,
+    pub name: String,
+    pub position: Vec3,
+    pub script: crate::persons::ScriptState,
+    pub actions: crate::actions::ActionList,
+    pub commands: Vec<String>,
 }
 
 /// Map areas (virtual objects) get ids from here on.
@@ -540,6 +554,7 @@ enum Ent {
     Object,
     /// A virtual object (named area of the map).
     Virtual(usize),
+    Dummy(usize),
     Floor,
     None,
 }
@@ -578,6 +593,9 @@ impl ScriptWorld<'_> {
         if let Some(i) = self.persons.iter().position(|p| p.id == id) {
             return Ent::Person(i);
         }
+        if let Some(i) = self.dummies.iter().position(|d| d.id == id) {
+            return Ent::Dummy(i);
+        }
         if self.fires.object(id as i64).is_some() || self.hydrant(id as i64).is_some() {
             return Ent::Object;
         }
@@ -609,6 +627,11 @@ impl ScriptWorld<'_> {
         for p in self.persons.iter() {
             if hit(&p.name) {
                 out.push(Value::handle("Person", p.id as i64));
+            }
+        }
+        for d in self.dummies.iter() {
+            if hit(&d.name) {
+                out.push(Value::handle("GameObject", d.id as i64));
             }
         }
         if areas {
@@ -676,7 +699,7 @@ impl ScriptWorld<'_> {
             }
             Ent::Floor => "ACTOR_FLOOR",
             Ent::Virtual(_) => "ACTOR_VIRTUAL",
-            Ent::None => "ACTOR_OBJECT",
+            Ent::Dummy(_) | Ent::None => "ACTOR_OBJECT",
         };
         self.consts.get(t).unwrap_or(0)
     }
@@ -794,6 +817,7 @@ impl ScriptWorld<'_> {
                 .map(|o| o.center)
                 .or_else(|| self.hydrant(id)),
             Ent::Virtual(i) => Some(self.area_center(i)),
+            Ent::Dummy(i) => Some(self.dummies[i].position),
             Ent::Floor => Some(self.command_pos),
             Ent::None => None,
         }
@@ -803,6 +827,7 @@ impl ScriptWorld<'_> {
         match self.find(id) {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].actions),
             Ent::Person(i) => Some(&mut self.persons[i].actions),
+            Ent::Dummy(i) => Some(&mut self.dummies[i].actions),
             _ => None,
         }
     }
@@ -811,6 +836,7 @@ impl ScriptWorld<'_> {
         match self.find(id) {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].script),
             Ent::Person(i) => Some(&mut self.persons[i].script),
+            Ent::Dummy(i) => Some(&mut self.dummies[i].script),
             _ => None,
         }
     }
@@ -819,6 +845,7 @@ impl ScriptWorld<'_> {
         match self.find(id) {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].commands),
             Ent::Person(i) => Some(&mut self.persons[i].commands),
+            Ent::Dummy(i) => Some(&mut self.dummies[i].commands),
             _ => None,
         }
     }
@@ -1105,6 +1132,43 @@ impl Host for ScriptWorld<'_> {
                     ],
                 )
             }
+            ("Game", "CreateObject") => {
+                let id = *self.next_id;
+                *self.next_id += 1;
+                self.dummies.push(Dummy {
+                    id,
+                    name: args.get(1).map(|v| v.as_str()).unwrap_or_default(),
+                    position: self.command_pos,
+                    script: Default::default(),
+                    actions: Default::default(),
+                    commands: Vec::new(),
+                });
+                Value::handle("GameObject", id as i64)
+            }
+            ("Audio", "PlaySample") | ("Audio", "PlaySample3D") => {
+                *self.next_sound += 1;
+                let id = *self.next_sound;
+                let at = match args.get(1) {
+                    Some(Value::Vec3(p)) if name == "PlaySample3D" => {
+                        Some(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32))
+                    }
+                    _ => None,
+                };
+                self.requests.sounds.push(crate::audio::SoundRequest::Play {
+                    id,
+                    path: args.first().map(|v| v.as_str()).unwrap_or_default(),
+                    at,
+                    looped: at.is_some() && args.get(2).is_some_and(|v| v.truthy()),
+                });
+                Value::Int(id)
+            }
+            ("Audio", "StopSample") => {
+                let id = args.first().map_or(0, |v| v.as_int());
+                self.requests
+                    .sounds
+                    .push(crate::audio::SoundRequest::Stop(id));
+                Value::Void
+            }
             ("Audio", _) | ("Camera", _) | ("Input", _) | ("Process", _) => default_result(name),
             _ => {
                 self.warn(if scope.is_empty() {
@@ -1250,7 +1314,11 @@ impl Host for ScriptWorld<'_> {
                 let want = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let cur = self.actions(id).map(|a| a.current_name()).unwrap_or("");
                 return Ok(Value::Bool(
-                    !cur.is_empty() && cur.eq_ignore_ascii_case(&want),
+                    !cur.is_empty()
+                        && (cur.eq_ignore_ascii_case(&want)
+                            // a move starts with finding the way
+                            || (cur == "EActionMove"
+                                && want.eq_ignore_ascii_case("EActionFindPath"))),
                 ));
             }
             "HasAnyAction" => {
@@ -1369,6 +1437,19 @@ impl Host for ScriptWorld<'_> {
                     _ => String::new(),
                 };
                 return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
+            }
+            "AttachSound" => {
+                let s = args.first().map_or(0, |v| v.as_int());
+                self.requests
+                    .sounds
+                    .push(crate::audio::SoundRequest::Attach(s, id));
+                return Ok(Value::Void);
+            }
+            "SetPosition" if matches!(ent, Ent::Dummy(_)) => {
+                if let (Ent::Dummy(i), Some(Value::Vec3(p))) = (&ent, args.first()) {
+                    self.dummies[*i].position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                }
+                return Ok(Value::Void);
             }
             "IsDead" | "IsInjured" | "IsHidden" if matches!(ent, Ent::Person(_)) => {}
             "IsDead" | "IsInjured" | "IsContaminated" | "IsHidden" => {

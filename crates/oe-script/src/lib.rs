@@ -356,3 +356,49 @@ bool S() { return StrCompare("a", "a") == 0; }
         assert!(p.call_function("F", vec![], &mut host).is_err());
     }
 }
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+    struct H;
+    impl Host for H {
+        fn constant(&mut self, _n: &str) -> Option<Value> {
+            None
+        }
+        fn call_static(&mut self, s: &str, n: &str, a: &mut [Value]) -> Result<Value, String> {
+            assert_eq!((s, n), ("", "StrCompare"));
+            Ok(Value::Int((a[0].as_str() != a[1].as_str()) as i64))
+        }
+        fn call_method(&mut self, _t: &Value, n: &str, _a: &mut [Value]) -> Result<Value, String> {
+            Ok(Value::str(if n == "GetPrototypeFileName" {
+                "x.e4p"
+            } else {
+                ""
+            }))
+        }
+    }
+
+    #[test]
+    fn only_the_matching_branch_runs() {
+        let src = r#"
+const char PROTO_HW[] = "a.e4p";
+const char PROTO_X[] = "x.e4p";
+object T : CommandScript {
+  int Test() {
+    Vehicle v;
+    int id = 0;
+    if (StrCompare(v.GetPrototypeFileName(), PROTO_HW) == 0)
+        id = id + 100;
+
+    if (StrCompare(v.GetPrototypeFileName(), PROTO_X) == 0)
+        id = id + 1;
+    return id;
+  }
+};
+"#;
+        let p = Program::parse("t", src).unwrap();
+        let mut t = p.instantiate("T", &mut H).unwrap();
+        let v = p.call_method(&mut t, "Test", vec![], &mut H).unwrap();
+        assert_eq!(v.as_int(), 1);
+    }
+}

@@ -55,7 +55,8 @@ extinguishers, with the game's own flame and smoke effects.
 | Fire hoses on hydrants and pump vehicles, drawn on the ground | ✅ |
 | Car accidents: free the trapped driver with the shears | ✅ |
 | Passers-by and traffic from the map's own spawners and routes (base game and mods) | ✅ |
-| Units keep to the streets, on the right-hand lane | ✅ |
+| Units keep to the streets, on the right-hand lane, and drive around parked vehicles | ✅ |
+| Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |

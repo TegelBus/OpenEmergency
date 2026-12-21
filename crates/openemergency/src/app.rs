@@ -117,6 +117,11 @@ pub struct App {
     /// Patients brought to hospital.
     rescued: usize,
     street: street::Street,
+    audio: crate::audio::Audio,
+    dummies: Vec<script_host::Dummy>,
+    next_sound: i64,
+    /// Seconds until script-made objects act again.
+    dummy_wait: f32,
     /// Civilian prototypes of the game and mod, once looked up.
     civilians: Option<Vec<String>>,
     incident_rng: crate::particles::Rng,
@@ -230,6 +235,10 @@ impl App {
             test_look: None,
             rescued: 0,
             street: Default::default(),
+            audio: crate::audio::Audio::new(),
+            dummies: Vec::new(),
+            next_sound: 0,
+            dummy_wait: 0.0,
             civilians: None,
             incident_rng: crate::particles::Rng::new(
                 std::time::SystemTime::now()
@@ -271,6 +280,13 @@ impl App {
             read_only_settings: args.screenshot.is_some(),
             start_camera: args.camera,
         };
+
+        if let Some(v) = stored("volume").and_then(|v| v.parse::<f32>().ok()) {
+            app.audio.volume = v.clamp(0.0, 1.0);
+        }
+        if !args.classic && stored("modern_hud").as_deref() == Some("false") {
+            app.hud.modern = false;
+        }
 
         let game_dir = args
             .game
@@ -834,6 +850,11 @@ impl App {
             );
             ui.checkbox(&mut fog, "Distance fog");
             ui.checkbox(&mut shadows, "Shadows");
+            ui.add(
+                egui::Slider::new(&mut self.audio.volume, 0.0..=1.0)
+                    .show_value(false)
+                    .text("Sound"),
+            );
             ui.checkbox(&mut self.hud.modern, "Modern HUD")
                 .on_hover_text(
                     "The game's HUD layout in a clean modern look. Off = the original look.",
@@ -996,6 +1017,8 @@ impl App {
             None => Default::default(),
         };
         self.hud.money = self.street.params.budget;
+        self.dummies.clear();
+        self.audio.load(&vfs);
         self.next_incident = self.street.params.first_wait;
         println!(
             "{} objects can burn ({} fire points)",
@@ -1174,6 +1197,7 @@ impl App {
             start += back * (asset.size.x * 0.5 + 60.0);
         }
         self.hud.money -= unit.price.unwrap_or(0) as i64;
+        self.radio_call("Spawn");
         let mut v = Vehicle::new(
             self.next_id,
             &unit.name,
@@ -1392,6 +1416,8 @@ impl App {
                 spawner: &mut spawner,
                 next_id: &mut self.next_id,
                 hydrants: &self.street.hydrants,
+                dummies: &mut self.dummies,
+                next_sound: &mut self.next_sound,
                 vehicles: &mut self.vehicles,
                 persons: &mut self.persons,
                 world: &world,
@@ -1414,6 +1440,11 @@ impl App {
     fn handle_requests(&mut self, requests: Requests, command_pos: Vec3, depth: u32) {
         for m in requests.messages {
             self.toast(m);
+        }
+        if let Some(vfs) = self.vfs.clone() {
+            for s in requests.sounds {
+                self.audio.request(&vfs, s);
+            }
         }
         for h in requests.help {
             self.help_text = Some((h, 14.0));
@@ -2176,6 +2207,7 @@ impl App {
         units::overtake(&mut self.vehicles, &world.nav, dt);
         self.update_street(dt);
         self.check_hoses();
+        self.run_dummies(dt);
         self.update_health(dt);
         self.run_actions(dt);
         let mut boarded = Vec::new();
@@ -2498,6 +2530,85 @@ impl App {
         }
     }
 
+    /// Objects scripts made: they carry out their own commands (a mod's
+    /// siren follows its vehicle this way).
+    fn run_dummies(&mut self, dt: f32) {
+        self.dummy_wait -= dt;
+        if self.dummies.is_empty() || self.dummy_wait > 0.0 {
+            return;
+        }
+        self.dummy_wait = 0.2;
+        let mut execute = Vec::new();
+        self.dummies.retain_mut(|d| {
+            while let Some(a) = d.actions.queue.pop_front() {
+                match a {
+                    Action::DeleteOwner => return false,
+                    Action::ExecuteCommand(cmd, target, child) => {
+                        execute.push((cmd, d.id as i64, target, child))
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+        for (cmd, caller, target, child) in execute {
+            self.with_scripts(Vec3::ZERO, |c, w| {
+                c.push_actions(&cmd, caller, target, child, w)
+            });
+        }
+    }
+
+    /// The crew answers an order over the radio.
+    fn radio_call(&mut self, command: &str) {
+        if let Some(vfs) = self.vfs.clone() {
+            let r = self.incident_rng.next_u32();
+            self.audio.call(&vfs, command, r);
+        }
+    }
+
+    /// Keep the sound in step with what is on screen.
+    fn update_audio(&mut self, dt: f32, paused: bool) {
+        let (Some(vfs), Some(world)) = (self.vfs.clone(), self.world.clone()) else {
+            return;
+        };
+        let target = self.camera.target;
+        let here = V2::new(target.x, target.y);
+        let files: Vec<String> = world
+            .map
+            .sounds
+            .iter()
+            .filter(|z| crate::audio::inside(&z.points, here))
+            .map(|z| z.file.clone())
+            .collect();
+        self.audio.zones(&vfs, &files);
+        // mods with their own siren scripts play them themselves
+        let scripted = self
+            .commands
+            .as_ref()
+            .is_some_and(|c| c.get("VCmdSiren").is_some());
+        if !scripted {
+            let on: Vec<(u32, String)> = self
+                .vehicles
+                .iter()
+                .filter(|v| v.selectable && v.blue_lights && v.is_moving())
+                .map(|v| (v.id, v.asset.prototype.clone()))
+                .collect();
+            self.audio.sirens(&vfs, &on);
+        }
+        // the ear hangs between the camera and what it looks at
+        let ear = target.lerp(self.camera.eye(), 0.5);
+        let (vehicles, persons, dummies) = (&self.vehicles, &self.persons, &self.dummies);
+        self.audio.update(dt, ear, paused, |id| {
+            let id = id as u32;
+            vehicles
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.center())
+                .or_else(|| dummies.iter().find(|d| d.id == id).map(|d| d.position))
+                .or_else(|| persons.iter().find(|p| p.id == id).map(|p| p.center()))
+        });
+    }
+
     fn update_health(&mut self, dt: f32) {
         let mut died = false;
         for p in &mut self.persons {
@@ -2695,6 +2806,8 @@ impl App {
             }
             self.handle_clicks(ui, &response, rect, aspect, &world);
         }
+        let dt = ui.input(|i| i.stable_dt.min(0.1));
+        self.update_audio(dt, self.paused || self.paused_by_speed);
 
         let renderer = self.world_renderer.clone();
         let camera = self.camera;
@@ -2884,6 +2997,7 @@ impl App {
             let ok = self.run_command(&name, Some(target), pos)
                 || (target != FLOOR_ID && self.run_command(&name, Some(FLOOR_ID), pos));
             if ok {
+                self.radio_call(&name);
                 if let Some(g) = ground {
                     self.order_marker = Some((g, 0.0));
                 }
@@ -2945,6 +3059,7 @@ impl App {
                 let target = self.pick_actor(origin, dir).map(|id| id as i64);
                 let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
                 if self.default_command(target.unwrap_or(FLOOR_ID), pos) {
+                    self.radio_call("MoveTo");
                     if let Some(g) = ground {
                         self.order_marker = Some((g, 0.0));
                     }
@@ -3799,6 +3914,9 @@ impl eframe::App for App {
                     }
                 }
             });
+        if self.screen != Screen::InGame {
+            self.audio.stop_all();
+        }
         self.handle_screenshot(&ctx);
     }
 
@@ -3809,6 +3927,8 @@ impl eframe::App for App {
         if let Some(g) = &self.game {
             storage.set_string("game_dir", g.root.display().to_string());
         }
+        storage.set_string("volume", self.audio.volume.to_string());
+        storage.set_string("modern_hud", self.hud.modern.to_string());
         storage.set_string("active_mod", self.active_mod.clone().unwrap_or_default());
     }
 

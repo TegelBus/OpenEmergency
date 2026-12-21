@@ -191,6 +191,9 @@ object records …
 * **Spawners**: `f32 interval, f32 variation, u8 1, u8 has_path, wstr0 route,
   6 bytes, f32 x, y, z, f32 radius, u32 count, count x (wstr0 prototype,
   f32 weight)`.
+* **Sound zones**: stored like streets (kind `0x101`, first byte after the
+  points is 1), with a `wstr0` file name (`Audio/Ambient`) where streets have
+  their widths.
 * **Decals** 🟡: road arrows, manhole covers and grass patches follow after
   the spawners and sounds; not read yet.
 * Coordinates are centimetres, Z up.

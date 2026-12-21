@@ -127,6 +127,15 @@ pub struct Map {
     pub paths: Vec<MapPath>,
     pub streets: Vec<Street>,
     pub spawners: Vec<Spawner>,
+    pub sounds: Vec<SoundZone>,
+}
+
+/// An area with its own background sound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundZone {
+    pub points: Vec<[f32; 3]>,
+    /// File name in `Audio/Ambient`.
+    pub file: String,
 }
 
 /// Where the game lets traffic and pedestrians appear.
@@ -282,9 +291,31 @@ impl Map {
                 Some(MapPath { name, points })
             })
             .collect();
-        let streets = find_lines(data, r.o, 0x101)
+        // sound zones are stored the same way as streets, with a file name
+        // where streets have their lane widths
+        let (sounds, streets): (Vec<_>, Vec<_>) = find_lines(data, r.o, 0x101)
             .into_iter()
-            .filter_map(|(at, points)| {
+            .map(|(at, points)| {
+                let file = wstr_at(data, at + 12 + points.len() * 12 + 28)
+                    .map(|w| w.0)
+                    .filter(|f| f.to_lowercase().ends_with(".wav"));
+                (at, points, file)
+            })
+            .partition(|z| z.2.is_some());
+        let sounds = sounds
+            .into_iter()
+            .filter_map(|(_, points, file)| {
+                Some(SoundZone {
+                    points,
+                    file: file?,
+                })
+            })
+            .collect();
+        let streets = streets
+            .into_iter()
+            // a street is an open line, this byte marks closed ones
+            .filter(|(at, points, _)| data.get(at + 12 + points.len() * 12) == Some(&0))
+            .filter_map(|(at, points, _)| {
                 // u32, bounding box, then one width per stretch
                 let o = at + 12 + points.len() * 12 + 4 + 24;
                 let n = points.len() - 1;
@@ -292,8 +323,8 @@ impl Map {
                     return None;
                 }
                 let lane_width = (0..n)
-                    .map(|k| Some(f32_at(data, o + 4 * k)).filter(|w| (10.0..2000.0).contains(w)))
-                    .map(|w| w.unwrap_or(153.0))
+                    .map(|k| Some(f32_at(data, o + 4 * k)).filter(|w| (60.0..2000.0).contains(w)))
+                    .map(|w| w.unwrap_or(120.0))
                     .collect();
                 Some(Street { points, lane_width })
             })
@@ -313,6 +344,7 @@ impl Map {
             paths,
             streets,
             spawners: find_spawners(data, r.o),
+            sounds,
         })
     }
 

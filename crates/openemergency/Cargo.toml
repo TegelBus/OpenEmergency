@@ -26,6 +26,9 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 glam = "0.30"
 rfd = "0.18"
+rodio = { version = "0.21", default-features = false, features = ["playback", "wav"] }
+# game sounds may be ADPCM; rodio itself has no switch for that
+symphonia = { version = "0.5", default-features = false, features = ["adpcm"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
