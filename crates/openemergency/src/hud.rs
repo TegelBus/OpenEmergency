@@ -380,7 +380,19 @@ pub fn draw(
         } else {
             img.normal.as_ref()
         };
+        // The game's pictures are padded to powers of two and drawn at their
+        // own size from the element's corner (a 102x27 button sits in a
+        // 128x32 texture). Only small fill textures (white4x4) are stretched.
+        let frame = screen;
+        let fit = |size: Vec2| {
+            if size.x + 0.5 >= rect.width() && size.y + 0.5 >= rect.height() {
+                Rect::from_min_size(screen.min, size * place.scale)
+            } else {
+                screen
+            }
+        };
         if let Some(pic) = &st.picture {
+            let screen = fit(pic.resolution_vec2());
             let tint = if st.disabled {
                 Color32::from_gray(110)
             } else if hovered || st.on {
@@ -396,20 +408,21 @@ pub fn draw(
             );
             if st.on {
                 painter.rect_stroke(
-                    screen.shrink(0.5),
+                    frame.shrink(0.5),
                     2.0,
                     egui::Stroke::new(2.0, Color32::from_rgb(255, 220, 90)),
                     egui::StrokeKind::Inside,
                 );
             } else if hovered {
                 painter.rect_stroke(
-                    screen.shrink(0.5),
+                    frame.shrink(0.5),
                     2.0,
                     egui::Stroke::new(1.0, Color32::from_rgb(200, 230, 255)),
                     egui::StrokeKind::Inside,
                 );
             }
-        } else if let Some((tex, _)) = path.and_then(|p| textures.get(&ctx, vfs, p)) {
+        } else if let Some((tex, size)) = path.and_then(|p| textures.get(&ctx, vfs, p)) {
+            let screen = fit(size);
             painter.image(
                 tex.id(),
                 screen,
