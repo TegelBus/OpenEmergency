@@ -46,6 +46,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Freeplay mission script (`fp_freeplay.script`, e.g. 112 Egmond's alarm groups) | ✅ |
 | Vehicles and persons placed on the map are real units (stations, dispatch) | ✅ |
 | Unit groups 1–6 | ✅ |
+| The original HUD from the game's own layout files (navigator, info bar, radar) — a mod's changed HUD files are used too | ✅ |
 | Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 
@@ -71,6 +72,11 @@ command-line tool.
 | Crew out | U (vehicle selected) |
 | Select more persons | Shift + click |
 | Unit groups | 1–6 or the group buttons; Ctrl+1–6 / Ctrl+click stores the selection |
+| Order vehicles | the department buttons on the left of the bar, then a vehicle, then the map (mouse wheel: more pages) |
+| Game speed | pause, 1×, 2×, 4× buttons in the bar |
+| Passengers | click a seat in the info bar to let that person out |
+| Radar | click/drag: look there · right-click: send the selection · camera 1–3: click to go, right-click or Ctrl+click to store · filters for fires, injured, persons, vehicles |
+| Fold a part of the HUD away | the arrow tab at its top |
 | Jump to the last incident | Space |
 | Menu / cancel | Esc |
 

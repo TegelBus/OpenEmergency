@@ -5,6 +5,7 @@ mod actions;
 mod app;
 mod detect;
 mod fire;
+mod hud;
 mod particles;
 mod persons;
 mod post;

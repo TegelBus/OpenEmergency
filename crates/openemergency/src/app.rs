@@ -15,6 +15,9 @@ use oe_assets::{
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
 use std::collections::HashMap;
 
+#[path = "hud_game.rs"]
+mod hud_game;
+
 use crate::actions::Action;
 use crate::persons::{self, Person, Task};
 use crate::script_host::{self, Commands, Constants, LoadHost, Requests, ScriptWorld, FLOOR_ID};
@@ -115,6 +118,12 @@ pub struct App {
     help_text: Option<(String, f32)>,
     /// The freeplay mission script (`Scripts/Game/Mission/fp_freeplay.script`).
     mission: Option<oe_script::Program>,
+    /// The original HUD and its state.
+    hud: hud_game::HudState,
+    /// 1, 2 or 3 (the speed buttons).
+    game_speed: u8,
+    /// The pause speed button (the game stops, the menu stays closed).
+    paused_by_speed: bool,
     /// Index into `catalog` of the unit being ordered (waiting for a click).
     placing: Option<usize>,
     next_id: u32,
@@ -207,6 +216,9 @@ impl App {
             groups: Default::default(),
             help_text: None,
             mission: None,
+            hud: Default::default(),
+            game_speed: 1,
+            paused_by_speed: false,
             placing: None,
             next_id: 1,
             sim_time: 0.0,
@@ -944,6 +956,10 @@ impl App {
             self.fires.points.len()
         );
         self.next_incident = 45.0;
+        self.hud.money = 8_000_000;
+        self.hud.menu = None;
+        self.hud.layouts = None;
+        self.hud.textures.clear();
         self.spawn_map_actors();
         self.groups = Default::default();
         self.help_text = None;
@@ -1093,6 +1109,7 @@ impl App {
         {
             start += back * (asset.size.x * 0.5 + 60.0);
         }
+        self.hud.money -= unit.price.unwrap_or(0) as i64;
         let mut v = Vehicle::new(
             self.next_id,
             &unit.name,
@@ -2351,7 +2368,14 @@ impl App {
         if !self.paused {
             self.update_camera(ui, &response, rect, &world);
             let dt = ui.input(|i| i.stable_dt.min(0.1));
-            self.simulate(dt);
+            if !self.paused_by_speed {
+                let k = match self.game_speed {
+                    2 => 2.0,
+                    3 => 4.0,
+                    _ => 1.0,
+                };
+                self.simulate(dt * k);
+            }
             self.handle_clicks(ui, &response, rect, aspect, &world);
         }
 
@@ -2400,30 +2424,38 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        // top-left info
-        let info = Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(300.0, 62.0));
-        painter.rect_filled(info, 6.0, PANEL);
-        painter.text(
-            info.min + Vec2::new(12.0, 10.0),
-            Align2::LEFT_TOP,
-            world_title(&world),
-            FontId::proportional(18.0),
-            Color32::WHITE,
-        );
-        painter.text(
-            info.min + Vec2::new(12.0, 36.0),
-            Align2::LEFT_TOP,
-            self.active_mod_label(),
-            FontId::proportional(13.0),
-            ACCENT,
-        );
+        // top-left info (the original HUD has none)
+        if self.hud.layouts.is_none() {
+            let info =
+                Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(300.0, 62.0));
+            painter.rect_filled(info, 6.0, PANEL);
+            painter.text(
+                info.min + Vec2::new(12.0, 10.0),
+                Align2::LEFT_TOP,
+                world_title(&world),
+                FontId::proportional(18.0),
+                Color32::WHITE,
+            );
+            painter.text(
+                info.min + Vec2::new(12.0, 36.0),
+                Align2::LEFT_TOP,
+                self.active_mod_label(),
+                FontId::proportional(13.0),
+                ACCENT,
+            );
+        }
 
-        self.draw_minimap(ui, rect, &world);
-        self.unit_bar(ui, rect);
-        self.selection_panel(ui, rect);
-        self.persons_panel(ui, rect);
-        self.command_bar(ui, rect);
-        self.group_bar(ui, rect);
+        if self.draw_hud(ui, rect) {
+            // the original HUD; keys for groups still work
+            self.group_keys(ui);
+        } else {
+            self.draw_minimap(ui, rect, &world);
+            self.unit_bar(ui, rect);
+            self.selection_panel(ui, rect);
+            self.persons_panel(ui, rect);
+            self.command_bar(ui, rect);
+            self.group_bar(ui, rect);
+        }
         self.help_window(ui, rect);
 
         let hint = if let Some(i) = self.placing {
@@ -2491,6 +2523,12 @@ impl App {
         aspect: f32,
         world: &WorldAsset,
     ) {
+        let over_hud = ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| self.hud_covers(rect, p));
+        if over_hud && (response.clicked() || response.secondary_clicked()) {
+            return;
+        }
         if ui.input(|i| i.key_pressed(Key::B)) {
             if let Some(v) = self.selected_vehicle() {
                 v.blue_lights = !v.blue_lights;
@@ -2875,7 +2913,7 @@ impl App {
 
     /// The six group buttons, like the original; Ctrl+click or Ctrl+1…6
     /// stores the selection, 1…6 calls it back.
-    fn group_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    fn group_keys(&mut self, ui: &egui::Ui) {
         const KEYS: [Key; 6] = [
             Key::Num1,
             Key::Num2,
@@ -2894,6 +2932,10 @@ impl App {
                 }
             }
         }
+    }
+
+    fn group_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.group_keys(ui);
         let mut clicked = None;
         let ctx = ui.ctx().clone();
         egui::Area::new(ui.scope_id().with("groups"))

@@ -10,6 +10,8 @@ pub struct Tag {
     pub attrs: HashMap<String, String>,
     /// `</name>` rather than an opening or empty tag.
     pub closing: bool,
+    /// `<name … />`: opens and closes at once.
+    pub empty: bool,
 }
 
 impl Tag {
@@ -50,6 +52,7 @@ pub fn xml_tags(text: &str) -> Vec<Tag> {
             continue;
         }
         let closing = inner.starts_with('/');
+        let empty = inner.ends_with('/');
         let inner = inner.trim_start_matches('/').trim_end_matches('/').trim();
         let name_end = inner
             .find(|c: char| c.is_whitespace())
@@ -67,13 +70,18 @@ pub fn xml_tags(text: &str) -> Vec<Tag> {
             let Some(close) = after[1..].find(quote) else {
                 break;
             };
-            attrs.insert(key, after[1..1 + close].to_string());
+            // the first of a repeated attribute counts (the game's
+            // navigator.xml gives its box `y` twice)
+            attrs
+                .entry(key)
+                .or_insert_with(|| after[1..1 + close].to_string());
             rest = &after[close + 2..];
         }
         out.push(Tag {
             name,
             attrs,
             closing,
+            empty,
         });
     }
     out

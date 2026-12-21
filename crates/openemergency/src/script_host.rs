@@ -330,7 +330,14 @@ impl Commands {
                             .setting("SetIcon")
                             .and_then(|a| a.first())
                             .map(|v| v.as_str())
-                            .filter(|s| !s.is_empty());
+                            .filter(|s| !s.is_empty())
+                            // no SetIcon: the game uses the command's name
+                            // (UI/Game/Icons/Commands/emptycar_normal.dds)
+                            .or_else(|| {
+                                let n = name.to_lowercase();
+                                vfs.exists(&format!("UI/Game/Icons/Commands/{n}_normal.dds"))
+                                    .then_some(n)
+                            });
                         // later files (the mod's) win
                         c.by_name.insert(name.to_lowercase(), c.defs.len());
                         c.defs.push(CommandDef {
