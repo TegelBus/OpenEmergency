@@ -73,6 +73,7 @@ pub struct App {
     paused: bool,
     fog: bool,
     shadows: bool,
+    enhanced: bool,
     minimap: Option<egui::TextureHandle>,
 
     // units
@@ -147,6 +148,7 @@ impl App {
             paused: false,
             fog: true,
             shadows: true,
+            enhanced: !args.classic,
             minimap: None,
             catalog: Vec::new(),
             unit_icons: HashMap::new(),
@@ -715,6 +717,7 @@ impl App {
         let mut viewer = false;
         let mut fog = self.fog;
         let mut shadows = self.shadows;
+        let mut enhanced = self.enhanced;
         let (back, _) = Self::page(ui, "Options", |ui| {
             ui.label(
                 RichText::new("EMERGENCY 4 FOLDER")
@@ -739,6 +742,8 @@ impl App {
             );
             ui.checkbox(&mut fog, "Distance fog");
             ui.checkbox(&mut shadows, "Shadows");
+            ui.checkbox(&mut enhanced, "Enhanced graphics")
+                .on_hover_text("Ambient occlusion, glow, filmic colours and anti-aliasing. Off = the game's original look.");
             ui.add_space(16.0);
             ui.label(RichText::new("OTHER").small().strong().color(Color32::GRAY));
             original = ui
@@ -756,6 +761,7 @@ impl App {
         });
         self.fog = fog;
         self.shadows = shadows;
+        self.enhanced = enhanced;
         if choose {
             self.choose_folder();
         }
@@ -1262,6 +1268,7 @@ impl App {
         let opts = WorldDrawOptions {
             fog: self.fog,
             shadows: self.shadows,
+            enhanced: self.enhanced,
         };
         let scene = Arc::new(self.frame_scene());
         ui.painter().add(egui::PaintCallback {

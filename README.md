@@ -25,11 +25,12 @@ game's own animations) and get back in. There are no missions or fires yet.
 | Buildings, vehicles with wheels/doors, trees, props | ✅ |
 | Strategy camera, minimap | ✅ |
 | Sun shadows, sky, mipmapped ground, flashing blue lights | ✅ |
+| Enhanced graphics (HDR, ambient occlusion, glow, filmic colour, FXAA, glossy paint); can be switched off for the original look | ✅ |
 | Order units (incl. mod units), select, drive with pathfinding | ✅ |
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
 | Persons: skinned models, `.vmo` animations, crews get out/in | ✅ |
-| Particles, fire, smoke, night lighting | ⏳ |
+| Particles, fire, smoke, night and weather | ⏳ |
 | Unit commands (extinguish, treat, arrest, …), helicopters, boats | ⏳ |
 | Script engine (missions, mod scripts) | ⏳ |
 | `.e4mod` packages | ⏳ |

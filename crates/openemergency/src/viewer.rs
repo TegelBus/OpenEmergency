@@ -83,6 +83,8 @@ pub struct StartupArgs {
     pub sim_seconds: f32,
     /// (test) let the crews get out after `sim_seconds`
     pub unload: bool,
+    /// start with the original look (no enhanced graphics)
+    pub classic: bool,
 }
 
 struct ScreenshotJob {

@@ -30,11 +30,14 @@ impl RtsCamera {
         self.target + Vec3::new(cp * cy, cp * sy, sp) * self.distance
     }
 
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_at_rh(self.eye(), self.target, Vec3::Z);
+    pub fn proj(&self, aspect: f32) -> Mat4 {
         let near = (self.distance * 0.05).max(20.0);
         let far = self.distance * 4.0 + 30000.0;
-        Mat4::perspective_rh_gl(45f32.to_radians(), aspect.max(0.01), near, far) * view
+        Mat4::perspective_rh_gl(45f32.to_radians(), aspect.max(0.01), near, far)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.proj(aspect) * Mat4::look_at_rh(self.eye(), self.target, Vec3::Z)
     }
 
     /// Unit vectors along the ground for "forward" (away from the camera) and "right".
@@ -100,6 +103,8 @@ pub struct FrameScene {
 pub struct WorldDrawOptions {
     pub fog: bool,
     pub shadows: bool,
+    /// HDR, ambient occlusion, bloom, tone mapping, anti-aliasing.
+    pub enhanced: bool,
 }
 
 struct Mesh {
@@ -143,6 +148,8 @@ pub struct WorldRenderer {
     scratch: Option<Mesh>,
     shadow: Option<ShadowMap>,
     shadow_tried: bool,
+    post: Option<crate::post::PostFx>,
+    post_tried: bool,
     anisotropy: Option<f32>,
     pending: Option<Arc<WorldAsset>>,
     pub ready: bool,
@@ -204,6 +211,15 @@ uniform float u_fog_start;
 uniform float u_fog_end;
 uniform mat4 u_light_vp;
 uniform float u_texel;
+uniform int u_linear;       // 1: textures are converted to linear light (enhanced)
+uniform vec3 u_amb_sky;
+uniform vec3 u_amb_ground;
+uniform vec3 u_zenith;
+uniform float u_glow;
+
+vec3 lin(vec3 c) {
+  return u_linear == 1 ? pow(c, vec3(2.2)) : c;
+}
 
 float sun_visible(vec3 w, float ndl) {
   if (u_shadow_on == 0) return 1.0;
@@ -232,19 +248,19 @@ void main() {
   }
   if (u_use_tex == 5) {
     float t = clamp(v_uv.x, 0.0, 1.0);
-    gl_FragColor = vec4(mix(u_fog_color, vec3(0.33, 0.53, 0.84), pow(t, 0.55)), 1.0);
+    gl_FragColor = vec4(mix(u_fog_color, u_zenith, pow(t, 0.55)), 1.0);
     return;
   }
   if (u_use_tex == 3) {
     float r = length(v_uv * 2.0 - 1.0);
     float a = exp(-r * r * 6.0) * 0.85 + exp(-r * r * 45.0);
-    gl_FragColor = vec4(v_normal * a, 1.0);
+    gl_FragColor = vec4(lin(v_normal) * a * u_glow, 1.0);
     return;
   }
   if (u_use_tex == 4) {
     float r = length(v_uv * 2.0 - 1.0);
     float a = smoothstep(0.74, 0.82, r) * (1.0 - smoothstep(0.93, 1.0, r));
-    gl_FragColor = vec4(v_normal, a * u_color.a);
+    gl_FragColor = vec4(lin(v_normal), a * u_color.a);
     return;
   }
   float d = distance(v_world, u_eye);
@@ -255,21 +271,30 @@ void main() {
     float fresnel = pow(1.0 - max(view.z, 0.0), 3.0);
     vec3 h = normalize(view + u_sun);
     float glint = pow(max(h.z, 0.0), 120.0) * sun_visible(v_world, 1.0);
-    vec3 w = mix(u_color.rgb, vec3(0.60, 0.72, 0.84), fresnel * 0.7) + u_sun_color * glint * 0.8;
+    vec3 w = mix(lin(u_color.rgb), mix(u_fog_color, u_zenith, 0.4), fresnel * 0.7) + u_sun_color * glint * 0.8;
     gl_FragColor = vec4(mix(w, u_fog_color, f * f), mix(u_color.a, 1.0, fresnel * 0.5));
     return;
   }
   vec4 base = u_use_tex == 1 ? texture2D(u_tex, v_uv) : vec4(0.62, 0.62, 0.6, 1.0);
   if (u_alpha_test == 1 && base.a < 0.5) discard;
+  base.rgb = lin(base.rgb);
   vec3 n = normalize(v_normal);
   if (!gl_FrontFacing) n = -n;
   float ndl = max(dot(n, u_sun), 0.0);
   float sun = sun_visible(v_world, ndl);
-  vec3 ambient = mix(vec3(0.30, 0.28, 0.26), vec3(0.40, 0.46, 0.56), n.z * 0.5 + 0.5);
+  vec3 ambient = mix(u_amb_ground, u_amb_sky, n.z * 0.5 + 0.5);
   vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun);
   if (u_spec > 0.0) {
-    vec3 h = normalize(normalize(u_eye - v_world) + u_sun);
+    vec3 view = normalize(u_eye - v_world);
+    vec3 h = normalize(view + u_sun);
     color += u_sun_color * pow(max(dot(n, h), 0.0), 48.0) * u_spec * sun;
+    if (u_linear == 1) {
+      // glossy paint: reflect the sky, more at grazing angles
+      vec3 r = reflect(-view, n);
+      vec3 sky = mix(u_amb_ground * 0.6, mix(u_fog_color, u_zenith, clamp(r.z, 0.0, 1.0)), smoothstep(-0.2, 0.1, r.z));
+      float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
+      color = mix(color, sky, fresnel * u_spec * 1.6);
+    }
   }
   gl_FragColor = vec4(mix(color, u_fog_color, f * f), 1.0);
 }
@@ -633,6 +658,8 @@ impl WorldRenderer {
             scratch: None,
             shadow: None,
             shadow_tried: false,
+            post: None,
+            post_tried: false,
             anisotropy,
             pending: None,
             ready: false,
@@ -934,7 +961,25 @@ impl WorldRenderer {
             }
 
             // ---- main view -------------------------------------------------
-            let fog = HORIZON;
+            let screen = crate::post::Screen::capture(gl);
+            if opts.enhanced && !self.post_tried {
+                self.post_tried = true;
+                match crate::post::PostFx::new(gl) {
+                    Ok(p) => self.post = Some(p),
+                    Err(e) => eprintln!("enhanced graphics unavailable: {e}"),
+                }
+            }
+            let enhanced = opts.enhanced
+                && self
+                    .post
+                    .as_mut()
+                    .is_some_and(|p| p.begin(gl, screen.viewport[2], screen.viewport[3]));
+            if !enhanced {
+                screen.restore(gl);
+            }
+            gl.use_program(Some(self.program));
+            let lin = |c: Vec3| if enhanced { c.powf(2.2) } else { c };
+            let fog = lin(HORIZON);
             gl.clear_color(fog.x, fog.y, fog.z, 1.0);
             gl.clear_depth_f32(1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
@@ -950,13 +995,39 @@ impl WorldRenderer {
                 &light_vp.to_cols_array(),
             );
             gl.uniform_1_f32(loc("u_texel").as_ref(), 1.0 / 2048.0);
+            gl.uniform_1_i32(loc("u_linear").as_ref(), enhanced as i32);
+            let (sun_color, amb_sky, amb_ground, zenith, glow) = if enhanced {
+                (
+                    Vec3::new(1.42, 1.30, 1.10),
+                    Vec3::new(0.34, 0.40, 0.54),
+                    Vec3::new(0.20, 0.18, 0.15),
+                    Vec3::new(0.08, 0.24, 0.70) * 1.4,
+                    3.5,
+                )
+            } else {
+                (
+                    SUN_COLOR,
+                    Vec3::new(0.40, 0.46, 0.56),
+                    Vec3::new(0.30, 0.28, 0.26),
+                    Vec3::new(0.33, 0.53, 0.84),
+                    1.0,
+                )
+            };
+            for (name, v) in [
+                ("u_amb_sky", amb_sky),
+                ("u_amb_ground", amb_ground),
+                ("u_zenith", zenith),
+            ] {
+                gl.uniform_3_f32(loc(name).as_ref(), v.x, v.y, v.z);
+            }
+            gl.uniform_1_f32(loc("u_glow").as_ref(), glow);
             gl.uniform_3_f32(loc("u_eye").as_ref(), eye.x, eye.y, eye.z);
             gl.uniform_3_f32(loc("u_sun").as_ref(), sun.x, sun.y, sun.z);
             gl.uniform_3_f32(
                 loc("u_sun_color").as_ref(),
-                SUN_COLOR.x,
-                SUN_COLOR.y,
-                SUN_COLOR.z,
+                sun_color.x,
+                sun_color.y,
+                sun_color.z,
             );
             gl.uniform_3_f32(loc("u_fog_color").as_ref(), fog.x, fog.y, fog.z);
             let fog_end = if opts.fog {
@@ -1087,6 +1158,11 @@ impl WorldRenderer {
             gl.bind_vertex_array(None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
+            if enhanced {
+                if let Some(post) = self.post.as_mut() {
+                    post.finish(gl, &screen, camera.proj(aspect), 45.0);
+                }
+            }
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
@@ -1099,6 +1175,9 @@ impl WorldRenderer {
             self.clear(gl);
             if let Some(m) = self.scratch.take() {
                 delete_mesh(gl, &m);
+            }
+            if let Some(mut p) = self.post.take() {
+                p.destroy(gl);
             }
             if let Some(s) = self.shadow.take() {
                 gl.delete_framebuffer(s.fbo);
