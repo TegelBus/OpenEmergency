@@ -95,6 +95,8 @@ pub struct App {
     person_assets: HashMap<String, Option<Arc<PersonAsset>>>,
     animations: oe_assets::person::AnimationCache,
     portraits: HashMap<String, egui::TextureHandle>,
+    /// The used part of each unit icon and portrait (they are padded).
+    icon_content: HashMap<egui::TextureId, Vec2>,
     test_unload: bool,
     commands: Option<Commands>,
     consts: Option<Constants>,
@@ -200,6 +202,7 @@ impl App {
             person_assets: HashMap::new(),
             animations: Default::default(),
             portraits: HashMap::new(),
+            icon_content: HashMap::new(),
             test_unload: args.unload,
             commands: None,
             consts: None,
@@ -216,7 +219,10 @@ impl App {
             groups: Default::default(),
             help_text: None,
             mission: None,
-            hud: Default::default(),
+            hud: hud_game::HudState {
+                modern: !args.classic,
+                ..Default::default()
+            },
             game_speed: 1,
             paused_by_speed: false,
             placing: None,
@@ -801,6 +807,10 @@ impl App {
             );
             ui.checkbox(&mut fog, "Distance fog");
             ui.checkbox(&mut shadows, "Shadows");
+            ui.checkbox(&mut self.hud.modern, "Modern HUD")
+                .on_hover_text(
+                    "The game's HUD layout in a clean modern look. Off = the original look.",
+                );
             ui.checkbox(&mut enhanced, "Enhanced graphics")
                 .on_hover_text("Ambient occlusion, glow, filmic colours and anti-aliasing. Off = the game's original look.");
             ui.add_space(16.0);
@@ -905,6 +915,8 @@ impl App {
                 );
                 let key = format!("{}/{}", u.department, u.key);
                 let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+                self.icon_content
+                    .insert(tex.id(), crate::hud::content_of(icon));
                 self.unit_icons.insert(key, tex);
             }
         }
@@ -928,6 +940,8 @@ impl App {
                     &icon.rgba,
                 );
                 let tex = ctx.load_texture(&u.id, img, egui::TextureOptions::LINEAR);
+                self.icon_content
+                    .insert(tex.id(), crate::hud::content_of(icon));
                 self.portraits.insert(u.id.to_uppercase(), tex);
             }
         }
@@ -2562,7 +2576,11 @@ impl App {
             let target = self.pick_actor(origin, dir).map(|id| id as i64);
             let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
             let target = target.unwrap_or(FLOOR_ID);
-            if self.run_command(&name, Some(target), pos) {
+            // a command for the ground (alarming, moving) also works when
+            // the click lands on a house, a car or a person there
+            let ok = self.run_command(&name, Some(target), pos)
+                || (target != FLOOR_ID && self.run_command(&name, Some(FLOOR_ID), pos));
+            if ok {
                 if let Some(g) = ground {
                     self.order_marker = Some((g, 0.0));
                 }
@@ -2826,7 +2844,12 @@ impl App {
                 [t.width as usize, t.height as usize],
                 &t.rgba,
             );
-            Some(ctx.load_texture(format!("cmd/{icon}"), img, egui::TextureOptions::LINEAR))
+            let tex = ctx.load_texture(format!("cmd/{icon}"), img, egui::TextureOptions::LINEAR);
+            Some((tex, crate::hud::content_of(&t)))
+        });
+        let tex = tex.map(|(tex, c)| {
+            self.icon_content.insert(tex.id(), c);
+            tex
         });
         self.command_icons.insert(icon.to_string(), tex.clone());
         tex

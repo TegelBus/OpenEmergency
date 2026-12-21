@@ -222,6 +222,28 @@ impl Dialog {
 #[derive(Default)]
 pub struct UiTextures {
     cache: HashMap<String, Option<(egui::TextureHandle, Vec2)>>,
+    /// The part of each texture that holds the picture (from the corner).
+    content: HashMap<String, Vec2>,
+}
+
+/// Size of the picture inside a power-of-two texture: the box (from the
+/// top-left corner) that holds every pixel that is not fully clear.
+pub fn content_of(t: &oe_assets::Texture) -> Vec2 {
+    let (w, h) = (t.width as usize, t.height as usize);
+    let (mut mx, mut my) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if t.rgba[(y * w + x) * 4 + 3] > 8 {
+                mx = mx.max(x + 1);
+                my = my.max(y + 1);
+            }
+        }
+    }
+    if mx == 0 || my == 0 {
+        Vec2::new(w as f32, h as f32)
+    } else {
+        Vec2::new(mx as f32, my as f32)
+    }
 }
 
 impl UiTextures {
@@ -245,6 +267,7 @@ impl UiTextures {
                     &t.rgba,
                 );
                 let size = Vec2::new(t.width as f32, t.height as f32);
+                self.content.insert(key.clone(), content_of(&t));
                 (
                     ctx.load_texture(format!("ui/{key}"), img, egui::TextureOptions::LINEAR),
                     size,
@@ -254,8 +277,14 @@ impl UiTextures {
         t
     }
 
+    /// The picture part of a loaded texture (see [`content_of`]).
+    pub fn content(&self, path: &str) -> Option<Vec2> {
+        self.content.get(&path.to_lowercase()).copied()
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.content.clear();
     }
 }
 
@@ -288,6 +317,10 @@ pub struct State {
     pub tooltip: Option<String>,
     /// Tint for the element's own picture (health bars).
     pub tint: Option<Color32>,
+    /// The used part of `picture` (it may be padded).
+    pub picture_content: Option<Vec2>,
+    /// A small caption in the modern look (e.g. "Budget").
+    pub caption: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -461,4 +494,340 @@ pub fn draw(
         }
     }
     clicks
+}
+
+/// Colours of the modern look.
+pub mod theme {
+    use eframe::egui::Color32;
+    pub const PANEL: Color32 = Color32::from_rgba_premultiplied(12, 16, 24, 230);
+    pub const PANEL_EDGE: Color32 = Color32::from_rgba_premultiplied(40, 48, 62, 255);
+    pub const TILE: Color32 = Color32::from_rgba_premultiplied(30, 36, 48, 235);
+    pub const TILE_HOVER: Color32 = Color32::from_rgba_premultiplied(46, 56, 74, 240);
+    pub const ACCENT: Color32 = Color32::from_rgb(64, 150, 255);
+    pub const ACCENT_FILL: Color32 = Color32::from_rgba_premultiplied(26, 62, 108, 240);
+    pub const TEXT: Color32 = Color32::from_rgb(235, 240, 248);
+    pub const MUTED: Color32 = Color32::from_rgb(140, 152, 170);
+}
+
+fn uv_of(content: Vec2, size: Vec2) -> Rect {
+    Rect::from_min_max(
+        Pos2::ZERO,
+        Pos2::new(
+            (content.x / size.x.max(1.0)).min(1.0),
+            (content.y / size.y.max(1.0)).min(1.0),
+        ),
+    )
+}
+
+/// `inner` shrunk to keep `aspect` (width / height), centred.
+fn fit_aspect(inner: Rect, aspect: f32) -> Rect {
+    let w = inner.width().min(inner.height() * aspect);
+    let h = w / aspect.max(0.01);
+    Rect::from_center_size(inner.center(), Vec2::new(w, h))
+}
+
+fn speed_glyph(painter: &egui::Painter, r: Rect, n: u8, color: Color32) {
+    let c = r.center();
+    let h = r.height() * 0.32;
+    let tri = |x: f32| {
+        vec![
+            Pos2::new(x - h * 0.45, c.y - h),
+            Pos2::new(x + h * 0.75, c.y),
+            Pos2::new(x - h * 0.45, c.y + h),
+        ]
+    };
+    match n {
+        0 => {
+            for dx in [-h * 0.45, h * 0.45] {
+                painter.rect_filled(
+                    Rect::from_center_size(Pos2::new(c.x + dx, c.y), Vec2::new(h * 0.5, h * 2.0)),
+                    1.0,
+                    color,
+                );
+            }
+        }
+        _ => {
+            let k = n as f32;
+            for i in 0..n {
+                let x = c.x + (i as f32 - (k - 1.0) / 2.0) * h * 1.1;
+                painter.add(egui::Shape::convex_polygon(
+                    tri(x),
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+    }
+}
+
+fn chevron(painter: &egui::Painter, r: Rect, up: bool, color: Color32) {
+    let c = r.center();
+    let w = r.height() * 0.45;
+    let dy = if up { -w * 0.35 } else { w * 0.35 };
+    painter.line_segment(
+        [Pos2::new(c.x - w, c.y - dy), Pos2::new(c.x, c.y + dy)],
+        egui::Stroke::new(1.8, color),
+    );
+    painter.line_segment(
+        [Pos2::new(c.x, c.y + dy), Pos2::new(c.x + w, c.y - dy)],
+        egui::Stroke::new(1.8, color),
+    );
+}
+
+/// The same layout, drawn in a modern flat look: panels behind the groups
+/// of controls (`panels`, in dialog coordinates), rounded tiles for
+/// buttons, the game's pictures cropped to what they show.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_modern(
+    ui: &mut egui::Ui,
+    textures: &mut UiTextures,
+    vfs: &Vfs,
+    dialog: &Dialog,
+    place: Place,
+    key: &str,
+    panels: &[Rect],
+    mut state: impl FnMut(&Element) -> State,
+) -> Clicks {
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let s = place.scale;
+    let radius = 6.0 * s;
+    for p in panels {
+        let r = place.rect(*p);
+        painter.rect_filled(
+            r.translate(Vec2::new(0.0, 2.0 * s)),
+            radius + 2.0,
+            Color32::from_black_alpha(70),
+        );
+        painter.rect(
+            r,
+            radius + 2.0,
+            theme::PANEL,
+            egui::Stroke::new(1.0, theme::PANEL_EDGE),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let mut clicks = Clicks::default();
+    let font = |px: f32| egui::FontId::new((px * s).max(9.0), egui::FontFamily::Proportional);
+    // front-to-back order does not matter here: nothing overlaps
+    for (n, e) in dialog.elements.iter().enumerate() {
+        if e.kind == Kind::Box {
+            continue;
+        }
+        let path = e.images.normal.clone().unwrap_or_default().to_lowercase();
+        // the old backdrops and frames are replaced by the panels
+        if e.kind == Kind::Bitmap
+            && (path.contains("background")
+                || path.contains("textarea")
+                || path.contains("black4x4"))
+            && e.id != "selected"
+        {
+            continue;
+        }
+        let st = state(e);
+        if st.hidden {
+            continue;
+        }
+        let screen = place.rect(e.rect);
+        if screen.width() <= 0.0 || screen.height() <= 0.0 {
+            continue;
+        }
+        let mut response = None;
+        if matches!(e.kind, Kind::Button | Kind::Toggle) && !st.disabled {
+            let r = ui.interact(
+                screen,
+                ui.scope_id().with((key, n, &e.id)),
+                egui::Sense::click(),
+            );
+            if r.hovered() {
+                clicks.hovered.push(e.id.clone());
+            }
+            if r.clicked() {
+                clicks.left.push(e.id.clone());
+            }
+            if r.secondary_clicked() {
+                clicks.right.push(e.id.clone());
+            }
+            if let Some(t) = &st.tooltip {
+                r.clone().on_hover_text(t);
+            }
+            response = Some(r);
+        }
+        let hovered = response.as_ref().is_some_and(|r| r.hovered());
+        let down = response
+            .as_ref()
+            .is_some_and(|r| r.is_pointer_button_down_on());
+        let text = st.text.clone().or_else(|| e.text.clone());
+        match e.kind {
+            Kind::Button | Kind::Toggle => {
+                if e.id == "btnOpen" || e.id == "btnClose" {
+                    let pill =
+                        Rect::from_center_size(screen.center(), Vec2::new(46.0 * s, 12.0 * s));
+                    painter.rect_filled(
+                        pill,
+                        6.0 * s,
+                        if hovered {
+                            theme::TILE_HOVER
+                        } else {
+                            theme::TILE
+                        },
+                    );
+                    chevron(&painter, pill, e.id == "btnOpen", theme::TEXT);
+                    continue;
+                }
+                let fill = if st.on || down {
+                    theme::ACCENT_FILL
+                } else if hovered {
+                    theme::TILE_HOVER
+                } else {
+                    theme::TILE
+                };
+                let edge = if st.on {
+                    egui::Stroke::new(1.5, theme::ACCENT)
+                } else {
+                    egui::Stroke::new(
+                        1.0,
+                        Color32::from_white_alpha(if hovered { 40 } else { 14 }),
+                    )
+                };
+                let tile = screen.shrink(0.5);
+                painter.rect(tile, 4.0 * s, fill, edge, egui::StrokeKind::Inside);
+                let dim = if st.disabled {
+                    Color32::from_gray(90)
+                } else {
+                    Color32::WHITE
+                };
+                if let Some(sp) =
+                    e.id.strip_prefix("btnSpeed")
+                        .and_then(|x| x.parse::<u8>().ok())
+                {
+                    speed_glyph(
+                        &painter,
+                        tile,
+                        sp,
+                        if st.on { Color32::WHITE } else { theme::TEXT },
+                    );
+                } else if let Some(pic) = &st.picture {
+                    let size = pic.resolution_vec2();
+                    let content = st.picture_content.unwrap_or(size);
+                    let r = fit_aspect(tile.shrink(2.0 * s), content.x / content.y.max(1.0));
+                    painter.image(pic.id(), r, uv_of(content, size), dim);
+                } else if text.is_none() {
+                    if let Some(p) = &e.images.normal {
+                        if let Some((tex, size)) = textures.get(&ctx, vfs, p) {
+                            let content = textures.content(p).unwrap_or(size);
+                            let r =
+                                fit_aspect(tile.shrink(2.0 * s), content.x / content.y.max(1.0));
+                            painter.image(tex.id(), r, uv_of(content, size), dim);
+                        }
+                    }
+                }
+                if let Some(t) = text {
+                    let color = st.text_color.unwrap_or(theme::TEXT);
+                    painter.text(
+                        tile.center(),
+                        egui::Align2::CENTER_CENTER,
+                        t,
+                        font(11.0),
+                        color,
+                    );
+                }
+            }
+            Kind::Text => {
+                let chip = screen.expand2(Vec2::new(0.0, 1.0 * s));
+                painter.rect_filled(chip, 4.0 * s, theme::TILE);
+                if let Some(c) = st.caption {
+                    painter.text(
+                        chip.left_center() + Vec2::new(6.0 * s, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        c,
+                        font(9.0),
+                        theme::MUTED,
+                    );
+                }
+                if let Some(t) = text {
+                    let (anchor, pos) = match (e.align.as_deref(), st.caption) {
+                        (Some("left"), None) => (
+                            egui::Align2::LEFT_CENTER,
+                            chip.left_center() + Vec2::new(8.0 * s, 0.0),
+                        ),
+                        (Some("center"), None) => (egui::Align2::CENTER_CENTER, chip.center()),
+                        _ => (
+                            egui::Align2::RIGHT_CENTER,
+                            chip.right_center() - Vec2::new(6.0 * s, 0.0),
+                        ),
+                    };
+                    painter.text(
+                        pos,
+                        anchor,
+                        t,
+                        font(11.0),
+                        st.text_color.unwrap_or(theme::TEXT),
+                    );
+                }
+            }
+            Kind::Bitmap => {
+                if let Some(pic) = &st.picture {
+                    painter.rect_filled(screen, 4.0 * s, theme::TILE);
+                    let size = pic.resolution_vec2();
+                    let content = st.picture_content.unwrap_or(size);
+                    let r = fit_aspect(screen.shrink(3.0 * s), content.x / content.y.max(1.0));
+                    painter.image(pic.id(), r, uv_of(content, size), Color32::WHITE);
+                } else if let Some(c) = st.tint.or(e.color) {
+                    // state bars and the like: a rounded bar
+                    painter.rect_filled(screen, screen.width().min(screen.height()) * 0.5, c);
+                } else if e.id == "selected" {
+                    painter.rect_filled(screen, 4.0 * s, theme::TILE);
+                } else if let Some(p) = &e.images.normal {
+                    if let Some((tex, size)) = textures.get(&ctx, vfs, p) {
+                        let content = textures.content(p).unwrap_or(size);
+                        let r = Rect::from_min_size(screen.min, content * s);
+                        painter.image(tex.id(), r, uv_of(content, size), Color32::WHITE);
+                    }
+                }
+                if let Some(t) = text {
+                    painter.text(
+                        screen.center(),
+                        egui::Align2::CENTER_CENTER,
+                        t,
+                        font(11.0),
+                        theme::TEXT,
+                    );
+                }
+            }
+            Kind::Box => {}
+        }
+    }
+    clicks
+}
+
+/// Draw in the chosen look (`modern` or the original).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_any(
+    modern: bool,
+    ui: &mut egui::Ui,
+    textures: &mut UiTextures,
+    vfs: &Vfs,
+    dialog: &Dialog,
+    place: Place,
+    key: &str,
+    panels: &[Rect],
+    state: impl FnMut(&Element) -> State,
+) -> Clicks {
+    if modern {
+        draw_modern(ui, textures, vfs, dialog, place, key, panels, state)
+    } else {
+        draw(ui, textures, vfs, dialog, place, key, state)
+    }
+}
+
+/// The smallest rectangle around these elements, grown by `pad`.
+pub fn union(dialog: &Dialog, ids: &[&str], pad: f32) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    for id in ids {
+        if let Some(e) = dialog.get(id) {
+            r = Some(r.map_or(e.rect, |x| x.union(e.rect)));
+        }
+    }
+    r.map(|r| r.expand(pad))
 }

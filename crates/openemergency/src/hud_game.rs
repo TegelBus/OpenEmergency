@@ -42,6 +42,8 @@ pub struct HudState {
     /// Camera spots 1–3 on the radar.
     pub cams: [Option<(Vec3, f32, f32, f32)>; 3],
     pub money: i64,
+    /// Modern look of the same layout (off: the original pictures).
+    pub modern: bool,
 }
 
 const DEPARTMENTS: [(&str, &[&str]); 4] = [
@@ -147,15 +149,51 @@ impl App {
         d: &Dialog,
         mut place: Place,
     ) {
+        let modern = self.hud.modern;
+        let panels: Vec<Rect> = [
+            hud::union(
+                d,
+                &["btnFireDept", "btnPolice", "btnAmbulance", "btnTHW"],
+                8.0,
+            ),
+            hud::union(
+                d,
+                &[
+                    "btnGroup",
+                    "btnGroup1",
+                    "btnGroup3",
+                    "btnGroup6",
+                    "btnSpeed0",
+                    "btnSpeed3",
+                    "budget",
+                    "timeofday",
+                    "survivors",
+                    "countdown",
+                ],
+                8.0,
+            ),
+            d.get("boxCommands").map(|e| e.rect.expand(6.0)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if self.hud.nav_closed {
             // only the open button shows, at the bottom edge
             place.origin.y = ui.max_rect().bottom() - 13.0 * place.scale;
-            let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "nav", |e| {
-                State {
+            let clicks = hud::draw_any(
+                modern,
+                ui,
+                &mut self.hud.textures,
+                vfs,
+                d,
+                place,
+                "nav",
+                &[],
+                |e| State {
                     hidden: e.id != "btnOpen",
                     ..State::default()
-                }
-            });
+                },
+            );
             if clicks.left.iter().any(|c| c == "btnOpen") {
                 self.hud.nav_closed = false;
             }
@@ -205,66 +243,95 @@ impl App {
         let money = format_money(self.hud.money);
         let groups_filled: Vec<bool> = self.groups.iter().map(|g| !g.is_empty()).collect();
         let catalog_names: Vec<String> = self.catalog.iter().map(|u| u.name.clone()).collect();
-        let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "nav", |e| {
-            let id = e.id.as_str();
-            let mut st = State::default();
-            if let Some(n) = id
-                .strip_prefix("button")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                match slots.get(page * 20 + n) {
-                    Some((key, tex, on)) => {
-                        st.on = *on;
-                        st.picture = tex.clone();
-                        if tex.is_none() {
-                            // no icon: a short name that fits the button
-                            let l = slot_label(key, &catalog_names);
-                            let short = l.rsplit('_').next().unwrap_or(&l);
-                            st.text = Some(short.chars().take(7).collect());
+        let icon_content = &self.icon_content;
+        let clicks = hud::draw_any(
+            modern,
+            ui,
+            &mut self.hud.textures,
+            vfs,
+            d,
+            place,
+            "nav",
+            &panels,
+            |e| {
+                let id = e.id.as_str();
+                let mut st = State::default();
+                if let Some(n) = id
+                    .strip_prefix("button")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    match slots.get(page * 20 + n) {
+                        Some((key, tex, on)) => {
+                            st.on = *on;
+                            st.picture = tex.clone();
+                            st.picture_content = tex
+                                .as_ref()
+                                .and_then(|t| icon_content.get(&t.id()).copied());
+                            if tex.is_none() {
+                                // no icon: a short name that fits the button
+                                let l = slot_label(key, &catalog_names);
+                                let short = l.rsplit('_').next().unwrap_or(&l);
+                                st.text = Some(short.chars().take(7).collect());
+                            }
+                            st.tooltip = Some(slot_label(key, &catalog_names));
                         }
-                        st.tooltip = Some(slot_label(key, &catalog_names));
+                        None => st.hidden = true,
                     }
-                    None => st.hidden = true,
+                    return st;
                 }
-                return st;
-            }
-            if id.starts_with("buttonEqu") || id == "btnOpen" {
-                st.hidden = true;
-                return st;
-            }
-            match id {
-                "btnFireDept" | "btnPolice" | "btnAmbulance" | "btnTHW" => {
-                    st.on = menu.as_deref() == Some(id);
-                    st.disabled = !has_dept.contains(&id);
+                if id.starts_with("buttonEqu") || id == "btnOpen" {
+                    st.hidden = true;
+                    return st;
                 }
-                "btnGroup" => st.on = self.hud.group_store,
-                "btnSpeed0" => st.on = speed == 0,
-                "btnSpeed1" => st.on = speed == 1,
-                "btnSpeed2" => st.on = speed == 2,
-                "btnSpeed3" => st.on = speed == 3,
-                "budget" => st.text = Some(money.clone()),
-                "timeofday" => st.text = Some(clock.clone()),
-                "survivors" => st.text = Some(injured.to_string()),
-                "countdown" => st.text = Some("100".into()),
-                "bmpCountdownBG" => {}
-                _ => {}
-            }
-            if let Some(g) = id
-                .strip_prefix("btnGroup")
-                .and_then(|n| n.parse::<usize>().ok())
-            {
-                let filled = groups_filled
-                    .get(g.wrapping_sub(1))
-                    .copied()
-                    .unwrap_or(false);
-                st.text_color = Some(if filled {
-                    Color32::WHITE
-                } else {
-                    Color32::from_gray(140)
-                });
-            }
-            st
-        });
+                match id {
+                    "btnFireDept" | "btnPolice" | "btnAmbulance" | "btnTHW" => {
+                        st.on = menu.as_deref() == Some(id);
+                        st.disabled = !has_dept.contains(&id);
+                    }
+                    "btnGroup" => st.on = self.hud.group_store,
+                    "btnSpeed0" => st.on = speed == 0,
+                    "btnSpeed1" => st.on = speed == 1,
+                    "btnSpeed2" => st.on = speed == 2,
+                    "btnSpeed3" => st.on = speed == 3,
+                    "budget" => {
+                        st.text = Some(if modern {
+                            format!("€ {money}")
+                        } else {
+                            money.clone()
+                        });
+                    }
+                    "timeofday" => {
+                        st.text = Some(clock.clone());
+                        st.caption = Some("Time");
+                    }
+                    "survivors" => {
+                        st.text = Some(injured.to_string());
+                        st.caption = Some("Injured");
+                    }
+                    "countdown" => {
+                        st.text = Some("100".into());
+                        st.caption = Some("Score");
+                    }
+                    "bmpCountdownBG" => {}
+                    _ => {}
+                }
+                if let Some(g) = id
+                    .strip_prefix("btnGroup")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    let filled = groups_filled
+                        .get(g.wrapping_sub(1))
+                        .copied()
+                        .unwrap_or(false);
+                    st.text_color = Some(if filled {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_gray(140)
+                    });
+                }
+                st
+            },
+        );
         // mouse wheel over the buttons: next / previous page
         if clicks.hovered.iter().any(|h| h.starts_with("button")) && pages > 1 {
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
@@ -349,14 +416,26 @@ impl App {
     }
 
     fn hud_infobar(&mut self, ui: &mut egui::Ui, vfs: &oe_vfs::Vfs, d: &Dialog, mut place: Place) {
+        let modern = self.hud.modern;
+        let panels: Vec<Rect> = hud::union(d, &["selection", "passengers", "infotext"], 6.0)
+            .into_iter()
+            .collect();
         if self.hud.info_closed {
             place.origin.y = ui.max_rect().bottom() - 13.0 * place.scale;
-            let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "info", |e| {
-                State {
+            let clicks = hud::draw_any(
+                modern,
+                ui,
+                &mut self.hud.textures,
+                vfs,
+                d,
+                place,
+                "info",
+                &[],
+                |e| State {
                     hidden: e.id != "btnOpen",
                     ..State::default()
-                }
-            });
+                },
+            );
             if clicks.left.iter().any(|c| c == "btnOpen") {
                 self.hud.info_closed = false;
             }
@@ -400,46 +479,63 @@ impl App {
             }
         }
         let has_sel = vehicle.is_some() || person.is_some();
-        let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "info", |e| {
-            let id = e.id.as_str();
-            let mut st = State::default();
-            let in_sel = d.in_box("selection", id).is_some_and(|x| x.rect == e.rect);
-            let in_pass = d.in_box("passengers", id).is_some_and(|x| x.rect == e.rect);
-            match id {
-                "btnOpen" => st.hidden = true,
-                "selected" if in_sel => {
-                    st.hidden = !has_sel;
-                    st.picture = picture.clone();
+        let icon_content = self.icon_content.clone();
+        let clicks = hud::draw_any(
+            modern,
+            ui,
+            &mut self.hud.textures,
+            vfs,
+            d,
+            place,
+            "info",
+            &panels,
+            |e| {
+                let id = e.id.as_str();
+                let mut st = State::default();
+                let in_sel = d.in_box("selection", id).is_some_and(|x| x.rect == e.rect);
+                let in_pass = d.in_box("passengers", id).is_some_and(|x| x.rect == e.rect);
+                match id {
+                    "btnOpen" => st.hidden = true,
+                    "selected" if in_sel => {
+                        st.hidden = !has_sel;
+                        st.picture = picture.clone();
+                        st.picture_content = picture
+                            .as_ref()
+                            .and_then(|t| icon_content.get(&t.id()).copied());
+                    }
+                    "selstate" if in_sel => st.hidden = !has_sel,
+                    "infotext" => st.text = Some(name.clone()),
+                    _ if id.starts_with("trans") || id == "contam" || id == "repair" => {
+                        st.hidden = true
+                    }
+                    "selectedinfo" | "selstate" | "0" | "1" => st.hidden = true,
+                    _ => {}
                 }
-                "selstate" if in_sel => st.hidden = !has_sel,
-                "infotext" => st.text = Some(name.clone()),
-                _ if id.starts_with("trans") || id == "contam" || id == "repair" => {
-                    st.hidden = true
-                }
-                "selectedinfo" | "selstate" | "0" | "1" => st.hidden = true,
-                _ => {}
-            }
-            if in_pass {
-                if let Some(n) = id
-                    .strip_prefix("seat")
-                    .and_then(|r| r.trim_end_matches("state").parse::<usize>().ok())
-                {
-                    match seats.get(n) {
-                        Some((_, tex)) => {
-                            if !id.ends_with("state") {
-                                st.picture = tex.clone();
-                                st.text = tex.is_none().then(|| format!("{}", n + 1));
+                if in_pass {
+                    if let Some(n) = id
+                        .strip_prefix("seat")
+                        .and_then(|r| r.trim_end_matches("state").parse::<usize>().ok())
+                    {
+                        match seats.get(n) {
+                            Some((_, tex)) => {
+                                if !id.ends_with("state") {
+                                    st.picture = tex.clone();
+                                    st.picture_content = tex
+                                        .as_ref()
+                                        .and_then(|t| icon_content.get(&t.id()).copied());
+                                    st.text = tex.is_none().then(|| format!("{}", n + 1));
+                                }
                             }
+                            None => st.hidden = true,
                         }
-                        None => st.hidden = true,
                     }
                 }
-            }
-            if d.in_box("transports", id).is_some_and(|x| x.rect == e.rect) {
-                st.hidden = true;
-            }
-            st
-        });
+                if d.in_box("transports", id).is_some_and(|x| x.rect == e.rect) {
+                    st.hidden = true;
+                }
+                st
+            },
+        );
         for c in clicks.left {
             if c == "btnClose" {
                 self.hud.info_closed = true;
@@ -458,14 +554,27 @@ impl App {
     }
 
     fn hud_radar(&mut self, ui: &mut egui::Ui, vfs: &oe_vfs::Vfs, d: &Dialog, mut place: Place) {
+        let modern = self.hud.modern;
+        let panels: Vec<Rect> =
+            hud::union(d, &["radar_map", "radar_position1", "radar_vehicles"], 7.0)
+                .into_iter()
+                .collect();
         if self.hud.radar_closed {
             place.origin.y = ui.max_rect().bottom() - 201.0 * place.scale;
-            let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "radar", |e| {
-                State {
+            let clicks = hud::draw_any(
+                modern,
+                ui,
+                &mut self.hud.textures,
+                vfs,
+                d,
+                place,
+                "radar",
+                &[],
+                |e| State {
                     hidden: e.id != "btnOpen",
                     ..State::default()
-                }
-            });
+                },
+            );
             if clicks.left.iter().any(|c| c == "btnOpen") {
                 self.hud.radar_closed = false;
             }
@@ -473,21 +582,31 @@ impl App {
         }
         let hide = self.hud.radar_hide;
         let cams = self.hud.cams;
-        let clicks = hud::draw(ui, &mut self.hud.textures, vfs, d, place, "radar", |e| {
-            let mut st = State::default();
-            match e.id.as_str() {
-                "btnOpen" | "radar_square" => st.hidden = true,
-                "radar_fires" => st.on = hide[0],
-                "radar_injuries" => st.on = hide[1],
-                "radar_men" => st.on = hide[2],
-                "radar_vehicles" => st.on = hide[3],
-                "radar_position1" => st.on = cams[0].is_some(),
-                "radar_position2" => st.on = cams[1].is_some(),
-                "radar_position3" => st.on = cams[2].is_some(),
-                _ => {}
-            }
-            st
-        });
+        let clicks = hud::draw_any(
+            modern,
+            ui,
+            &mut self.hud.textures,
+            vfs,
+            d,
+            place,
+            "radar",
+            &panels,
+            |e| {
+                let mut st = State::default();
+                match e.id.as_str() {
+                    "btnOpen" | "radar_square" => st.hidden = true,
+                    "radar_fires" => st.on = hide[0],
+                    "radar_injuries" => st.on = hide[1],
+                    "radar_men" => st.on = hide[2],
+                    "radar_vehicles" => st.on = hide[3],
+                    "radar_position1" => st.on = cams[0].is_some(),
+                    "radar_position2" => st.on = cams[1].is_some(),
+                    "radar_position3" => st.on = cams[2].is_some(),
+                    _ => {}
+                }
+                st
+            },
+        );
         // the map itself
         let Some(world) = self.world.clone() else {
             return;

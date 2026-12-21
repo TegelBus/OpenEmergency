@@ -47,6 +47,8 @@ extinguishers, with the game's own flame and smoke effects.
 | Vehicles and persons placed on the map are real units (stations, dispatch) | ✅ |
 | Unit groups 1–6 | ✅ |
 | The original HUD from the game's own layout files (navigator, info bar, radar) — a mod's changed HUD files are used too | ✅ |
+| Modern look for that same HUD layout (Options → Modern HUD; off = the original pictures) | ✅ |
+| Alarming station units of a mod via groups 1–6 (also when the target click lands on a building) | ✅ |
 | Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 
