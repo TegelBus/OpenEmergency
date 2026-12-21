@@ -89,7 +89,7 @@ impl Builder<'_> {
         }
         for part in proto.parts() {
             let local = Mat4::from_translation(Vec3::from(part.position))
-                * Mat4::from_mat3(rotation_from_rows(&part.rotation));
+                * Mat4::from_mat3(rotation_from_rows(&part.rotation).transpose());
             let kind = match part.group.as_str() {
                 "Wheels" => PartKind::Wheel {
                     steering: part.steering,
@@ -158,10 +158,37 @@ pub struct UnitEntry {
     pub price: Option<i32>,
     pub speed: Option<f32>,
     pub icon: Option<Arc<Texture>>,
+    /// Id from unit.xml, e.g. "RTW" or "FIREFIGHTER".
+    pub id: String,
+    pub space: Option<i32>,
+    /// Crew types: (personnel id, how many come with the vehicle).
+    pub personnel: Vec<(String, u32)>,
 }
 
 /// All vehicle units of the game (and active mod) available in free play.
 pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
+    scan_units(
+        vfs,
+        "units/vehicles/",
+        &["big.dds", "icon_on.dds", "icon.dds"],
+    )
+}
+
+/// Every kind of crew member (`Units/Personnel`), e.g. FIREFIGHTER, DOCTOR.
+pub fn personnel_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
+    scan_units(
+        vfs,
+        "units/personnel/",
+        &[
+            "portr_norm_on.dds",
+            "portr_male_on.dds",
+            "big_norm.dds",
+            "big_male.dds",
+        ],
+    )
+}
+
+fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str]) -> Vec<UnitEntry> {
     let mut out = Vec::new();
     let roots: Vec<_> = vfs
         .layer_roots()
@@ -169,7 +196,7 @@ pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
         .map(|p| p.to_path_buf())
         .collect();
     for (key, real) in vfs.files() {
-        let Some(rest) = key.strip_prefix("units/vehicles/") else {
+        let Some(rest) = key.strip_prefix(prefix) else {
             continue;
         };
         if !rest.ends_with("/unit.xml") {
@@ -199,7 +226,7 @@ pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
             .trim()
             .to_string();
         let folder = key.trim_end_matches("unit.xml");
-        let icon = ["big.dds", "icon_on.dds", "icon.dds"].iter().find_map(|f| {
+        let icon = icons.iter().find_map(|f| {
             let p = format!("{folder}{f}");
             vfs.read(&p)
                 .ok()
@@ -209,11 +236,18 @@ pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
         out.push(UnitEntry {
             department,
             key: key_folder,
-            name: if name.is_empty() { def.id } else { name },
+            name: if name.is_empty() {
+                def.id.clone()
+            } else {
+                name
+            },
             prototype: params.prototype,
             price: params.price,
             speed: params.speed,
             icon,
+            id: def.id,
+            space: params.space,
+            personnel: params.personnel,
         });
     }
     out.sort_by(|a, b| a.department.cmp(&b.department).then(a.key.cmp(&b.key)));

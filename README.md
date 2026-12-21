@@ -13,9 +13,9 @@ from your own copy of the game.
 ## Status
 
 Pre-alpha. You can start **Free Play** or any campaign mission's map, with or
-without a mod, order emergency vehicles (the game's and the mod's), select
-them and send them anywhere on the map. There are no missions, persons or
-fires yet.
+without a mod, order emergency vehicles (the game's and the mod's), send
+them anywhere on the map, let their crews get out and walk around (with the
+game's own animations) and get back in. There are no missions or fires yet.
 
 | Part | Status |
 |---|---|
@@ -28,9 +28,9 @@ fires yet.
 | Order units (incl. mod units), select, drive with pathfinding | ✅ |
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
-| Persons (skinned models, need `.vmo` animations) | ⏳ |
+| Persons: skinned models, `.vmo` animations, crews get out/in | ✅ |
 | Particles, fire, smoke, night lighting | ⏳ |
-| Crews (persons getting out), unit commands, helicopters, boats | ⏳ |
+| Unit commands (extinguish, treat, arrest, …), helicopters, boats | ⏳ |
 | Script engine (missions, mod scripts) | ⏳ |
 | `.e4mod` packages | ⏳ |
 
@@ -51,6 +51,9 @@ command-line tool.
 | Drive there | right-click on the map |
 | Blue lights on/off | B |
 | Send home | Delete |
+| Crew out | U (vehicle selected) |
+| Select more persons | Shift + click |
+| Walk there / get in | right-click on the map / on a vehicle |
 | Menu | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.

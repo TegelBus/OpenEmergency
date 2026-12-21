@@ -62,6 +62,15 @@ pub struct DynamicModel {
     pub transform: Mat4,
 }
 
+/// A skinned model (person, animal) posed this frame: one vertex list per
+/// surface of `model`.
+#[derive(Clone)]
+pub struct SkinnedModel {
+    pub model: Arc<ModelAsset>,
+    pub surfaces: Vec<Vec<[f32; 8]>>,
+    pub transform: Mat4,
+}
+
 /// A glowing light (headlights, blue lights).
 #[derive(Clone, Copy)]
 pub struct Corona {
@@ -82,6 +91,7 @@ pub struct Ring {
 #[derive(Clone, Default)]
 pub struct FrameScene {
     pub dynamic: Vec<DynamicModel>,
+    pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
     pub rings: Vec<Ring>,
 }
@@ -736,11 +746,16 @@ impl WorldRenderer {
     }
 
     unsafe fn ensure_dynamic(&mut self, gl: &glow::Context, scene: &FrameScene) {
-        for d in &scene.dynamic {
-            let key = Arc::as_ptr(&d.model) as usize;
+        let models = scene
+            .dynamic
+            .iter()
+            .map(|d| &d.model)
+            .chain(scene.skinned.iter().map(|d| &d.model));
+        for model in models {
+            let key = Arc::as_ptr(model) as usize;
             if !self.dynamic.contains_key(&key) {
-                let surfaces = self.upload_model(gl, &d.model);
-                self.dynamic.insert(key, (d.model.clone(), surfaces));
+                let surfaces = self.upload_model(gl, model);
+                self.dynamic.insert(key, (model.clone(), surfaces));
             }
         }
     }
@@ -807,6 +822,23 @@ impl WorldRenderer {
             }
         }
         gl.uniform_1_f32(u_spec.as_ref(), 0.0);
+        for d in &scene.skinned {
+            let c = d.transform.transform_point3(Vec3::from(d.model.center()));
+            if !sphere_visible(planes, c.extend(d.model.radius())) {
+                continue;
+            }
+            let Some((_, surfaces)) = self.dynamic.get(&(Arc::as_ptr(&d.model) as usize)) else {
+                continue;
+            };
+            drawn += 1;
+            gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &d.transform.to_cols_array());
+            for (s, verts) in surfaces.iter().zip(&d.surfaces) {
+                bind(s);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(s.mesh.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(verts), glow::STREAM_DRAW);
+                gl.draw_elements(glow::TRIANGLES, s.mesh.count, glow::UNSIGNED_INT, 0);
+            }
+        }
         drawn
     }
 

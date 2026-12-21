@@ -10,6 +10,7 @@ pub mod modinfo;
 pub mod packed;
 pub mod unit;
 pub mod v3o;
+pub mod vmo;
 
 pub use packed::{is_packed, pack, unpack, unpack_if_packed};
 pub use v3o::Model;

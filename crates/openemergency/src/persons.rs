@@ -1,0 +1,226 @@
+//! Crew members and other persons walking around the map.
+
+use std::sync::Arc;
+
+use glam::{Mat4, Vec2, Vec3};
+use oe_assets::nav::NavGrid;
+use oe_assets::PersonAsset;
+use oe_formats::e4m::Map;
+
+use crate::world_renderer::{FrameScene, Ring, SkinnedModel};
+
+/// World units per second.
+const WALK_SPEED: f32 = 95.0;
+const RUN_SPEED: f32 = 260.0;
+/// Paths longer than this are run.
+const RUN_DISTANCE: f32 = 900.0;
+const TURN_RATE: f32 = 9.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Task {
+    Idle,
+    Moving,
+    /// Walking to a vehicle to get in.
+    Boarding(u32),
+}
+
+pub struct Person {
+    pub id: u32,
+    /// Personnel id from unit.xml (FIREFIGHTER, DOCTOR, …).
+    pub unit: String,
+    /// Name for the panel, e.g. "Fire Fighter".
+    pub title: String,
+    pub asset: Arc<PersonAsset>,
+    pub position: Vec2,
+    pub heading: f32,
+    pub path: Vec<Vec2>,
+    pub next: usize,
+    pub running: bool,
+    pub task: Task,
+    anim: &'static str,
+    anim_time: f32,
+    moving: bool,
+    pub transform: Mat4,
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+impl Person {
+    pub fn new(
+        id: u32,
+        unit: &str,
+        title: &str,
+        asset: Arc<PersonAsset>,
+        position: Vec2,
+        heading: f32,
+    ) -> Person {
+        Person {
+            id,
+            unit: unit.to_string(),
+            title: title.to_string(),
+            asset,
+            position,
+            heading,
+            path: Vec::new(),
+            next: 0,
+            running: false,
+            task: Task::Idle,
+            anim: "idle",
+            anim_time: (id as f32 * 977.0) % 5000.0,
+            moving: false,
+            transform: Mat4::IDENTITY,
+        }
+    }
+
+    pub fn walk_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
+        match nav.find_path(self.position, to) {
+            Some(path) if path.len() >= 2 => {
+                let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+                self.running = length > RUN_DISTANCE;
+                self.path = path;
+                self.next = 1;
+                self.task = Task::Moving;
+                true
+            }
+            Some(_) => {
+                self.stop();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.path.clear();
+        self.next = 0;
+        self.task = Task::Idle;
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.next < self.path.len()
+    }
+
+    /// Returns true when the person has reached the end of its path.
+    pub fn update(&mut self, dt: f32, map: &Map) -> bool {
+        let mut arrived = false;
+        let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
+        let mut step = speed * dt;
+        let was_moving = self.is_moving();
+        while self.next < self.path.len() && step > 0.0 {
+            let target = self.path[self.next];
+            let to = target - self.position;
+            let dist = to.length();
+            if dist <= step {
+                self.position = target;
+                step -= dist;
+                self.next += 1;
+                continue;
+            }
+            let want = to.y.atan2(to.x);
+            let diff = wrap_angle(want - self.heading);
+            self.heading = wrap_angle(self.heading + diff.clamp(-TURN_RATE * dt, TURN_RATE * dt));
+            // turn on the spot first when facing the wrong way
+            if diff.abs() < 1.2 {
+                self.position += to / dist * step;
+            }
+            step = 0.0;
+        }
+        if was_moving && !self.is_moving() {
+            self.path.clear();
+            self.next = 0;
+            arrived = true;
+            if self.task == Task::Moving {
+                self.task = Task::Idle;
+            }
+        }
+        let moving = self.is_moving();
+        let anim: &'static str = if !moving {
+            "idle"
+        } else if self.running {
+            "run"
+        } else {
+            "walk"
+        };
+        if anim != self.anim {
+            self.anim = anim;
+            self.anim_time = 0.0;
+        }
+        self.moving = moving;
+        self.anim_time += dt * 1000.0;
+        let z = map.height_at(self.position.x, self.position.y);
+        self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))
+            * Mat4::from_rotation_z(self.heading);
+        arrived
+    }
+
+    pub fn place(&mut self, map: &Map) {
+        self.update(0.0, map);
+    }
+
+    pub fn center(&self) -> Vec3 {
+        self.transform
+            .transform_point3(Vec3::Z * self.asset.height * 0.5)
+    }
+
+    pub fn draw(&self, scene: &mut FrameScene, selected: bool) {
+        let anim = self.asset.animation(self.anim);
+        let pose = self.asset.pose(anim, self.anim_time, true);
+        scene.skinned.push(SkinnedModel {
+            model: self.asset.model.clone(),
+            surfaces: self.asset.skin(&pose),
+            transform: self.transform,
+        });
+        if selected {
+            scene.rings.push(Ring {
+                center: self.transform.transform_point3(Vec3::ZERO),
+                radius: 32.0,
+                color: [0.35, 0.95, 0.45, 1.0],
+            });
+        }
+    }
+}
+
+/// The person under a ray, if any: (distance along the ray, id).
+pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
+    let mut best: Option<(f32, u32)> = None;
+    for p in persons {
+        let c = p.center();
+        let r = p.asset.height * 0.4;
+        let t = (c - origin).dot(dir);
+        if t < 0.0 {
+            continue;
+        }
+        if (origin + dir * t).distance_squared(c) <= r * r && best.is_none_or(|b| t < b.0) {
+            best = Some((t, p.id));
+        }
+    }
+    best
+}
+
+/// Spots around `center` for a group, so they don't all stand on one point.
+pub fn formation(center: Vec2, count: usize, spacing: f32) -> Vec<Vec2> {
+    let cols = (count as f32).sqrt().ceil().max(1.0) as usize;
+    (0..count)
+        .map(|i| {
+            let (x, y) = ((i % cols) as f32, (i / cols) as f32);
+            let off = (cols as f32 - 1.0) / 2.0;
+            center + Vec2::new((x - off) * spacing, (y - off) * spacing)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formation_is_centred() {
+        let f = formation(Vec2::new(100.0, 100.0), 4, 50.0);
+        let mean = f.iter().copied().sum::<Vec2>() / 4.0;
+        assert!(mean.distance(Vec2::new(100.0, 100.0)) < 1e-3);
+        assert_eq!(formation(Vec2::ZERO, 1, 50.0), vec![Vec2::ZERO]);
+    }
+}

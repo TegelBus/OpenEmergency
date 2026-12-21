@@ -9,11 +9,13 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Str
 use eframe::{egui_glow, glow};
 use glam::{Vec2 as V2, Vec3};
 use oe_assets::{
-    load_vehicle, load_world, unit_catalog, TextureCache, UnitEntry, VehicleAsset, WorldAsset,
+    load_person, load_vehicle, load_world, personnel_catalog, unit_catalog, PersonAsset,
+    TextureCache, UnitEntry, VehicleAsset, WorldAsset,
 };
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
 use std::collections::HashMap;
 
+use crate::persons::{self, Person, Task};
 use crate::units::{self, Vehicle};
 use crate::viewer::{self, StartupArgs};
 use crate::world_renderer::{FrameScene, Ring, RtsCamera, WorldDrawOptions, WorldRenderer};
@@ -81,6 +83,13 @@ pub struct App {
     vehicle_assets: HashMap<String, Arc<VehicleAsset>>,
     vehicle_textures: Option<TextureCache>,
     selected: Option<u32>,
+    persons: Vec<Person>,
+    selected_persons: Vec<u32>,
+    personnel: Vec<UnitEntry>,
+    person_assets: HashMap<String, Option<Arc<PersonAsset>>>,
+    animations: oe_assets::person::AnimationCache,
+    portraits: HashMap<String, egui::TextureHandle>,
+    test_unload: bool,
     /// Index into `catalog` of the unit being ordered (waiting for a click).
     placing: Option<usize>,
     next_id: u32,
@@ -146,6 +155,13 @@ impl App {
             vehicle_assets: HashMap::new(),
             vehicle_textures: None,
             selected: None,
+            persons: Vec::new(),
+            selected_persons: Vec::new(),
+            personnel: Vec::new(),
+            person_assets: HashMap::new(),
+            animations: Default::default(),
+            portraits: HashMap::new(),
+            test_unload: args.unload,
             placing: None,
             next_id: 1,
             sim_time: 0.0,
@@ -801,6 +817,10 @@ impl App {
     fn start_session(&mut self, ctx: &egui::Context) {
         self.vehicles.clear();
         self.selected = None;
+        self.persons.clear();
+        self.selected_persons.clear();
+        self.person_assets.clear();
+        self.portraits.clear();
         self.placing = None;
         self.order_marker = None;
         self.sim_time = 0.0;
@@ -824,6 +844,17 @@ impl App {
             }
         }
         self.department = 0;
+        self.personnel = personnel_catalog(&vfs);
+        for u in &self.personnel {
+            if let Some(icon) = &u.icon {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                let tex = ctx.load_texture(&u.id, img, egui::TextureOptions::LINEAR);
+                self.portraits.insert(u.id.to_uppercase(), tex);
+            }
+        }
 
         // test runs: order units right away and let time pass
         let wanted = std::mem::take(&mut self.test_spawn);
@@ -845,6 +876,26 @@ impl App {
                 self.simulate(1.0 / 30.0);
             }
             self.test_sim = 0.0;
+            if std::mem::take(&mut self.test_unload) {
+                let ids: Vec<u32> = self.vehicles.iter().map(|v| v.id).collect();
+                for id in ids {
+                    self.unload(id);
+                }
+                for _ in 0..30 {
+                    self.simulate(1.0 / 30.0);
+                }
+                println!("{} persons on foot", self.persons.len());
+                self.selected_persons = self.persons.iter().map(|p| p.id).collect();
+                self.selected = None;
+                // and let them walk a few steps
+                if let Some(v) = self.vehicles.last() {
+                    let ahead = v.transform.transform_point3(Vec3::new(-450.0, -250.0, 0.0));
+                    self.order_persons(ahead, None);
+                }
+                for _ in 0..40 {
+                    self.simulate(1.0 / 30.0);
+                }
+            }
             // look at the last ordered unit
             if let Some(v) = self.vehicles.last() {
                 for v in &self.vehicles {
@@ -918,6 +969,16 @@ impl App {
             heading,
         );
         self.next_id += 1;
+        for (id, count) in &unit.personnel {
+            for _ in 0..*count {
+                v.crew.push(id.to_uppercase());
+            }
+        }
+        v.capacity = unit
+            .space
+            .map_or(0, |s| s.max(0) as usize)
+            .max(v.crew.len())
+            .max(1);
         v.update_transform(&world.map);
         if !v.drive_to(&world.nav, to) {
             self.toast(format!("The {} can't get there", unit.name));
@@ -926,7 +987,137 @@ impl App {
             .destination()
             .map(|d| (Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
         self.selected = Some(v.id);
+        self.selected_persons.clear();
         self.vehicles.push(v);
+    }
+
+    fn person_asset(&mut self, prototype: &str) -> Option<Arc<PersonAsset>> {
+        if let Some(a) = self.person_assets.get(prototype) {
+            return a.clone();
+        }
+        let vfs = self.vfs.clone()?;
+        let textures = self
+            .vehicle_textures
+            .get_or_insert_with(|| TextureCache::new(&vfs));
+        let asset = match load_person(&vfs, textures, &mut self.animations, prototype) {
+            Ok(a) => Some(Arc::new(a)),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        };
+        self.person_assets
+            .insert(prototype.to_string(), asset.clone());
+        asset
+    }
+
+    /// Let the crew of a vehicle get out.
+    fn unload(&mut self, vehicle: u32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(vi) = self.vehicles.iter().position(|v| v.id == vehicle) else {
+            return;
+        };
+        if self.vehicles[vi].is_moving() {
+            self.vehicles[vi].stop();
+        }
+        let crew = std::mem::take(&mut self.vehicles[vi].crew);
+        let mut kept = Vec::new();
+        let mut out = 0;
+        for id in crew {
+            let Some(entry) = self
+                .personnel
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(&id))
+                .cloned()
+            else {
+                kept.push(id);
+                continue;
+            };
+            let Some(asset) = self.person_asset(&entry.prototype) else {
+                kept.push(id);
+                continue;
+            };
+            let v = &self.vehicles[vi];
+            // get out on both sides, spread along the vehicle
+            let side = if out % 2 == 0 { -1.0 } else { 1.0 };
+            let along = ((out / 2) as f32 - 0.5) * 55.0;
+            let local = Vec3::new(
+                v.asset.center.x + along,
+                side * (v.asset.size.y * 0.5 + 40.0),
+                0.0,
+            );
+            let p = v.transform.transform_point3(local);
+            let mut spot = V2::new(p.x, p.y);
+            if !world.nav_person.is_free(spot) {
+                spot = world.nav_person.nearest_free(spot).unwrap_or(spot);
+            }
+            let heading = v.heading + side * std::f32::consts::FRAC_PI_2;
+            let mut person =
+                Person::new(self.next_id, &entry.id, &entry.name, asset, spot, heading);
+            self.next_id += 1;
+            person.place(&world.map);
+            self.persons.push(person);
+            out += 1;
+        }
+        self.vehicles[vi].crew = kept;
+        if out == 0 {
+            self.toast("Nobody to get out");
+        }
+    }
+
+    fn selected_vehicle_id(&self) -> Option<u32> {
+        self.selected
+    }
+
+    /// Send the selected persons somewhere, or into a vehicle.
+    fn order_persons(&mut self, dest: Vec3, vehicle: Option<u32>) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let ids = self.selected_persons.clone();
+        if let Some(vid) = vehicle {
+            let Some(v) = self.vehicles.iter().find(|v| v.id == vid) else {
+                return;
+            };
+            let free = v.capacity.saturating_sub(v.crew.len());
+            let center = v.transform.transform_point3(v.asset.center);
+            let side = v.transform.transform_vector3(Vec3::Y) * (v.asset.size.y * 0.5 + 35.0);
+            let spot = V2::new(center.x - side.x, center.y - side.y);
+            let mut boarding = 0;
+            for p in self.persons.iter_mut().filter(|p| ids.contains(&p.id)) {
+                if boarding >= free {
+                    break;
+                }
+                if p.walk_to(&world.nav_person, spot) {
+                    p.task = Task::Boarding(vid);
+                    boarding += 1;
+                }
+            }
+            if boarding < ids.len() {
+                self.toast("Not everybody fits in");
+            }
+            return;
+        }
+        let center = V2::new(dest.x, dest.y);
+        let spots = persons::formation(center, ids.len(), 50.0);
+        let mut failed = false;
+        for (p, spot) in self
+            .persons
+            .iter_mut()
+            .filter(|p| ids.contains(&p.id))
+            .zip(spots)
+        {
+            failed |= !p.walk_to(&world.nav_person, spot);
+        }
+        if failed {
+            self.toast("Can't get there on foot");
+        }
+        self.order_marker = Some((
+            Vec3::new(dest.x, dest.y, world.map.height_at(dest.x, dest.y)),
+            0.0,
+        ));
     }
 
     fn selected_vehicle(&mut self) -> Option<&mut Vehicle> {
@@ -975,6 +1166,34 @@ impl App {
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
         }
+        let mut boarded = Vec::new();
+        for p in &mut self.persons {
+            if p.update(dt, &world.map) {
+                if let Task::Boarding(vid) = p.task {
+                    boarded.push((p.id, vid));
+                }
+            }
+        }
+        for (pid, vid) in boarded {
+            let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) else {
+                if let Some(p) = self.persons.iter_mut().find(|p| p.id == pid) {
+                    p.task = Task::Idle;
+                }
+                continue;
+            };
+            let Some(pi) = self.persons.iter().position(|p| p.id == pid) else {
+                continue;
+            };
+            if v.crew.len() < v.capacity
+                && self.persons[pi].position.distance(v.position) < v.asset.size.x
+            {
+                v.crew.push(self.persons[pi].unit.to_uppercase());
+                self.persons.remove(pi);
+                self.selected_persons.retain(|id| *id != pid);
+            } else {
+                self.persons[pi].task = Task::Idle;
+            }
+        }
         let before = self.vehicles.len();
         self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
         if self.vehicles.len() != before
@@ -1000,6 +1219,9 @@ impl App {
         let mut scene = FrameScene::default();
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
+        }
+        for p in &self.persons {
+            p.draw(&mut scene, self.selected_persons.contains(&p.id));
         }
         if let Some((p, age)) = self.order_marker {
             let k = age / 1.2;
@@ -1100,15 +1322,18 @@ impl App {
         self.draw_minimap(ui, rect, &world);
         self.unit_bar(ui, rect);
         self.selection_panel(ui, rect);
+        self.persons_panel(ui, rect);
 
         let hint = if let Some(i) = self.placing {
             format!(
                 "Click on the map where the {} should go · right-click or Esc: cancel",
                 self.catalog[i].name
             )
-        } else if self.selected.is_some() {
-            "Right-click: drive there · B: blue lights · Del: send home · WASD/scroll: camera"
+        } else if !self.selected_persons.is_empty() {
+            "Right-click: walk there · right-click a vehicle: get in · Shift+click: add to selection"
                 .to_string()
+        } else if self.selected.is_some() {
+            "Right-click: drive there · U: crew out · B: blue lights · Del: send home".to_string()
         } else {
             "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
         };
@@ -1170,6 +1395,11 @@ impl App {
         if ui.input(|i| i.key_pressed(Key::Delete)) {
             self.send_home();
         }
+        if ui.input(|i| i.key_pressed(Key::U)) {
+            if let Some(id) = self.selected_vehicle_id() {
+                self.unload(id);
+            }
+        }
         let Some(pos) = response.interact_pointer_pos() else {
             return;
         };
@@ -1180,13 +1410,47 @@ impl App {
                     self.order_unit(index, p);
                 }
             } else {
-                self.selected = units::pick_vehicle(&self.vehicles, origin, dir);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let vehicle = units::pick_vehicle(&self.vehicles, origin, dir).and_then(|id| {
+                    let v = self.vehicles.iter().find(|v| v.id == id)?;
+                    Some(((v.center() - origin).dot(dir), id))
+                });
+                let person = persons::pick_person(&self.persons, origin, dir);
+                match (person, vehicle) {
+                    (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => {
+                        if shift {
+                            if let Some(i) = self.selected_persons.iter().position(|x| *x == p.1) {
+                                self.selected_persons.remove(i);
+                            } else {
+                                self.selected_persons.push(p.1);
+                            }
+                        } else {
+                            self.selected_persons = vec![p.1];
+                        }
+                        self.selected = None;
+                    }
+                    (_, Some(v)) => {
+                        self.selected = Some(v.1);
+                        self.selected_persons.clear();
+                    }
+                    _ => {
+                        if !shift {
+                            self.selected = None;
+                            self.selected_persons.clear();
+                        }
+                    }
+                }
             }
         } else if response.secondary_clicked() {
             if self.placing.take().is_some() {
                 return;
             }
-            if self.selected.is_some() {
+            if !self.selected_persons.is_empty() {
+                let vehicle = units::pick_vehicle(&self.vehicles, origin, dir);
+                if let Some(p) = units::pick_ground(&world.map, origin, dir) {
+                    self.order_persons(p, vehicle);
+                }
+            } else if self.selected.is_some() {
                 if let Some(p) = units::pick_ground(&world.map, origin, dir) {
                     self.send_selected(p);
                 }
@@ -1301,8 +1565,10 @@ impl App {
             v.is_moving(),
             v.speed,
         );
+        let crew = v.crew.clone();
+        let capacity = v.capacity;
         let ctx = ui.ctx().clone();
-        let (mut toggle, mut stop, mut home) = (false, false, false);
+        let (mut toggle, mut stop, mut home, mut unload) = (false, false, false, false);
         egui::Area::new(ui.scope_id().with("selection"))
             .fixed_pos(rect.left_top() + Vec2::new(12.0, 86.0))
             .show(&ctx, |ui| {
@@ -1331,6 +1597,23 @@ impl App {
                             stop = ui.add_enabled(moving, egui::Button::new("Stop")).clicked();
                             home = ui.button("Send home").clicked();
                         });
+                        ui.add_space(6.0);
+                        ui.label(format!("Crew {}/{}", crew.len(), capacity));
+                        ui.horizontal_wrapped(|ui| {
+                            for c in &crew {
+                                match self.portraits.get(c) {
+                                    Some(t) => {
+                                        ui.add(portrait(t, 34.0)).on_hover_text(c);
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(c).small());
+                                    }
+                                }
+                            }
+                        });
+                        unload = ui
+                            .add_enabled(!crew.is_empty(), egui::Button::new("Crew out (U)"))
+                            .clicked();
                     });
             });
         if let Some(v) = self.selected_vehicle() {
@@ -1343,6 +1626,69 @@ impl App {
         }
         if home {
             self.send_home();
+        }
+        if unload {
+            self.unload(id);
+        }
+    }
+
+    /// Who is selected on foot.
+    fn persons_panel(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        if self.selected_persons.is_empty() {
+            return;
+        }
+        let chosen: Vec<(String, String, bool)> = self
+            .persons
+            .iter()
+            .filter(|p| self.selected_persons.contains(&p.id))
+            .map(|p| (p.unit.to_uppercase(), p.title.clone(), p.is_moving()))
+            .collect();
+        if chosen.is_empty() {
+            self.selected_persons.clear();
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut stop = false;
+        egui::Area::new(ui.scope_id().with("persons"))
+            .fixed_pos(rect.left_top() + Vec2::new(12.0, 86.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_width(276.0);
+                        if chosen.len() == 1 {
+                            ui.label(RichText::new(&chosen[0].1).size(18.0).strong());
+                            ui.label(if chosen[0].2 {
+                                "On the way"
+                            } else {
+                                "Waiting for orders"
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new(format!("{} persons", chosen.len()))
+                                    .size(18.0)
+                                    .strong(),
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for (unit, title, _) in &chosen {
+                                if let Some(t) = self.portraits.get(unit) {
+                                    ui.add(portrait(t, 44.0)).on_hover_text(title);
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        stop = ui.button("Stop").clicked();
+                    });
+            });
+        if stop {
+            for p in self.persons.iter_mut() {
+                if self.selected_persons.contains(&p.id) {
+                    p.stop();
+                }
+            }
         }
     }
 
@@ -1598,6 +1944,13 @@ impl App {
         }
         ctx.request_repaint();
     }
+}
+
+/// A unit picture at a given height, keeping its shape.
+fn portrait(t: &egui::TextureHandle, height: f32) -> egui::Image<'_> {
+    let [w, h] = t.resolution();
+    let width = height * w as f32 / h.max(1) as f32;
+    egui::Image::new(t).fit_to_exact_size(Vec2::new(width, height))
 }
 
 fn department_color(name: &str) -> Color32 {

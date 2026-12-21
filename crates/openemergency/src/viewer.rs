@@ -81,6 +81,8 @@ pub struct StartupArgs {
     pub spawn: Vec<String>,
     /// (test) seconds of game time to run before the first frame
     pub sim_seconds: f32,
+    /// (test) let the crews get out after `sim_seconds`
+    pub unload: bool,
 }
 
 struct ScreenshotJob {

@@ -1,0 +1,306 @@
+//! Persons and animals: skinned models driven by `.vmo` animations.
+//!
+//! The vertices of a skinned `.v3o` are stored in the space of the bone that
+//! moves them, so a pose is drawn by computing every bone's world matrix
+//! (parent × local, local from the animation) and putting each vertex
+//! through the matrices of its bones, weighted.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3};
+use oe_formats::e4p::Prototype;
+use oe_formats::vmo::{Animation, AnimationSet};
+use oe_formats::Model;
+use oe_vfs::Vfs;
+
+use crate::{build_asset, ModelAsset, TextureCache};
+
+/// Animations shared by many persons.
+pub const SHARED_ANIMATIONS: &str = "Models/Persons/adult_anim.vmo";
+
+#[derive(Debug, Clone, Copy)]
+struct Influence {
+    bone: u16,
+    weight: f32,
+    position: Vec3,
+    normal: Vec3,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersonAsset {
+    pub prototype: String,
+    pub name: String,
+    /// Surfaces, indices and textures; vertex positions are not usable
+    /// before skinning.
+    pub model: Arc<ModelAsset>,
+    pub bones: Vec<String>,
+    parents: Vec<Option<usize>>,
+    /// per model vertex
+    influences: Vec<Vec<Influence>>,
+    /// bind pose, relative to the parent bone
+    bind: Vec<Mat4>,
+    /// the model's own animations first, then the shared ones
+    sets: Vec<Arc<AnimationSet>>,
+    /// Height of the bind pose.
+    pub height: f32,
+}
+
+/// World matrices of every bone, relative to the person's feet.
+#[derive(Debug, Clone)]
+pub struct Pose {
+    pub bones: Vec<Mat4>,
+}
+
+/// Animation files loaded so far, by path.
+pub type AnimationCache = HashMap<String, Option<Arc<AnimationSet>>>;
+
+fn load_set(vfs: &Vfs, cache: &mut AnimationCache, path: &str) -> Option<Arc<AnimationSet>> {
+    cache
+        .entry(path.to_lowercase())
+        .or_insert_with(|| {
+            let data = vfs.read(path).ok()?;
+            AnimationSet::parse(&data).ok().map(Arc::new)
+        })
+        .clone()
+}
+
+fn row_major(m: &[f32; 16]) -> Mat4 {
+    Mat4::from_cols_array(m).transpose()
+}
+
+/// Load a person or animal prototype (`Prototypes/Persons/…e4p`).
+pub fn load_person(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    animations: &mut AnimationCache,
+    prototype: &str,
+) -> Result<PersonAsset, String> {
+    let data = vfs.read(prototype).map_err(|e| e.to_string())?;
+    let proto = Prototype::parse(&data).map_err(|e| format!("{prototype}: {e}"))?;
+    let name = proto.root.attr_str("Name").unwrap_or_default().to_string();
+    let model_path = proto
+        .model_name()
+        .ok_or_else(|| format!("{prototype}: no model"))?
+        .to_string();
+    let data = vfs.read(&model_path).map_err(|e| e.to_string())?;
+    let model = Model::parse(&data).map_err(|e| format!("{model_path}: {e}"))?;
+    let bones = model.bones();
+    if bones.is_empty() {
+        return Err(format!("{model_path}: not a skinned model"));
+    }
+
+    // influences per vertex; a vertex shared by two bones has its second
+    // position in a BP record
+    let blend: HashMap<(u32, usize), (Vec3, Vec3)> = model
+        .blend_vertices()
+        .into_iter()
+        .map(|b| {
+            (
+                (b.vertex, b.bone),
+                (Vec3::from(b.position), Vec3::from(b.normal)),
+            )
+        })
+        .collect();
+    let mut influences = vec![Vec::new(); model.vertices.len()];
+    for (bi, bone) in bones.iter().enumerate() {
+        for &(v, w) in &bone.weights {
+            let Some(vertex) = model.vertices.get(v as usize) else {
+                continue;
+            };
+            let (position, normal) = blend
+                .get(&(v, bi))
+                .copied()
+                .unwrap_or((Vec3::from(vertex.position), Vec3::from(vertex.normal)));
+            influences[v as usize].push(Influence {
+                bone: bi as u16,
+                weight: w,
+                position,
+                normal,
+            });
+        }
+    }
+    // a vertex owned by two bones lists the D position for the first and
+    // the BP position for the second; when both bones have a BP entry the
+    // lookup above already gave the right one
+    for inf in &mut influences {
+        let total: f32 = inf.iter().map(|i| i.weight).sum();
+        if total > 0.0 {
+            for i in inf.iter_mut() {
+                i.weight /= total;
+            }
+        }
+    }
+
+    let own_path = {
+        let stem = model_path
+            .rsplit_once('.')
+            .map_or(model_path.as_str(), |(a, _)| a);
+        format!("{stem}.vmo")
+    };
+    let mut sets = Vec::new();
+    if let Some(own) = load_set(vfs, animations, &own_path) {
+        sets.push(own);
+    }
+    if let Some(shared) = load_set(vfs, animations, &format!("mod:{SHARED_ANIMATIONS}")) {
+        if shared.bone_count == bones.len() {
+            sets.push(shared);
+        }
+    }
+    let bind_anim = sets
+        .iter()
+        .find_map(|s| s.get("BindPose"))
+        .ok_or_else(|| format!("{model_path}: no bind pose (.vmo missing)"))?;
+    let bind: Vec<Mat4> = bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            track_index(bind_anim, &b.name, i).map_or(Mat4::IDENTITY, |t| {
+                row_major(&bind_anim.bones[t].matrices[0])
+            })
+        })
+        .collect();
+
+    let mut asset = build_asset(vfs, textures, &model_path, &model);
+    // person textures use their alpha channel as a reflection mask
+    // (`AlphaReflection`), not for see-through parts
+    for surface in &mut asset.surfaces {
+        if let Some(t) = &surface.texture {
+            if t.has_alpha {
+                let mut opaque = (**t).clone();
+                opaque.has_alpha = false;
+                surface.texture = Some(Arc::new(opaque));
+            }
+        }
+    }
+    let mut person = PersonAsset {
+        prototype: prototype.to_string(),
+        name,
+        model: Arc::new(asset),
+        bones: bones.iter().map(|b| b.name.clone()).collect(),
+        parents: bones.iter().map(|b| b.parent).collect(),
+        influences,
+        bind,
+        sets,
+        height: 0.0,
+    };
+    let pose = person.pose(None, 0.0, false);
+    let mut top = 0f32;
+    for inf in &person.influences {
+        let p = skin_point(&pose, inf);
+        top = top.max(p.z);
+    }
+    person.height = top;
+    // bounds for culling and picking come from the bind pose
+    let mut model = (*person.model).clone();
+    let r = (top * 0.5).max(10.0);
+    model.bounds = [-r, -r, 0.0, r, r, top];
+    person.model = Arc::new(model);
+    Ok(person)
+}
+
+fn track_index(anim: &Animation, name: &str, guess: usize) -> Option<usize> {
+    match anim.bones.get(guess) {
+        Some(t) if t.name.eq_ignore_ascii_case(name) => Some(guess),
+        _ => anim
+            .bones
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name)),
+    }
+}
+
+fn skin_point(pose: &Pose, inf: &[Influence]) -> Vec3 {
+    inf.iter()
+        .map(|i| pose.bones[i.bone as usize].transform_point3(i.position) * i.weight)
+        .sum()
+}
+
+fn blend(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
+    if t <= 0.0 {
+        return *a;
+    }
+    let (sa, ra, ta) = a.to_scale_rotation_translation();
+    let (sb, rb, tb) = b.to_scale_rotation_translation();
+    Mat4::from_scale_rotation_translation(sa.lerp(sb, t), ra.slerp(rb, t), ta.lerp(tb, t))
+}
+
+impl PersonAsset {
+    pub fn animation(&self, name: &str) -> Option<&Animation> {
+        self.sets.iter().find_map(|s| s.get(name))
+    }
+
+    pub fn has_animation(&self, name: &str) -> bool {
+        self.animation(name).is_some()
+    }
+
+    /// The pose at `time_ms` into `anim` (the bind pose without one).
+    pub fn pose(&self, anim: Option<&Animation>, time_ms: f32, looping: bool) -> Pose {
+        let (i, j, t) = anim.map_or((0, 0, 0.0), |a| a.frame_at(time_ms, looping));
+        let mut world: Vec<Mat4> = Vec::with_capacity(self.bind.len());
+        for (b, name) in self.bones.iter().enumerate() {
+            let local = anim
+                .and_then(|a| {
+                    let k = track_index(a, name, b)?;
+                    let m = &a.bones[k].matrices;
+                    let (ma, mb) = (row_major(m.get(i)?), row_major(m.get(j)?));
+                    Some(blend(&ma, &mb, t))
+                })
+                .unwrap_or(self.bind[b]);
+            let w = match self.parents[b] {
+                Some(p) if p < world.len() => world[p] * local,
+                _ => local,
+            };
+            world.push(w);
+        }
+        Pose { bones: world }
+    }
+
+    /// Vertices of every surface in `pose` (same layout as the model).
+    pub fn skin(&self, pose: &Pose) -> Vec<Vec<[f32; 8]>> {
+        // skin each model vertex once, then copy into the surfaces
+        let skinned: Vec<(Vec3, Vec3)> = self
+            .influences
+            .iter()
+            .map(|inf| {
+                let mut p = Vec3::ZERO;
+                let mut n = Vec3::ZERO;
+                for i in inf {
+                    let m = &pose.bones[i.bone as usize];
+                    p += m.transform_point3(i.position) * i.weight;
+                    n += m.transform_vector3(i.normal) * i.weight;
+                }
+                (p, n.normalize_or(Vec3::Z))
+            })
+            .collect();
+        self.model
+            .surfaces
+            .iter()
+            .map(|s| {
+                s.vertices
+                    .iter()
+                    .zip(&s.source)
+                    .map(|(v, &src)| {
+                        let (p, n) = skinned
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or((Vec3::ZERO, Vec3::Z));
+                        [p.x, p.y, p.z, n.x, n.y, n.z, v[6], v[7]]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Names of all animations this person can play.
+    pub fn animation_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for s in &self.sets {
+            for a in &s.animations {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&a.name)) {
+                    names.push(a.name.clone());
+                }
+            }
+        }
+        names
+    }
+}

@@ -2,6 +2,7 @@
 //! triangles grouped per surface, each with its decoded RGBA texture.
 
 pub mod nav;
+pub mod person;
 pub mod texture;
 pub mod vehicle;
 pub mod world;
@@ -13,9 +14,11 @@ use oe_formats::Model;
 use oe_vfs::Vfs;
 use thiserror::Error;
 
+pub use person::{load_person, PersonAsset, Pose};
 pub use texture::{decode_dxt1, decode_texture, dxt1_mip_chain, encode_dxt1, Texture};
 pub use vehicle::{
-    load_vehicle, unit_catalog, PartKind, UnitEntry, VehicleAsset, VehicleLight, VehiclePart,
+    load_vehicle, personnel_catalog, unit_catalog, PartKind, UnitEntry, VehicleAsset, VehicleLight,
+    VehiclePart,
 };
 pub use world::{load_world, Instance, WorldAsset};
 
@@ -42,6 +45,8 @@ pub struct SurfaceMesh {
     pub texture: Option<Arc<Texture>>,
     pub vertices: Vec<GpuVertex>,
     pub indices: Vec<u32>,
+    /// For each entry of `vertices`, the vertex of the model it came from.
+    pub source: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,7 +185,12 @@ pub fn load_model(
     Ok(build_asset(vfs, textures, path, &model))
 }
 
-fn build_asset(vfs: &Vfs, textures: &mut TextureCache, path: &str, model: &Model) -> ModelAsset {
+pub(crate) fn build_asset(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    path: &str,
+    model: &Model,
+) -> ModelAsset {
     let surface_count = model.surfaces.len().max(1);
     // Vertices are shared between polygons, but a vertex may in theory be
     // used by several surfaces, so remap per surface.
@@ -194,6 +204,7 @@ fn build_asset(vfs: &Vfs, textures: &mut TextureCache, path: &str, model: &Model
                 texture: None,
                 vertices: Vec::new(),
                 indices: Vec::new(),
+                source: Vec::new(),
             }
         })
         .collect();
@@ -216,6 +227,7 @@ fn build_asset(vfs: &Vfs, textures: &mut TextureCache, path: &str, model: &Model
                     v.uv[0],
                     v.uv[1],
                 ]);
+                surf.source.push(vi);
                 (surf.vertices.len() - 1) as u32
             });
             local.push(id);

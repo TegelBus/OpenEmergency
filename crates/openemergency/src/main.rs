@@ -3,6 +3,7 @@
 
 mod app;
 mod detect;
+mod persons;
 mod renderer;
 mod units;
 mod viewer;
@@ -24,6 +25,7 @@ Usage: OpenEmergency [options]
   --camera x,y,d,yaw,pitch   starting camera (cm, cm, cm, degrees, degrees)
   --spawn a,b,...      (test) order these units after loading, e.g. RTW,STW
   --sim <seconds>      (test) let this much game time pass before the first frame
+  --unload             (test) then let the crews get out
   --viewer             open the developer model viewer
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
   --screenshot <file>  render one frame to a PNG and exit
@@ -72,6 +74,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
                     .collect()
             }
             "--sim" => args.sim_seconds = value("--sim")?.parse().map_err(|_| "bad --sim value")?,
+            "--unload" => args.unload = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--no-textures" => args.no_textures = true,
             "--msaa" => msaa = value("--msaa")?.parse().map_err(|_| "bad --msaa value")?,

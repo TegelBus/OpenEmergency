@@ -75,6 +75,22 @@ enum Command {
         #[command(flatten)]
         game: GameArgs,
     },
+    /// Load a person prototype; optionally export a pose as OBJ
+    Person {
+        #[command(flatten)]
+        game: GameArgs,
+        /// Prototype path, e.g. "Prototypes/Persons/Police/policeman_m.e4p"
+        prototype: String,
+        /// Animation to pose (default: bind pose)
+        #[arg(long)]
+        anim: Option<String>,
+        /// Time into the animation, ms
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
+        /// Write the posed model to this OBJ file
+        #[arg(long)]
+        obj: Option<PathBuf>,
+    },
     /// Load a vehicle prototype with all its parts and lights
     Vehicle {
         #[command(flatten)]
@@ -109,6 +125,13 @@ fn main() -> Result<()> {
         Command::Proto { prototype } => cmd_proto(&prototype),
         Command::Units { game } => cmd_units(&game),
         Command::Vehicle { game, prototype } => cmd_vehicle(&game, &prototype),
+        Command::Person {
+            game,
+            prototype,
+            anim,
+            time,
+            obj,
+        } => cmd_person(&game, &prototype, anim.as_deref(), time, obj.as_deref()),
     }
 }
 
@@ -368,6 +391,49 @@ fn cmd_units(args: &GameArgs) -> Result<()> {
                 "  (missing)"
             }
         );
+    }
+    Ok(())
+}
+
+fn cmd_person(
+    args: &GameArgs,
+    prototype: &str,
+    anim: Option<&str>,
+    time: f32,
+    obj: Option<&std::path::Path>,
+) -> Result<()> {
+    let (vfs, _) = open_vfs(args)?;
+    let mut textures = oe_assets::TextureCache::new(&vfs);
+    let mut anims = Default::default();
+    let p = oe_assets::load_person(&vfs, &mut textures, &mut anims, prototype)
+        .map_err(anyhow::Error::msg)?;
+    println!("{} ({})", p.name, p.model.path);
+    println!("  {} bones, height {:.1}", p.bones.len(), p.height);
+    let names = p.animation_names();
+    println!("  {} animations: {}", names.len(), names.join(", "));
+    let animation = match anim {
+        Some(a) => Some(
+            p.animation(a)
+                .ok_or_else(|| anyhow::anyhow!("no animation {a}"))?,
+        ),
+        None => None,
+    };
+    if let Some(path) = obj {
+        let pose = p.pose(animation, time, true);
+        let surfaces = p.skin(&pose);
+        let mut out = String::new();
+        let mut base = 1;
+        for (s, verts) in p.model.surfaces.iter().zip(&surfaces) {
+            for v in verts {
+                out += &format!("v {} {} {}\n", v[0], v[1], v[2]);
+            }
+            for t in s.indices.chunks(3) {
+                out += &format!("f {} {} {}\n", t[0] + base, t[1] + base, t[2] + base);
+            }
+            base += verts.len() as u32;
+        }
+        std::fs::write(path, out)?;
+        println!("  wrote {}", path.display());
     }
     Ok(())
 }

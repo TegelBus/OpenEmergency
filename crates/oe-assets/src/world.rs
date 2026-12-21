@@ -48,6 +48,8 @@ pub struct WorldAsset {
     pub water: (Vec<[f32; 8]>, Vec<u32>),
     /// Where vehicles can drive.
     pub nav: NavGrid,
+    /// Where persons can walk (finer, all ground the same cost).
+    pub nav_person: NavGrid,
     /// DXT1 mip chains of the ground tiles in use (tile index -> levels).
     pub ground_mips: HashMap<usize, Vec<Vec<u8>>>,
     pub models: Vec<Arc<ModelAsset>>,
@@ -124,7 +126,9 @@ impl Loader<'_> {
                     .parts()
                     .into_iter()
                     .map(|p| {
-                        let rot = rotation_from_rows(&p.rotation);
+                        // prototype parts store the matrix the other way
+                        // round from map objects
+                        let rot = rotation_from_rows(&p.rotation).transpose();
                         let m =
                             Mat4::from_translation(Vec3::from(p.position)) * Mat4::from_mat3(rot);
                         (p.prototype, m)
@@ -158,7 +162,12 @@ impl Loader<'_> {
         if let Some(mi) = info.model {
             let asset = &self.models[mi];
             if depth == 0 && blocks_vehicles(proto, asset.bounds) {
-                blockers.push(Footprint::from_bounds(asset.bounds, &transform));
+                let mut f = Footprint::from_bounds(asset.bounds, &transform);
+                if proto.to_lowercase().contains("/trees/") {
+                    // only the trunk is in the way, not the crown
+                    f.half = (f.half * 0.2).max(glam::Vec2::splat(12.0));
+                }
+                blockers.push(f);
             }
             let c = transform.transform_point3(Vec3::from(asset.center()));
             out.push(Instance {
@@ -222,6 +231,12 @@ pub fn load_world(
 
     progress(0.86, "Planning roads");
     let nav = NavGrid::build(&map, &blockers, 150.0, 130.0);
+    let mut nav_person = NavGrid::build(&map, &blockers, 50.0, 18.0);
+    for c in &mut nav_person.cost {
+        if *c != crate::nav::BLOCKED {
+            *c = 10;
+        }
+    }
 
     progress(0.92, "Preparing ground");
     let mut ground_mips = HashMap::new();
@@ -261,6 +276,7 @@ pub fn load_world(
         minimap,
         water,
         nav,
+        nav_person,
         ground_mips,
         models: loader.models,
         instances,

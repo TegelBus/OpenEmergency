@@ -19,6 +19,11 @@ pub struct UnitParams {
     pub speed: Option<f32>,
     /// How many are available in free play (`None` = not limited/not given).
     pub count: Option<i32>,
+    /// Room for persons (vehicles) or room a person takes (personnel).
+    pub space: Option<i32>,
+    /// Crew types this vehicle can carry: (personnel unit id, how many come
+    /// with the vehicle).
+    pub personnel: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -26,6 +31,17 @@ pub struct UnitDef {
     pub id: String,
     pub campaign: Option<UnitParams>,
     pub freeplay: Option<UnitParams>,
+}
+
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(a) = rest.find("<!--") {
+        out.push_str(&rest[..a]);
+        rest = rest[a..].find("-->").map_or("", |b| &rest[a + b + 3..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 fn attr_in(block: &str, tag: &str, attr: &str) -> Option<String> {
@@ -44,20 +60,37 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
     let end = text[start..]
         .find(&format!("</{name}>"))
         .map_or(text.len(), |e| e + start);
-    let block = &text[start..end];
+    let full = &text[start..end];
     // personnel lists contain nested <unit> tags; only look before them
-    let block = block.split("<personnel").next().unwrap_or(block);
+    let block = full.split("<personnel").next().unwrap_or(full);
+    let mut personnel = Vec::new();
+    if let Some(p) = full.find("<personnel>") {
+        let list = &full[p..];
+        let list = &list[..list.find("</personnel>").unwrap_or(list.len())];
+        for part in list.split("<unit ").skip(1) {
+            let tag = format!("<unit {part}");
+            let Some(id) = attr_in(&tag, "unit", "id") else {
+                continue;
+            };
+            let count = attr_in(&tag, "defaultcount", "value")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            personnel.push((id, count));
+        }
+    }
     Some(UnitParams {
         prototype: attr_in(block, "prototype", "name")?,
         price: attr_in(block, "price", "value").and_then(|v| v.trim().parse().ok()),
         speed: attr_in(block, "speed", "value").and_then(|v| v.trim().parse().ok()),
         count: attr_in(block, "count", "value").and_then(|v| v.trim().parse().ok()),
+        space: attr_in(block, "space", "value").and_then(|v| v.trim().parse().ok()),
+        personnel,
     })
 }
 
 impl UnitDef {
     pub fn parse(data: &[u8]) -> Option<UnitDef> {
-        let text = decode_text(data);
+        let text = strip_comments(&decode_text(data));
         Some(UnitDef {
             id: attr_in(&text, "unit", "id").unwrap_or_default(),
             campaign: section(&text, "campaign"),
@@ -94,5 +127,31 @@ mod tests {
         assert_eq!(f.prototype, "mod:Prototypes/Vehicles/Ambulance/itw2.e4p");
         assert_eq!(f.speed, Some(120.0));
         assert_eq!(f.count, Some(6));
+    }
+
+    #[test]
+    fn parses_personnel() {
+        let xml = r#"<unit id="RTW"><freeplay><missions value="1">
+            <prototype name="mod:Prototypes/Vehicles/Ambulance/rtw.e4p" />
+            <!-- <prototype name="old.e4p" /> -->
+            <personnel>
+                <unit id="DOCTOR"><defaultcount value="1" /></unit>
+                <unit id="PARAMEDICS">
+                    <defaultcount value="2" />
+                </unit>
+                <unit id="DIVER" />
+            </personnel>
+        </missions></freeplay></unit>"#;
+        let u = UnitDef::parse(xml.as_bytes()).unwrap();
+        let f = u.freeplay.unwrap();
+        assert_eq!(f.prototype, "mod:Prototypes/Vehicles/Ambulance/rtw.e4p");
+        assert_eq!(
+            f.personnel,
+            vec![
+                ("DOCTOR".to_string(), 1),
+                ("PARAMEDICS".to_string(), 2),
+                ("DIVER".to_string(), 0)
+            ]
+        );
     }
 }

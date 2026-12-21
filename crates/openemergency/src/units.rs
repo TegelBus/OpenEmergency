@@ -32,6 +32,9 @@ pub struct Vehicle {
     pub blue_lights: bool,
     /// Driving off the map; removed when it gets there.
     pub leaving: bool,
+    /// Personnel ids of the crew on board.
+    pub crew: Vec<String>,
+    pub capacity: usize,
     braking: bool,
     wheelbase: f32,
     wheel_radius: f32,
@@ -88,6 +91,8 @@ impl Vehicle {
             next: 0,
             blue_lights: true,
             leaving: false,
+            crew: Vec::new(),
+            capacity: 0,
             braking: false,
             wheelbase,
             wheel_radius,

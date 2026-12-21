@@ -85,11 +85,93 @@ pub struct Model {
     pub extra: Vec<Record>,
 }
 
+/// A bone of a skinned model (`K` record).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bone {
+    pub name: String,
+    /// Index of the parent bone, `None` for the root (`anchor`).
+    pub parent: Option<usize>,
+    /// (vertex index, weight 0..1) of the vertices this bone moves.
+    pub weights: Vec<(u32, f32)>,
+}
+
+/// Second copy of a vertex that two bones share (`BP` record): its position
+/// and normal in the space of `bone`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub vertex: u32,
+    pub bone: usize,
+}
+
 pub const POSITION_SCALE: f32 = 100.0;
 pub const NORMAL_SCALE: f32 = 256.0;
 pub const UV_SCALE: f32 = 1024.0;
 
 impl Model {
+    /// Bones of a skinned model, in file order (empty for rigid models).
+    pub fn bones(&self) -> Vec<Bone> {
+        self.extra
+            .iter()
+            .filter(|r| r.tag == "K")
+            .filter_map(|r| {
+                let name = r.fields.first()?.clone();
+                let ints: Vec<i64> = r.fields[1..]
+                    .iter()
+                    .map(|f| f.trim().parse::<i64>().unwrap_or(0))
+                    .collect();
+                let parent = (*ints.first()? as usize).checked_sub(1);
+                // parent, sibling, child, 6 bounds, 16 matrix, 8 zero, count
+                let n = *ints.get(33)? as usize;
+                let weights = (0..n)
+                    .filter_map(|i| {
+                        let v = *ints.get(34 + 2 * i)?;
+                        let w = *ints.get(35 + 2 * i)?;
+                        Some(((v - 1).max(0) as u32, w as f32 / 1024.0))
+                    })
+                    .collect();
+                Some(Bone {
+                    name,
+                    parent,
+                    weights,
+                })
+            })
+            .collect()
+    }
+
+    /// Positions of shared vertices in their second bone (`BP` records).
+    pub fn blend_vertices(&self) -> Vec<BlendVertex> {
+        self.extra
+            .iter()
+            .filter(|r| r.tag == "BP")
+            .filter_map(|r| {
+                let v: Vec<f32> = r
+                    .fields
+                    .iter()
+                    .map(|f| f.trim().parse::<f32>().unwrap_or(0.0))
+                    .collect();
+                if v.len() < 8 {
+                    return None;
+                }
+                Some(BlendVertex {
+                    position: [
+                        v[0] / POSITION_SCALE,
+                        v[1] / POSITION_SCALE,
+                        v[2] / POSITION_SCALE,
+                    ],
+                    normal: [
+                        v[3] / NORMAL_SCALE,
+                        v[4] / NORMAL_SCALE,
+                        v[5] / NORMAL_SCALE,
+                    ],
+                    vertex: (v[6] as u32).saturating_sub(1),
+                    bone: (v[7] as usize).saturating_sub(1),
+                })
+            })
+            .collect()
+    }
+
     /// Parse a model from the (already unpacked) file contents.
     ///
     /// The game's files are Windows-1252; any byte sequence is accepted.
@@ -313,6 +395,22 @@ BOX, 0, 0, 0, 1, 1, 0\r\n\
 N, 0, 0, 0, 1\r\n\
 CBOX, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0\r\n\
 M, open, 400\r\n";
+
+    #[test]
+    fn parses_bones() {
+        let text = "[VNUM=1.43]\nK, anchor, 0, 0, 2, 0,0,0,0,0,0, 16384,0,0,0,0,16384,0,0,0,0,16384,0,0,0,0,16384, 0,0,0,0,0,0,0,0, 0\n\
+K, pelvis, 1, 0, 0, 0,0,0,0,0,0, 16384,0,0,0,0,16384,0,0,0,0,16384,0,0,0,0,16384, 0,0,0,0,0,0,0,0, 2, 1, 512, 3, 1024\n\
+BP, 100, 200, 300, 0, 256, 0, 1, 2\n";
+        let m = Model::parse_str(text).unwrap();
+        let b = m.bones();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].parent, None);
+        assert_eq!(b[1].parent, Some(0));
+        assert_eq!(b[1].weights, vec![(0, 0.5), (2, 1.0)]);
+        let bp = m.blend_vertices();
+        assert_eq!(bp[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!((bp[0].vertex, bp[0].bone), (0, 1));
+    }
 
     #[test]
     fn parses_quad() {

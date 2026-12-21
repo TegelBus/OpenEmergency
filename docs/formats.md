@@ -88,7 +88,7 @@ CBOX, minx, miny, minz, maxx, maxy, maxz              floats
   4 trailing vertex ints and most `SRF` flags. The parser keeps them so
   nothing is lost.
 
-### Skinned models (persons) 🟡
+### Skinned models (persons) ✅
 
 Models with `[SKELETAL]` (and usually `[BLENDED]`) have one `K` record per bone:
 
@@ -103,14 +103,39 @@ K, name, parent, next_sibling, first_child,
 `parent`, `next_sibling` and `first_child` are 1-based positions in the list
 of `K` records (0 = none). The first bone is `anchor`.
 
-Each `D` vertex is stored **in the space of the bone that owns it**, not in
-model space. `BP` records (`NUMBLENDVERTS`) hold the second position of
-vertices shared between two bones: position, normal, vertex number, bone.
-Because the bind matrices are identity, the skeleton's rest pose is not in
-the model; it has to come from the animation files (`.vmo`). Until those are
-decoded, persons can't be drawn correctly.
+Each `D` vertex is stored **in the space of the bone that moves it**, not in
+model space. A vertex moved by two bones has a second copy in a `BP` record:
+`BP, x, y, z, nx, ny, nz, vertex (1-based), bone (1-based)` — its position
+and normal in the space of that second bone. To draw a pose, compute every
+bone's world matrix (parent × local, the local matrices come from a `.vmo`)
+and add up `weight × (bone world matrix × position in that bone's space)`.
+The rest pose is the `BindPose` animation of the model's own `.vmo`.
 
-Implemented in `oe-formats::v3o`; `oe obj` exports to Wavefront OBJ.
+Persons face +X (like vehicles) with +Y to their left; they are about 110
+units tall.
+
+## Animations: `.vmo` ✅
+
+Every skinned model has a `.vmo` next to it with at least `BindPose`. Most
+persons share `Models/Persons/adult_anim.vmo` (187 animations: `walk`,
+`run`, `idle`, `kneeldown`, `usehose`, `treatinjured1`, `carenter`, …);
+animals and special models (e.g. the paramedic team with the stretcher,
+42 bones) have their own.
+
+```
+"VMOTC", u8 1, u16 animation count, u32 total frames, u32 bone count
+per animation:
+    name (null-terminated), 17 bytes (zero)
+    u16 frames, u16 bones
+    frames × 6 i32: bounding box of the pose
+    frames × u32:   how long each key frame lasts (ms)
+    frames × 24 bytes (zero)
+    per bone: name (null-terminated), frames × 16 f32
+              (row-major 4x4, relative to the parent bone)
+```
+
+Implemented in `oe-formats::vmo`, posed and skinned in `oe-assets::person`;
+`oe person --anim walk --time 300 --obj walk.obj` exports a pose.
 
 ## Prototypes: `.e4p` ✅
 
@@ -209,12 +234,22 @@ order menu. Each folder holds:
 * `big.dds` (128x128 DXT3), `icon_*.dds` (32x64) and `browser_*.dds`:
   menu pictures (`on`, `ov` = hover, `cl` = clicked, `dis` = disabled).
 
+`Units/Personnel/<department>/<NNNname>/unit.xml` defines the crew types
+(`FIREFIGHTER`, `DOCTOR`, `PARAMEDICS`, …) with `<prototypes>` per upgrade
+level, `price` and `space`. A vehicle's `<personnel>` lists the crew types
+it can carry, `<defaultcount>` how many come with it. Portraits:
+`portr_<variant>_on.dds` (64x32).
+
 Vehicles are modelled facing +X; the steering wheels are the ones whose
 `Child` has `VehicleWheel Steering`. Lights in prototypes (`lights/light`):
 `offset "x, y, z"`, `color` (ARGB int), `flashfreq` (flashes/s),
 `flashoffs` (phase), `coronasize`, `lighttype`: 1 = rear/brake light,
 2 = blue light, 3 = headlight, 8/9 = indicators (left/right). Mods put
 light bars on vehicles as `Children` prototypes with their own lights.
+
+Note: the `Rotation` of a `Child` in a prototype is stored transposed
+compared to the rotation of an object in a map (`.e4m`). With the wrong
+one, side doors stand wide open.
 
 ## Specs: `.xml` ✅
 
