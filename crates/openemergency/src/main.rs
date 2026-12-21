@@ -1,0 +1,137 @@
+// Hide the console window on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod detect;
+mod renderer;
+
+use std::path::PathBuf;
+
+use app::StartupArgs;
+use eframe::egui;
+
+const HELP: &str = "OpenEmergency launcher and model viewer
+
+Usage: OpenEmergency [options]
+
+  --game <dir>         Emergency 4 folder (default: auto-detect / last used)
+  --mod <name>         activate an installed mod
+  --model <path>       open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
+  --screenshot <file>  render one frame to a PNG and exit
+  --size <W>x<H>       window size
+  --no-textures        start with textures off
+  --msaa <n>           anti-aliasing samples (default 4, 0 = off)
+";
+
+struct WindowArgs {
+    size: Option<[f32; 2]>,
+    msaa: u16,
+}
+
+fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
+    let mut args = StartupArgs::default();
+    let mut size = None;
+    let mut msaa = 4;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match a.as_str() {
+            "--game" => args.game = Some(PathBuf::from(value("--game")?)),
+            "--mod" => args.mod_name = Some(value("--mod")?),
+            "--model" => args.model = Some(value("--model")?),
+            "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
+            "--no-textures" => args.no_textures = true,
+            "--msaa" => msaa = value("--msaa")?.parse().map_err(|_| "bad --msaa value")?,
+            "--size" => {
+                let v = value("--size")?;
+                let (w, h) = v.split_once('x').ok_or("--size expects WxH")?;
+                size = Some([
+                    w.parse().map_err(|_| "bad width")?,
+                    h.parse().map_err(|_| "bad height")?,
+                ]);
+            }
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option {other}\n\n{HELP}")),
+        }
+    }
+    Ok((args, WindowArgs { size, msaa }))
+}
+
+fn icon() -> egui::IconData {
+    // A small blue emergency light, drawn in code so no asset is needed.
+    let n = 64u32;
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let d = (dx * dx + dy * dy).sqrt() / 32.0;
+            let i = ((y * n + x) * 4) as usize;
+            let (r, g, b, a) = if d < 0.38 {
+                (200, 225, 255, 255)
+            } else if d < 1.0 {
+                let t = 1.0 - (d - 0.38) / 0.62;
+                (47, 128, 255, (255.0 * t.powf(0.8)) as u8)
+            } else {
+                (0, 0, 0, 0)
+            };
+            rgba[i..i + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: n,
+        height: n,
+    }
+}
+
+fn main() -> eframe::Result {
+    let (args, window) = match parse_args() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("OpenEmergency")
+            .with_inner_size(window.size.unwrap_or([1280.0, 800.0]))
+            .with_min_inner_size([800.0, 500.0])
+            .with_icon(icon()),
+        depth_buffer: 24,
+        multisampling: window.msaa,
+        renderer: eframe::Renderer::Glow,
+        // Screenshot/test runs must not overwrite the user's saved settings.
+        persist_window: args.screenshot.is_none(),
+        ..Default::default()
+    };
+    let screenshot = args.screenshot.is_some();
+    let result = eframe::run_native(
+        if screenshot {
+            "OpenEmergency-test"
+        } else {
+            "OpenEmergency"
+        },
+        options,
+        Box::new(move |cc| Ok(Box::new(app::OpenEmergencyApp::new(cc, args)))),
+    );
+
+    // Some graphics drivers (and virtual machines) offer no anti-aliased
+    // OpenGL mode. Start again without anti-aliasing instead of failing.
+    if let Err(eframe::Error::NoGlutinConfigs(..)) = &result {
+        if window.msaa > 0 {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut argv: Vec<String> = std::env::args().skip(1).collect();
+                argv.extend(["--msaa".to_string(), "0".to_string()]);
+                if let Ok(status) = std::process::Command::new(exe).args(argv).status() {
+                    std::process::exit(status.code().unwrap_or(0));
+                }
+            }
+        }
+    }
+    result
+}

@@ -16,21 +16,32 @@ Very early. What works today:
 
 | Part | Status |
 |---|---|
+| Launcher (finds the game, pick a mod, start original game) | ✅ |
+| 3D model viewer with textures | ✅ |
 | Unpack/pack "locked" files (`.v3o`, `.pscript`) | ✅ |
 | Read `.v3o` models (geometry, materials, bounds) | ✅ |
+| Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
 | Export models to `.obj` (Blender) | ✅ |
 | Virtual file system with mod overlay and `mod:` paths | ✅ |
 | List installed mods (`e4mod.info`) | ✅ |
 | Script API usage report | ✅ |
-| Bones, skinning, door/muscle animations | ⏳ |
+| Skeleton structure of persons | 🟡 decoded, rest pose needs `.vmo` |
+| Door/muscle animations | ⏳ |
 | `.eft` textures | ⏳ |
-| `.e4p` prototypes | ⏳ |
+| `.e4p` prototypes (doors/wheels in place) | ⏳ |
 | `.e4m` maps | ⏳ |
 | `.e4mod` packages | ⏳ |
-| Renderer / model viewer | ⏳ |
-| Script engine | ⏳ |
+| Game engine / script engine | ⏳ |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.
+
+## Download
+
+Every push to `main` builds `OpenEmergency.exe` for Windows. Open the
+[Actions tab](https://github.com/TegelBus/OpenEmergency/actions/workflows/build.yml),
+click the newest green run and download **OpenEmergency-windows**. Unzip it
+anywhere and run `OpenEmergency.exe`; it finds a Steam or GOG install by
+itself, or lets you choose the folder.
 
 ## Building
 
@@ -41,7 +52,13 @@ cargo build --release
 cargo test
 ```
 
-The tool ends up in `target/release/oe` (`oe.exe` on Windows).
+This builds two programs in `target/release/`:
+
+* `OpenEmergency` (`OpenEmergency.exe`): the launcher and model viewer.
+* `oe` (`oe.exe`): command-line tools.
+
+`OpenEmergency --help` lists options such as `--mod`, `--model` and
+`--screenshot` (render one frame to a PNG, used for testing).
 
 ## The `oe` tool
 
@@ -70,7 +87,9 @@ oe unpack --pack path/to/model.v3o       # pack it again
 crates/
   oe-formats/   readers for the game's file formats
   oe-vfs/       game folder + mod overlay, case-insensitive like Windows
+  oe-assets/    models + textures ready for rendering (DDS decoder)
   oe-cli/       the `oe` command-line tool
+  openemergency/  the OpenEmergency app (egui + OpenGL)
 docs/
   formats.md    file format notes
 ```

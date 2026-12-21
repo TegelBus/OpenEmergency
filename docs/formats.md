@@ -82,9 +82,33 @@ CBOX, minx, miny, minz, maxx, maxy, maxz              floats
 * Polygon vertex indices and the surface number (field 9) are **1-based**.
 * Z is up.
 * Texture names may be `.dds`, `.tga`, `.png` or `.bmp` (mods use all of them).
-* Not decoded yet: `BP` (skinned vertex), `K` (bones), `M`/`A` (muscle/morph
-  animations, e.g. opening doors), the 4 trailing vertex ints and most
-  `SRF` flags. The parser keeps them so nothing is lost.
+* Doors, wheels and other parts are separate models centred on their own
+  origin; their place on the vehicle comes from the `.e4p` prototype.
+* Not decoded yet: `M`/`A` (muscle/morph animations, e.g. opening doors), the
+  4 trailing vertex ints and most `SRF` flags. The parser keeps them so
+  nothing is lost.
+
+### Skinned models (persons) 🟡
+
+Models with `[SKELETAL]` (and usually `[BLENDED]`) have one `K` record per bone:
+
+```
+K, name, parent, next_sibling, first_child,
+   minx, miny, minz, maxx, maxy, maxz,      bone-space bounds (1/100)
+   16 ints: 4x4 matrix, 16384 = 1.0          identity in every file seen
+   8 ints (zero),
+   n, then n pairs of (vertex index 1-based, weight; 1024 = 1.0)
+```
+
+`parent`, `next_sibling` and `first_child` are 1-based positions in the list
+of `K` records (0 = none). The first bone is `anchor`.
+
+Each `D` vertex is stored **in the space of the bone that owns it**, not in
+model space. `BP` records (`NUMBLENDVERTS`) hold the second position of
+vertices shared between two bones: position, normal, vertex number, bone.
+Because the bind matrices are identity, the skeleton's rest pose is not in
+the model; it has to come from the animation files (`.vmo`). Until those are
+decoded, persons can't be drawn correctly.
 
 Implemented in `oe-formats::v3o`; `oe obj` exports to Wavefront OBJ.
 
@@ -98,6 +122,13 @@ own path (`mod:Prototypes/Vehicles/Ambulance/itw_door01.e4p`). The rest
 
 Binary, magic `EM3M` (shared with Emergency 3), followed by version-like
 fields. Each map comes with a large `.eft` ground texture and a `.dds` minimap.
+
+## Textures: `.dds`, `.png`, `.tga`, `.bmp` ✅
+
+The base game uses DDS (DXT1, DXT3 with alpha for persons). Mods use DDS, PNG
+(often 1–1.5 MB), TGA and BMP. A model names its texture (`SRF` field 5);
+it lives next to the model. Names are matched case-insensitively. UV (0,0)
+is the **top-left** of the image (DirectX convention).
 
 ## Textures: `.eft` 🟡
 

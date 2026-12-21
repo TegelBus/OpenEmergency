@@ -1,0 +1,13 @@
+[package]
+name = "oe-assets"
+description = "Loads Emergency 4 models together with their textures, ready for rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oe-formats.workspace = true
+oe-vfs.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "tga", "bmp", "jpeg", "dds"] }
+thiserror.workspace = true

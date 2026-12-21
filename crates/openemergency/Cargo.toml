@@ -1,0 +1,31 @@
+[package]
+name = "openemergency"
+description = "OpenEmergency launcher and model viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "OpenEmergency"
+path = "src/main.rs"
+
+[dependencies]
+oe-formats.workspace = true
+oe-vfs.workspace = true
+oe-assets.workspace = true
+anyhow.workspace = true
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "persistence",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
+glam = "0.30"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
