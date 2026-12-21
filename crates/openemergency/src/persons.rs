@@ -54,6 +54,83 @@ pub struct Person {
     pub equipment: i64,
     /// Animation while standing and working (extinguishing, treating…).
     pub busy_anim: Option<&'static str>,
+    pub health: Health,
+    /// Whoever carries this person.
+    pub carried_by: Option<u32>,
+    /// Lies in `in_vehicle` as a patient instead of sitting there as crew.
+    pub patient: bool,
+    /// Hidden by a script (a mod's stretcher shows the patient itself).
+    pub hidden: bool,
+    pub script: ScriptState,
+}
+
+/// What scripts store on an actor.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptState {
+    pub user_data: i64,
+    /// Child objects switched on or off (`SetChildEnabled`), lower case.
+    pub children: std::collections::HashMap<String, bool>,
+}
+
+/// Full health; scripts use the same scale (`GetLife() < 500`).
+pub const MAX_LIFE: f32 = 1000.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Health {
+    pub life: f32,
+    /// Needs a doctor, and after that a hospital.
+    pub injured: bool,
+    /// Life lost per second while untreated.
+    pub drain: f32,
+    /// Life won per second under a doctor's hands.
+    pub gain: f32,
+    /// A doctor has looked at the patient, who may now be transported.
+    pub classified: bool,
+    /// Being treated right now.
+    pub healing: bool,
+}
+
+impl Default for Health {
+    fn default() -> Health {
+        Health {
+            life: MAX_LIFE,
+            injured: false,
+            drain: 2.0,
+            gain: 60.0,
+            classified: false,
+            healing: false,
+        }
+    }
+}
+
+impl Health {
+    pub fn dead(&self) -> bool {
+        self.life <= 0.0
+    }
+
+    pub fn injure(&mut self, life: f32) {
+        self.life = life.clamp(1.0, MAX_LIFE);
+        self.injured = true;
+        self.classified = false;
+    }
+
+    /// One step; true when the person dies in it.
+    pub fn update(&mut self, dt: f32) -> bool {
+        if !self.injured || self.dead() {
+            return false;
+        }
+        if self.healing {
+            self.life = (self.life + self.gain * dt).min(MAX_LIFE);
+        } else if self.life < MAX_LIFE {
+            // once brought back to full life a patient stays stable
+            self.life = (self.life - self.drain * dt).max(0.0);
+        }
+        self.dead()
+    }
+
+    pub fn percent(&self) -> i32 {
+        (self.life / MAX_LIFE * 100.0).ceil() as i32
+    }
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -91,6 +168,11 @@ impl Person {
             commands: Vec::new(),
             equipment: 0,
             busy_anim: None,
+            health: Health::default(),
+            carried_by: None,
+            patient: false,
+            hidden: false,
+            script: Default::default(),
             name: unit.to_string(),
             selectable: true,
         };
@@ -114,6 +196,25 @@ impl Person {
             }
             None => false,
         }
+    }
+
+    /// Sits in vehicle `v` as crew (not as a patient).
+    pub fn rides_in(&self, v: u32) -> bool {
+        self.in_vehicle == Some(v) && !self.patient
+    }
+
+    /// Standing or lying on the map by themselves.
+    pub fn on_foot(&self) -> bool {
+        self.in_vehicle.is_none() && self.carried_by.is_none() && !self.hidden
+    }
+
+    /// Lying down: hurt or dead.
+    pub fn is_down(&self) -> bool {
+        self.health.injured || self.health.dead()
+    }
+
+    pub fn is_paramedic_team(&self) -> bool {
+        self.asset.prototype.to_lowercase().contains("paramedic") && self.asset.bones.len() > 30
     }
 
     pub fn stop(&mut self) {
@@ -162,6 +263,9 @@ impl Person {
         let moving = self.is_moving();
         let equipped = self.equipment != 0;
         let anim: &'static str = match (moving, self.running, equipped) {
+            _ if self.is_down() => {
+                ["unconscious01", "unconscious02", "unconscious03"][self.id as usize % 3]
+            }
             (false, _, _) => match self.busy_anim {
                 Some(a) => a,
                 None if equipped => "idleequipped",
@@ -204,6 +308,15 @@ impl Person {
             surfaces: self.asset.skin(&pose),
             transform: self.transform,
         });
+        if self.health.injured && !self.health.dead() && self.carried_by.is_none() {
+            // red while in danger, green once stable
+            let k = self.health.life / MAX_LIFE;
+            scene.rings.push(Ring {
+                center: self.transform.transform_point3(Vec3::ZERO),
+                radius: 48.0,
+                color: [1.0 - 0.75 * k, 0.2 + 0.7 * k, 0.2, 0.9],
+            });
+        }
         if selected {
             scene.rings.push(Ring {
                 center: self.transform.transform_point3(Vec3::ZERO),
@@ -217,8 +330,12 @@ impl Person {
 /// The person under a ray, if any: (distance along the ray, id).
 pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
     let mut best: Option<(f32, u32)> = None;
-    for p in persons.iter().filter(|p| p.in_vehicle.is_none()) {
+    for p in persons.iter().filter(|p| p.on_foot()) {
         let c = p.center();
+        let mut c = c;
+        if p.is_down() {
+            c.z -= p.asset.height * 0.4;
+        }
         let r = p.asset.height * 0.4;
         let t = (c - origin).dot(dir);
         if t < 0.0 {
@@ -253,5 +370,34 @@ mod tests {
         let mean = f.iter().copied().sum::<Vec2>() / 4.0;
         assert!(mean.distance(Vec2::new(100.0, 100.0)) < 1e-3);
         assert_eq!(formation(Vec2::ZERO, 1, 50.0), vec![Vec2::ZERO]);
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn injured_treated_stable() {
+        let mut h = Health::default();
+        assert!(!h.update(1000.0), "a healthy person loses nothing");
+        h.injure(500.0);
+        h.update(10.0);
+        assert_eq!(h.life, 480.0);
+        h.healing = true;
+        h.update(60.0);
+        assert_eq!(h.life, MAX_LIFE);
+        h.healing = false;
+        h.update(1000.0);
+        assert_eq!(h.life, MAX_LIFE, "stable patients stay stable");
+    }
+
+    #[test]
+    fn untreated_dies_once() {
+        let mut h = Health::default();
+        h.injure(100.0);
+        assert!(h.update(60.0));
+        assert!(h.dead());
+        assert!(!h.update(1.0));
     }
 }

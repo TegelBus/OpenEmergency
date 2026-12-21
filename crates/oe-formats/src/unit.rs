@@ -21,6 +21,8 @@ pub struct UnitParams {
     pub count: Option<i32>,
     /// Room for persons (vehicles) or room a person takes (personnel).
     pub space: Option<i32>,
+    /// Places for patients or prisoners.
+    pub loadspace: Option<i32>,
     /// Crew types this vehicle can carry: (personnel unit id, how many come
     /// with the vehicle).
     pub personnel: Vec<(String, u32)>,
@@ -83,6 +85,7 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
         price: attr_in(block, "price", "value").and_then(|v| v.trim().parse().ok()),
         speed: attr_in(block, "speed", "value").and_then(|v| v.trim().parse().ok()),
         count: attr_in(block, "count", "value").and_then(|v| v.trim().parse().ok()),
+        loadspace: attr_in(block, "loadspace", "value").and_then(|v| v.trim().parse().ok()),
         space: attr_in(block, "space", "value").and_then(|v| v.trim().parse().ok()),
         personnel,
     })

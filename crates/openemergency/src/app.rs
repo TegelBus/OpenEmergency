@@ -58,6 +58,9 @@ struct Mission {
     path: String,
 }
 
+/// How high a patient lies on the stretcher.
+const STRETCHER_HEIGHT: f32 = 45.0;
+
 pub struct App {
     gl: Option<Arc<glow::Context>>,
     game: Option<GameInstall>,
@@ -104,6 +107,13 @@ pub struct App {
     /// Seconds until the next freeplay incident.
     next_incident: f32,
     test_ignite: bool,
+    /// (test) run the rescue chain up to this stage.
+    test_stage: u8,
+    /// Patients brought to hospital.
+    rescued: usize,
+    /// Civilian prototypes of the game and mod, once looked up.
+    civilians: Option<Vec<String>>,
+    incident_rng: crate::particles::Rng,
     test_extinguish: bool,
     test_alarm: Option<String>,
     warned: std::collections::HashSet<String>,
@@ -209,6 +219,14 @@ impl App {
             fires: crate::fire::Fires::empty(),
             next_incident: 45.0,
             test_ignite: args.ignite,
+            test_stage: args.rescue,
+            rescued: 0,
+            civilians: None,
+            incident_rng: crate::particles::Rng::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64),
+            ),
             test_extinguish: args.extinguish,
             test_alarm: args.alarm.clone(),
             warned: Default::default(),
@@ -970,6 +988,8 @@ impl App {
             self.fires.points.len()
         );
         self.next_incident = 45.0;
+        self.rescued = 0;
+        self.civilians = None;
         self.hud.money = 8_000_000;
         self.hud.menu = None;
         self.hud.layouts = None;
@@ -1022,7 +1042,7 @@ impl App {
                 let out: Vec<u32> = self
                     .persons
                     .iter()
-                    .filter(|p| p.in_vehicle.is_none())
+                    .filter(|p| p.on_foot())
                     .map(|p| p.id)
                     .collect();
                 println!(
@@ -1056,6 +1076,9 @@ impl App {
             if let Some(cmd) = self.test_alarm.take() {
                 self.test_alarm_run(&cmd);
             }
+            if self.test_stage > 0 {
+                self.test_rescue_run();
+            }
             if std::mem::take(&mut self.test_extinguish) {
                 self.test_firefight();
             }
@@ -1074,6 +1097,13 @@ impl App {
                 }
                 let c = v.center();
                 self.camera.target = c;
+                if self.test_stage > 0 {
+                    // close to the patient
+                    if let Some(p) = self.persons.iter().rev().find(|p| p.is_down()) {
+                        self.camera.target = p.center();
+                        self.camera.distance = 750.0;
+                    }
+                }
             }
         }
     }
@@ -1138,6 +1168,7 @@ impl App {
                 v.crew.push(id.to_uppercase());
             }
         }
+        v.transports = unit.loadspace.map_or(0, |s| s.max(0) as usize);
         v.capacity = unit
             .space
             .map_or(0, |s| s.max(0) as usize)
@@ -1234,6 +1265,10 @@ impl App {
                 }
                 v.selectable = !v.commands.is_empty();
                 v.capacity = 6;
+                v.transports = self
+                    .consts
+                    .as_mut()
+                    .map_or(0, |c| c.patient_places(v.asset.task_type as i64));
                 v.update_transform(&world.map);
                 self.vehicles.push(v);
                 vehicles += 1;
@@ -1285,7 +1320,7 @@ impl App {
     fn passengers_of(&self, vehicle: u32) -> Vec<&Person> {
         self.persons
             .iter()
-            .filter(|p| p.in_vehicle == Some(vehicle))
+            .filter(|p| p.rides_in(vehicle))
             .collect()
     }
 
@@ -1455,7 +1490,7 @@ impl App {
         let persons: Vec<u32> = self
             .persons
             .iter()
-            .filter(|p| p.in_vehicle.is_none())
+            .filter(|p| p.on_foot())
             .filter(|p| on_screen(p.center()).is_some_and(|s| area.contains(s)))
             .map(|p| p.id)
             .collect();
@@ -1682,6 +1717,7 @@ impl App {
         let mut exits: HashMap<u32, usize> = HashMap::new();
         for pi in 0..self.persons.len() {
             if std::mem::take(&mut self.persons[pi].actions.interrupted) {
+                self.persons[pi].busy_anim = None;
                 self.persons[pi].stop();
             }
             self.persons[pi].actions.elapsed += dt;
@@ -1714,6 +1750,14 @@ impl App {
                 }
                 self.fires.stop_spray(pid);
                 self.persons[pi].busy_anim = None;
+            }
+            let working = match self.persons[pi].actions.current.clone() {
+                Some(Action::Heal(t)) => self.treat(pi, t),
+                Some(Action::Lift(t)) => self.lift(pi, t),
+                _ => false,
+            };
+            if working {
+                continue;
             }
             let finished = match &self.persons[pi].actions.current {
                 None => true,
@@ -1803,14 +1847,11 @@ impl App {
                     }
                 }
                 Action::EnterCar(vid) => {
-                    let used = self
-                        .persons
-                        .iter()
-                        .filter(|p| p.in_vehicle == Some(*vid))
-                        .count();
+                    let used = self.persons.iter().filter(|p| p.rides_in(*vid)).count();
                     if let Some(v) = self.vehicles.iter().find(|v| v.id == *vid) {
                         let close = self.persons[pi].position.distance(v.position) < v.asset.size.x;
                         if close && used < v.capacity {
+                            self.load_patient(pid, *vid);
                             self.persons[pi].in_vehicle = Some(*vid);
                             self.persons[pi].stop();
                             self.selected_persons.retain(|x| *x != pid);
@@ -1819,6 +1860,24 @@ impl App {
                 }
                 Action::GetEquipment(_, equip) => {
                     self.persons[pi].equipment = *equip;
+                }
+                Action::ShowHide(hide) => self.persons[pi].hidden = *hide,
+                Action::PutInCar(vid) => self.load_patient(pid, *vid),
+                Action::UnloadPerson => {
+                    let (spot, heading) = (self.persons[pi].position, self.persons[pi].heading);
+                    let ahead = spot + V2::from_angle(heading) * 70.0;
+                    let ahead = if world.nav_person.is_free(ahead) {
+                        ahead
+                    } else {
+                        spot
+                    };
+                    for p in &mut self.persons {
+                        if p.carried_by == Some(pid) {
+                            p.carried_by = None;
+                            p.position = ahead;
+                            p.place(&world.map);
+                        }
+                    }
                 }
                 Action::RemoveEquipment => {
                     self.persons[pi].equipment = 0;
@@ -1851,6 +1910,7 @@ impl App {
             }
             self.persons[pi].actions.current = Some(next);
         }
+        self.carry_along(&world);
         // persons inside vehicles ride along
         for p in &mut self.persons {
             if let Some(vid) = p.in_vehicle {
@@ -1922,11 +1982,7 @@ impl App {
             return;
         }
         if !self.passengers_of(vehicle).is_empty() {
-            for p in self
-                .persons
-                .iter_mut()
-                .filter(|p| p.in_vehicle == Some(vehicle))
-            {
+            for p in self.persons.iter_mut().filter(|p| p.rides_in(vehicle)) {
                 p.actions
                     .push(crate::actions::Push::NewList, Action::LeaveCar);
             }
@@ -2089,10 +2145,11 @@ impl App {
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
         }
+        self.update_health(dt);
         self.run_actions(dt);
         let mut boarded = Vec::new();
         for p in &mut self.persons {
-            if p.in_vehicle.is_some() {
+            if p.in_vehicle.is_some() || p.carried_by.is_some() {
                 continue;
             }
             if p.update(dt, &world.map) {
@@ -2111,11 +2168,7 @@ impl App {
             let Some(pi) = self.persons.iter().position(|p| p.id == pid) else {
                 continue;
             };
-            let used = self
-                .persons
-                .iter()
-                .filter(|p| p.in_vehicle == Some(vid))
-                .count();
+            let used = self.persons.iter().filter(|p| p.rides_in(vid)).count();
             if used < v.capacity && self.persons[pi].position.distance(v.position) < v.asset.size.x
             {
                 self.persons[pi].in_vehicle = Some(vid);
@@ -2132,6 +2185,19 @@ impl App {
             .filter(|v| v.leaving && !v.is_moving())
             .map(|v| v.id)
             .collect();
+        let saved = self
+            .persons
+            .iter()
+            .filter(|p| p.patient && p.in_vehicle.is_some_and(|v| gone.contains(&v)))
+            .count();
+        if saved > 0 {
+            self.rescued += saved;
+            self.toast(if saved == 1 {
+                "The patient is on the way to hospital".to_string()
+            } else {
+                format!("{saved} patients are on the way to hospital")
+            });
+        }
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
         self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
@@ -2202,7 +2268,7 @@ impl App {
         let crew: Vec<u32> = self
             .persons
             .iter()
-            .filter(|p| p.in_vehicle.is_none())
+            .filter(|p| p.on_foot())
             .map(|p| p.id)
             .collect();
         if let Some(fv) = fire_vehicle {
@@ -2264,11 +2330,7 @@ impl App {
                 .iter()
                 .filter(|v| v.speed > 1.0 || v.is_moving() || !v.actions.is_idle())
                 .map(|v| {
-                    let inside = self
-                        .persons
-                        .iter()
-                        .filter(|p| p.in_vehicle == Some(v.id))
-                        .count();
+                    let inside = self.persons.iter().filter(|p| p.rides_in(v.id)).count();
                     format!(
                         "{} {} ({} inside, at {:.0},{:.0})",
                         v.name,
@@ -2285,6 +2347,281 @@ impl App {
                 out.join(", ")
             );
         }
+    }
+
+    /// Injured persons who are still out there.
+    fn injured_count(&self) -> usize {
+        self.persons
+            .iter()
+            .filter(|p| p.health.injured && !p.health.dead())
+            .count()
+    }
+
+    /// A doctor at work on `target`; false when there is nothing to do.
+    fn treat(&mut self, pi: usize, target: u32) -> bool {
+        let me = self.persons[pi].position;
+        let elapsed = self.persons[pi].actions.elapsed;
+        let patient = self.persons.iter_mut().find(|p| p.id == target);
+        let going = patient.is_some_and(|p| {
+            let ok = p.on_foot()
+                && p.health.injured
+                && !p.health.dead()
+                && p.health.life < persons::MAX_LIFE
+                && p.position.distance(me) < 200.0
+                // a script may forbid any gain: then only a look at the patient
+                && (p.health.gain > 0.0 || elapsed < 4.0);
+            p.health.healing |= ok;
+            p.health.classified |= ok;
+            ok
+        });
+        let doctor = &mut self.persons[pi];
+        doctor.busy_anim = going.then_some(if doctor.is_paramedic_team() {
+            "paramedictreat"
+        } else {
+            "treatinjured1"
+        });
+        going
+    }
+
+    /// Two seconds to get `target` onto the stretcher.
+    fn lift(&mut self, pi: usize, target: u32) -> bool {
+        let (pid, me) = (self.persons[pi].id, self.persons[pi].position);
+        let busy = self.persons.iter().any(|p| p.carried_by == Some(pid));
+        let Some(p) = self.persons.iter_mut().find(|p| p.id == target) else {
+            self.persons[pi].busy_anim = None;
+            return false;
+        };
+        if busy || !p.on_foot() || p.health.dead() || p.position.distance(me) > 200.0 {
+            self.persons[pi].busy_anim = None;
+            return false;
+        }
+        if self.persons[pi].actions.elapsed < 2.0 {
+            self.persons[pi].busy_anim = Some("paramedicget");
+            return true;
+        }
+        if let Some(p) = self.persons.iter_mut().find(|p| p.id == target) {
+            p.carried_by = Some(pid);
+        }
+        self.persons[pi].busy_anim = None;
+        false
+    }
+
+    /// The person `carrier` carries goes into `vehicle`, if there is room.
+    fn load_patient(&mut self, carrier: u32, vehicle: u32) {
+        let used = self
+            .persons
+            .iter()
+            .filter(|p| p.patient && p.in_vehicle == Some(vehicle))
+            .count();
+        let room = self
+            .vehicles
+            .iter()
+            .any(|v| v.id == vehicle && used < v.transports);
+        for p in &mut self.persons {
+            if room && p.carried_by == Some(carrier) {
+                p.carried_by = None;
+                p.in_vehicle = Some(vehicle);
+                p.patient = true;
+            }
+        }
+    }
+
+    /// Carried persons lie on the stretcher of whoever carries them.
+    fn carry_along(&mut self, world: &WorldAsset) {
+        for i in 0..self.persons.len() {
+            let Some(carrier) = self.persons[i].carried_by else {
+                continue;
+            };
+            let place = self
+                .persons
+                .iter()
+                .find(|c| c.id == carrier)
+                .map(|c| (c.position, c.heading));
+            let p = &mut self.persons[i];
+            match place {
+                Some((at, heading)) => {
+                    p.position = at;
+                    p.heading = heading;
+                    p.place(&world.map);
+                    p.transform.w_axis.z += STRETCHER_HEIGHT;
+                }
+                None => p.carried_by = None,
+            }
+        }
+    }
+
+    fn update_health(&mut self, dt: f32) {
+        let mut died = false;
+        for p in &mut self.persons {
+            // in an ambulance the crew keeps the patient stable
+            if !p.patient {
+                died |= p.health.update(dt);
+            }
+            p.health.healing = false;
+        }
+        if died {
+            self.toast("A casualty has died");
+        }
+    }
+
+    /// Put an injured civilian near `at`, where an ambulance can come close.
+    fn casualty(&mut self, at: V2) -> Option<V2> {
+        let world = self.world.clone()?;
+        if self.civilians.is_none() {
+            let files = self.vfs.as_ref()?.files();
+            self.civilians = Some(
+                files
+                    .into_keys()
+                    .map(|k| k.to_string())
+                    .filter(|k| k.starts_with("prototypes/persons/civil") && k.ends_with(".e4p"))
+                    .collect(),
+            );
+        }
+        let count = self.civilians.as_ref()?.len();
+        if count == 0 {
+            return None;
+        }
+        // some prototypes may not load: try a few
+        let asset = (0..5).find_map(|_| {
+            let i = self.incident_rng.next_u32() as usize % count;
+            let proto = self.civilians.as_ref()?[i].clone();
+            self.person_asset(&proto).filter(|a| a.role == 1)
+        })?;
+        let angle = self.incident_rng.f() * std::f32::consts::TAU;
+        let road = world.nav.nearest_free(at)?;
+        let near = at + (road - at).normalize_or_zero() * (road.distance(at) - 120.0).max(0.0);
+        let spot = world
+            .nav_person
+            .nearest_free(near + V2::from_angle(angle) * 90.0)?;
+        if spot.distance(at) > 3000.0 {
+            return None;
+        }
+        // the crew has to be able to walk there from the road
+        world
+            .nav_person
+            .find_path(world.nav_person.nearest_free(road)?, spot)?;
+        let title = asset.name.clone();
+        let mut p = Person::new(self.next_id, "CIVILIAN", &title, asset, spot, angle);
+        self.next_id += 1;
+        p.selectable = false;
+        p.health.injure(450.0 + 350.0 * self.incident_rng.f());
+        p.place(&world.map);
+        self.persons.push(p);
+        Some(spot)
+    }
+
+    /// Freeplay: somebody is hurt somewhere on the map.
+    fn medical_incident(&mut self) {
+        for _ in 0..6 {
+            let Some(id) = self.fires.random_object(None, 0.0) else {
+                return;
+            };
+            let Some(at) = self.fires.object(id as i64).map(|o| o.center.truncate()) else {
+                return;
+            };
+            if let Some(spot) = self.casualty(at) {
+                println!("casualty at ({:.0}, {:.0})", spot.x, spot.y);
+                self.toast("Casualty reported: send a doctor and an ambulance!");
+                self.incident_marker = Some((spot, self.sim_time));
+                return;
+            }
+        }
+    }
+
+    /// (test) a casualty at the camera, then the whole chain the way a
+    /// player does it: doctor, stretcher, ambulance, home.
+    fn test_rescue_run(&mut self) {
+        let step = |app: &mut App, secs: f32| {
+            for _ in 0..(secs * 30.0) as usize {
+                app.simulate(1.0 / 30.0);
+            }
+        };
+        let Some(v) = self.vehicles.iter().find(|v| v.transports > 0) else {
+            println!("no ambulance here (use --spawn)");
+            return;
+        };
+        let (vid, at) = (v.id, v.position + V2::new(500.0, 100.0));
+        let Some(spot) = self.casualty(at) else {
+            println!("no casualty could be placed");
+            return;
+        };
+        let patient = self.persons.last().map_or(0, |p| p.id);
+        let state = |app: &App, what: &str| match app.persons.iter().find(|p| p.id == patient) {
+            Some(p) => println!(
+                "{what}: life {}%, classified {}, carried {}, in ambulance {}",
+                p.health.percent(),
+                p.health.classified,
+                p.carried_by.is_some(),
+                p.patient
+            ),
+            None => println!("{what}: patient has left the map ({} rescued)", app.rescued),
+        };
+        state(self, "casualty");
+        self.unload(vid);
+        step(self, 3.0);
+        let target = Vec3::new(spot.x, spot.y, 0.0);
+        let crew: Vec<(u32, bool)> = self
+            .persons
+            .iter()
+            .filter(|p| p.on_foot() && p.selectable)
+            .map(|p| (p.id, p.is_paramedic_team()))
+            .collect();
+        for (team, what) in [(false, "doctor"), (true, "stretcher team")] {
+            self.selected = None;
+            self.selected_persons = crew.iter().filter(|c| c.1 == team).map(|c| c.0).collect();
+            let cmds: Vec<String> = self.available_commands().into_iter().map(|c| c.0).collect();
+            let ok = self.default_command(patient as i64, target);
+            println!("{what} ({}): right-click -> {ok}", cmds.join(" "));
+            step(self, if team { 9.0 } else { 7.0 });
+            state(self, what);
+            if self.test_stage == if team { 2 } else { 1 } {
+                return;
+            }
+            step(self, 15.0);
+            state(self, what);
+        }
+        // 112 Egmond: the team fetches a stretcher from the ambulance first
+        let mod_stretcher = self
+            .commands
+            .as_ref()
+            .is_some_and(|c| c.get("PCmdGetStretcher").is_some());
+        if mod_stretcher {
+            if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                v.commands.push("DUMMYHasStretcher".into());
+            }
+            for p in &mut self.persons {
+                if self.selected_persons.contains(&p.id) {
+                    p.commands.push("PCmdGetStretcher".into());
+                    p.commands.retain(|c| c != "Lift");
+                }
+            }
+            for (cmd, on) in [("PCmdGetStretcher", vid), ("Lift", patient)] {
+                let ok = self.run_command(cmd, Some(on as i64), target);
+                println!("mod: {cmd} -> {ok}");
+                step(self, 12.0);
+            }
+            println!(
+                "mod: patient on the stretcher: {}",
+                self.persons.iter().any(|p| p.id == patient && p.hidden)
+            );
+        }
+        let ok = self.default_command(vid as i64, target);
+        println!("stretcher team into the ambulance -> {ok}");
+        step(self, 15.0);
+        state(self, "loaded");
+        self.selected_persons.clear();
+        self.selected = Some(vid);
+        if self.test_stage == 3 {
+            return;
+        }
+        println!(
+            "go home -> {}",
+            self.run_command("GoHome", None, Vec3::ZERO)
+        );
+        for _ in 0..12 {
+            step(self, 10.0);
+        }
+        state(self, "after two minutes");
     }
 
     /// Freeplay: now and then something catches fire somewhere.
@@ -2327,16 +2664,26 @@ impl App {
             .iter()
             .filter(|o| self.fires.is_burning(o.id() as i64))
             .count();
+        let waiting = self.injured_count();
+        if self.incident_rng.f() < 0.5 && waiting < 4 {
+            self.medical_incident();
+            return;
+        }
         if burning >= 3 {
             return;
         }
         if let Some(id) = self.fires.random_object(None, 0.0) {
             self.fires.ignite(id as i64, false);
             if let Some(o) = self.fires.object(id as i64) {
+                let o_house = o.house;
                 let what = if o.house { "Building fire" } else { "Fire" };
                 let at = o.center;
                 self.toast(format!("{what} reported!"));
                 self.incident_marker = Some((V2::new(at.x, at.y), self.sim_time));
+                // someone may have been hurt in there
+                if o_house && self.incident_rng.f() < 0.5 {
+                    let _ = self.casualty(V2::new(at.x, at.y));
+                }
             }
         }
     }
@@ -2347,7 +2694,11 @@ impl App {
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
-        for p in self.persons.iter().filter(|p| p.in_vehicle.is_none()) {
+        for p in self
+            .persons
+            .iter()
+            .filter(|p| p.in_vehicle.is_none() && !p.hidden)
+        {
             p.draw(&mut scene, self.selected_persons.contains(&p.id));
         }
         if let Some((p, age)) = self.order_marker {
@@ -2890,6 +3241,7 @@ impl App {
                     && self
                         .with_scripts(Vec3::ZERO, |c, w| {
                             c.get(&name).is_some_and(|d| d.engine_allows(caller, w))
+                                && c.check_visible(&name, caller, w)
                                 && c.check_possible(&name, caller, w)
                         })
                         .unwrap_or(false)

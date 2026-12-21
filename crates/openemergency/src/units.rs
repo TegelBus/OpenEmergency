@@ -40,6 +40,9 @@ pub struct Vehicle {
     /// could not be loaded they stay here).
     pub crew: Vec<String>,
     pub capacity: usize,
+    /// Places for patients (`loadspace` in unit.xml).
+    pub transports: usize,
+    pub script: crate::persons::ScriptState,
     pub actions: crate::actions::ActionList,
     /// Commands from the prototype, changed by scripts.
     pub commands: Vec<String>,
@@ -107,6 +110,8 @@ impl Vehicle {
             leaving: false,
             crew: Vec::new(),
             capacity: 0,
+            transports: 0,
+            script: Default::default(),
             actions: Default::default(),
             commands: Vec::new(),
             light_on: false,

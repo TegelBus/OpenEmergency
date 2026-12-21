@@ -167,6 +167,8 @@ pub struct UnitEntry {
     /// Id from unit.xml, e.g. "RTW" or "FIREFIGHTER".
     pub id: String,
     pub space: Option<i32>,
+    /// Places for patients or prisoners.
+    pub loadspace: Option<i32>,
     /// Crew types: (personnel id, how many come with the vehicle).
     pub personnel: Vec<(String, u32)>,
 }
@@ -253,6 +255,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str]) -> Vec<UnitEntry> {
             icon,
             id: def.id,
             space: params.space,
+            loadspace: params.loadspace,
             personnel: params.personnel,
         });
     }

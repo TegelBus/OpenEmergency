@@ -33,6 +33,7 @@ Usage: OpenEmergency [options]
   --sim <seconds>      (test) let this much game time pass before the first frame
   --unload             (test) then let the crews get out
   --ignite             (test) set something near the camera on fire
+  --rescue N           (test) a casualty: 1 treat, 2 lift, 3 load, 4 drive home
   --extinguish         (test) then fight that fire with the ordered units
   --alarm CMD          (test) give a mod's alarm command (to the camera spot)
   --classic            start with the original look (no enhanced graphics)
@@ -87,6 +88,11 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--unload" => args.unload = true,
             "--ignite" => args.ignite = true,
             "--extinguish" => args.extinguish = true,
+            "--rescue" => {
+                args.rescue = value("--rescue")?
+                    .parse()
+                    .map_err(|_| "bad --rescue value")?
+            }
             "--alarm" => args.alarm = Some(value("--alarm")?),
             "--classic" => args.classic = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),

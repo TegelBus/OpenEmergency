@@ -25,6 +25,10 @@ const SCRIPT_SPEED: f32 = 88.0;
 /// How far a vehicle's water cannon reaches.
 pub const CANNON_RANGE: f32 = 1500.0;
 
+/// `SetMedicalLifeGain(2.5)` and the like: engine steps in a second. An
+/// estimate: it gives treatment times of about ten seconds.
+const STEPS_PER_SECOND: f32 = 20.0;
+
 /// Id used for "the ground where the player clicked".
 pub const FLOOR_ID: i64 = 0;
 
@@ -183,6 +187,13 @@ impl Constants {
         }
     }
 
+    /// Patients a vehicle without unit data can take: one in an ambulance.
+    pub fn patient_places(&mut self, task_type: i64) -> usize {
+        ["VT_AMBULANCE_RTW", "VT_AMBULANCE_ITW", "VT_AMBULANCE_RHC"]
+            .iter()
+            .any(|n| self.get(n) == Some(task_type)) as usize
+    }
+
     pub fn get(&mut self, name: &str) -> Option<i64> {
         if let Some(v) = self.values.get(name) {
             return Some(*v);
@@ -244,6 +255,14 @@ impl CommandDef {
     /// Runs on the caller itself, no target to pick.
     pub fn self_execute(&self, consts: &mut Constants) -> bool {
         self.flag("SetRestrictions", consts, "RESTRICT_SELFEXECUTE")
+    }
+
+    /// `SetDoubleClickable(true)`: a double click uses it on the caller.
+    pub fn double_clickable(&self) -> bool {
+        self.instance
+            .setting("SetDoubleClickable")
+            .and_then(|a| a.first())
+            .is_some_and(|v| v.truthy())
     }
 
     fn setting_int(&self, name: &str) -> Option<i64> {
@@ -401,6 +420,17 @@ impl Commands {
             Some(v) => v.truthy(),
             None => self.get(name).is_some(),
         }
+    }
+
+    /// Commands in a group (lift / lay down) hide one another.
+    pub fn check_visible(&mut self, name: &str, caller: i64, host: &mut dyn Host) -> bool {
+        self.call(
+            name,
+            "CheckGroupVisibility",
+            vec![caller_value(caller, host)],
+            host,
+        )
+        .is_none_or(|v| v.truthy())
     }
 
     pub fn check_target(
@@ -605,9 +635,15 @@ impl ScriptWorld<'_> {
         let mut v = Vehicle::new(id, name, asset, 100.0, glam::Vec2::ZERO, 0.0);
         v.name = name.to_string();
         v.capacity = 6;
+        v.transports = self.patient_places(v.asset.task_type as i64);
         v.update_transform(&self.world.map);
         self.vehicles.push(v);
         Value::handle("Vehicle", id as i64)
+    }
+
+    /// Patients a vehicle without unit data can take: one in an ambulance.
+    pub fn patient_places(&mut self, task_type: i64) -> usize {
+        self.consts.patient_places(task_type)
     }
 
     /// Is this a fire department vehicle (carries extinguishers, hoses)?
@@ -665,8 +701,37 @@ impl ScriptWorld<'_> {
                 any = true;
             }
         }
+        for (name, there) in [
+            ("CPE_INJURED_PERSON", self.exists_injured()),
+            ("CPE_DROWNING_PERSONS", false),
+            ("CPE_WOUNDED_SQUAD", false),
+        ] {
+            if let Some(b) = self.consts.get(name) {
+                known |= b;
+                any |= mask & b != 0 && there;
+            }
+        }
         // the rest we can't judge yet: don't hide the command for it
         any || mask & !known != 0
+    }
+
+    fn exists_injured(&self) -> bool {
+        self.persons
+            .iter()
+            .any(|p| p.health.injured && !p.health.dead() && p.on_foot())
+    }
+
+    fn carried(&self, carrier: u32) -> Option<&Person> {
+        self.persons.iter().find(|p| p.carried_by == Some(carrier))
+    }
+
+    /// Ids of the patients lying in a vehicle.
+    fn transported(&self, vehicle: u32) -> Vec<Value> {
+        self.persons
+            .iter()
+            .filter(|p| p.patient && p.in_vehicle == Some(vehicle))
+            .map(|p| Value::handle("Person", p.id as i64))
+            .collect()
     }
 
     pub fn exists_fire_vehicle(&mut self) -> bool {
@@ -700,6 +765,14 @@ impl ScriptWorld<'_> {
         }
     }
 
+    fn script_state(&mut self, id: i64) -> Option<&mut crate::persons::ScriptState> {
+        match self.find(id) {
+            Ent::Vehicle(i) => Some(&mut self.vehicles[i].script),
+            Ent::Person(i) => Some(&mut self.persons[i].script),
+            _ => None,
+        }
+    }
+
     fn commands_of(&mut self, id: i64) -> Option<&mut Vec<String>> {
         match self.find(id) {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].commands),
@@ -711,7 +784,7 @@ impl ScriptWorld<'_> {
     fn passengers(&self, vehicle: u32) -> Vec<Value> {
         self.persons
             .iter()
-            .filter(|p| p.in_vehicle == Some(vehicle))
+            .filter(|p| p.rides_in(vehicle))
             .map(|p| Value::handle("Person", p.id as i64))
             .collect()
     }
@@ -887,12 +960,7 @@ impl Host for ScriptWorld<'_> {
                 let types: Vec<i64> = args[..n].iter().map(|v| v.as_int()).collect();
                 let ok = self.vehicles.iter().any(|v| {
                     types.contains(&(v.asset.task_type as i64))
-                        && v.capacity
-                            > self
-                                .persons
-                                .iter()
-                                .filter(|p| p.in_vehicle == Some(v.id))
-                                .count()
+                        && v.capacity > self.persons.iter().filter(|p| p.rides_in(v.id)).count()
                 });
                 Value::Bool(ok)
             }
@@ -948,13 +1016,27 @@ impl Host for ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            ("Game", "ExistsInjuredPerson") => Value::Bool(false),
+            ("Game", "ExistsInjuredPerson") => Value::Bool(self.exists_injured()),
+            ("Game", "IsParamedicWithInjuredInSelection") => {
+                let sel = self.selected;
+                Value::Bool(self.persons.iter().any(|p| {
+                    sel.contains(&(p.id as i64))
+                        && p.is_paramedic_team()
+                        && self.carried(p.id).is_some()
+                }))
+            }
             ("Game", "ExistsNormalObjectWithFlagSet") => {
                 let flag = args.first().map_or(0, |v| v.as_int());
                 Value::Bool(
                     self.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag)
                         && self.exists_fire_vehicle(),
                 )
+            }
+            ("Commands", "IsEnterCarPossible") => {
+                // CheckTarget looks at the vehicle itself
+                let id = args.first().map_or(-1, |v| v.handle_id());
+                let outside = matches!(self.find(id), Ent::Person(i) if self.persons[i].on_foot());
+                Value::Bool(outside && !self.vehicles.is_empty())
             }
             ("Commands", "CheckMoveConditions") => {
                 let target = args.get(1).map_or(FLOOR_ID, |v| v.handle_id());
@@ -1165,6 +1247,20 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::ExecuteCommand(cmd, target, child)));
             }
             "PushActionTag" => return Ok(self.push(id, args, Action::Wait(0.0))),
+            "PushActionHeal" | "PushActionLift" | "PushActionPutInCar" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let a = match name {
+                    "PushActionHeal" => Action::Heal(t),
+                    "PushActionLift" => Action::Lift(t),
+                    _ => Action::PutInCar(t),
+                };
+                return Ok(self.push(id, args, a));
+            }
+            "PushActionShowHide" => {
+                let hide = args.get(1).is_none_or(|v| v.truthy());
+                return Ok(self.push(id, args, Action::ShowHide(hide)));
+            }
+            "PushActionUnloadPerson" => return Ok(self.push(id, args, Action::UnloadPerson)),
             n if n.starts_with("PushAction") => {
                 self.warn(n.to_string());
                 return Ok(self.push(id, args, Action::Unsupported(n.to_string())));
@@ -1207,11 +1303,36 @@ impl Host for ScriptWorld<'_> {
                 };
                 return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
             }
+            "IsDead" | "IsInjured" | "IsHidden" if matches!(ent, Ent::Person(_)) => {}
             "IsDead" | "IsInjured" | "IsContaminated" | "IsHidden" => {
                 return Ok(Value::Bool(false))
             }
             "GetPlayerMP" => return Ok(Value::Int(0)),
-            "GetUserData" => return Ok(Value::Int(0)),
+            "GetUserData" => {
+                return Ok(Value::Int(self.script_state(id).map_or(0, |s| s.user_data)))
+            }
+            "SetUserData" => {
+                let v = args.first().map_or(0, |v| v.as_int());
+                if let Some(s) = self.script_state(id) {
+                    s.user_data = v;
+                }
+                return Ok(Value::Void);
+            }
+            "SetChildEnabled" => {
+                let child = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let on = args.get(1).is_none_or(|v| v.truthy());
+                if let Some(s) = self.script_state(id) {
+                    s.children.insert(child.to_lowercase(), on);
+                }
+                return Ok(Value::Void);
+            }
+            "IsChildEnabled" => {
+                let child = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let on = self
+                    .script_state(id)
+                    .and_then(|s| s.children.get(&child.to_lowercase()).copied());
+                return Ok(Value::Bool(on.unwrap_or(false)));
+            }
             _ => {}
         }
         match ent {
@@ -1239,7 +1360,12 @@ impl ScriptWorld<'_> {
             "GetVehicleType" => Value::Int(self.vehicles[i].asset.task_type as i64),
             "GetNumPassengers" => Value::Int(self.passengers(vid).len() as i64),
             "GetPassengers" => Value::list("PersonList", self.passengers(vid)),
-            "GetFreePassengers" | "GetFreeTransports" => {
+            "GetFreeTransports" => {
+                let used = self.transported(vid).len();
+                Value::Int(self.vehicles[i].transports.saturating_sub(used) as i64)
+            }
+            "GetTransports" => Value::list("PersonList", self.transported(vid)),
+            "GetFreePassengers" => {
                 let used = self.passengers(vid).len();
                 Value::Int(self.vehicles[i].capacity.saturating_sub(used) as i64)
             }
@@ -1248,7 +1374,7 @@ impl ScriptWorld<'_> {
                 self.vehicles[i].capacity = args.first().map_or(0, |v| v.as_int()).max(0) as usize;
                 Value::Void
             }
-            "GetNumTransported" => Value::Int(0),
+            "GetNumTransported" => Value::Int(self.transported(vid).len() as i64),
             "IsOnGround" | "IsReady" => Value::Bool(true),
             "IsLightOn" | "IsSearchlightOn" => Value::Bool(self.vehicles[i].light_on),
             "EnableBlueLights" => {
@@ -1302,6 +1428,24 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
+            "AddTransport" => {
+                let p = args.first().map_or(-1, |v| v.handle_id());
+                if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
+                    person.in_vehicle = Some(vid);
+                    person.carried_by = None;
+                    person.patient = true;
+                    person.hidden = false;
+                }
+                Value::Void
+            }
+            "RemoveTransport" => {
+                let p = args.first().map_or(-1, |v| v.handle_id());
+                if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
+                    person.in_vehicle = None;
+                    person.patient = false;
+                }
+                Value::Void
+            }
             "RemovePassenger" => {
                 let p = args.first().map_or(-1, |v| v.handle_id());
                 if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
@@ -1310,8 +1454,8 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "PlayAnimOpenDoor" | "PlayAnimCloseDoor" | "AttachSound" | "UnattachSound"
-            | "SetChildEnabled" | "SetSelectable" | "SetCommandable" | "Hide"
-            | "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
+            | "SetSelectable" | "SetCommandable" | "Hide" | "SetUpgradeLevel"
+            | "UpdatePlacement" => Value::Void,
             _ => {
                 let _ = id;
                 default_result(name)
@@ -1342,16 +1486,53 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "CanUseDLKCannon" | "CheckDLKExtinguishDistance" => Value::Bool(false),
-            "IsCarryingPerson" | "IsLinkedWithPerson" | "IsPulling" | "IsCarryingAnything"
-            | "IsInDLKBasket" | "IsArrested" | "IsDrowning" | "IsAiming" => Value::Bool(false),
-            "IsParamedicTeam" => Value::Bool(
-                self.persons[i]
-                    .asset
-                    .prototype
-                    .to_lowercase()
-                    .contains("paramedic")
-                    && self.persons[i].asset.bones.len() > 30,
+            "IsInjured" => {
+                let h = &self.persons[i].health;
+                Value::Bool(h.injured && !h.dead())
+            }
+            "IsDead" => Value::Bool(self.persons[i].health.dead()),
+            "IsHealing" => Value::Bool(self.persons[i].health.healing),
+            "IsHidden" => Value::Bool(self.persons[i].hidden),
+            "Hide" => {
+                self.persons[i].hidden = true;
+                Value::Void
+            }
+            "Show" => {
+                self.persons[i].hidden = false;
+                Value::Void
+            }
+            "SetClassified" => {
+                self.persons[i].health.classified = args.first().is_none_or(|v| v.truthy());
+                Value::Void
+            }
+            "IsClassified" => Value::Bool(self.persons[i].health.classified),
+            "GetLife" => Value::Float(self.persons[i].health.life as f64),
+            "SetLife" => {
+                self.persons[i].health.life = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                Value::Void
+            }
+            // scripts give these per engine step, we keep them per second
+            "SetMedicalLifeGain" => {
+                self.persons[i].health.gain =
+                    args.first().map_or(0.0, |v| v.as_float()) as f32 * STEPS_PER_SECOND;
+                Value::Void
+            }
+            "SetInjuredLifeDrain" => {
+                self.persons[i].health.drain =
+                    args.first().map_or(0.0, |v| v.as_float()) as f32 * STEPS_PER_SECOND;
+                Value::Void
+            }
+            "IsCarried" => Value::Bool(self.persons[i].carried_by.is_some()),
+            "IsCarryingPerson" | "IsCarryingAnything" => {
+                Value::Bool(self.carried(self.persons[i].id).is_some())
+            }
+            "GetCarried" => Value::handle(
+                "Person",
+                self.carried(self.persons[i].id).map_or(-1, |p| p.id as i64),
             ),
+            "IsLinkedWithPerson" | "IsPulling" | "IsInDLKBasket" | "IsArrested" | "IsDrowning"
+            | "IsAiming" => Value::Bool(false),
+            "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(
                 self.persons[i]
                     .asset

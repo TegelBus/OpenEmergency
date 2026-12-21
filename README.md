@@ -49,6 +49,8 @@ extinguishers, with the game's own flame and smoke effects.
 | The original HUD from the game's own layout files (navigator, info bar, radar) — a mod's changed HUD files are used too | ✅ |
 | Modern look for that same HUD layout (Options → Modern HUD; off = the original pictures) | ✅ |
 | Alarming station units of a mod via groups 1–6 (also when the target click lands on a building) | ✅ |
+| Casualties: doctor treats, stretcher team lifts, ambulance takes them to hospital, through the game's (or mod's) own scripts | ✅ |
+| 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 

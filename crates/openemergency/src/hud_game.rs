@@ -235,7 +235,7 @@ impl App {
         } else {
             self.game_speed
         };
-        let injured = 0;
+        let injured = self.injured_count();
         let clock = {
             let minutes = (8.0 * 60.0 + self.sim_time / 2.0) as i64;
             format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
@@ -409,6 +409,16 @@ impl App {
                 self.run_command(&name, None, Vec3::ZERO);
             } else if self.targeting.as_deref() == Some(name.as_str()) {
                 self.targeting = None;
+                // a second click on such a command does it on the spot
+                // (lay the patient down, holster the weapon, …)
+                let twice = self
+                    .commands
+                    .as_ref()
+                    .and_then(|c| c.get(&name))
+                    .is_some_and(|d| d.double_clickable());
+                if twice {
+                    self.run_command(&name, None, Vec3::ZERO);
+                }
             } else {
                 self.targeting = Some(name);
             }
@@ -450,6 +460,8 @@ impl App {
             .first()
             .and_then(|id| self.persons.iter().find(|p| p.id == *id));
         let mut picture = None;
+        let mut life = None;
+        let mut patients = 0;
         let mut name = String::new();
         let mut seats: Vec<(u32, Option<egui::TextureHandle>)> = Vec::new();
         if let Some(v) = vehicle {
@@ -467,17 +479,46 @@ impl App {
                         .get(&format!("{}/{}", u.department, u.key))
                         .cloned()
                 });
-            for p in self.persons.iter().filter(|p| p.in_vehicle == Some(v.id)) {
+            for p in self.persons.iter().filter(|p| p.rides_in(v.id)) {
                 seats.push((p.id, self.portraits.get(&p.unit.to_uppercase()).cloned()));
             }
         } else if let Some(p) = person {
             name = p.title.clone();
             picture = self.portraits.get(&p.unit.to_uppercase()).cloned();
+            let hurt = match p.actions.current {
+                // a doctor shows how the patient is doing
+                Some(crate::actions::Action::Heal(t)) => {
+                    self.persons.iter().find(|x| x.id == t).unwrap_or(p)
+                }
+                _ => self
+                    .persons
+                    .iter()
+                    .find(|x| x.carried_by == Some(p.id))
+                    .unwrap_or(p),
+            };
+            if hurt.health.dead() {
+                name = format!("{name}: dead");
+            } else if hurt.health.injured {
+                name = format!("{name}: patient {}%", hurt.health.percent());
+                life = Some(hurt.health.life / crate::persons::MAX_LIFE);
+            }
             let more = self.selected_persons.len();
             if more > 1 {
                 name = format!("{name} +{}", more - 1);
             }
         }
+        if let Some(v) = vehicle {
+            patients = self
+                .persons
+                .iter()
+                .filter(|p| p.patient && p.in_vehicle == Some(v.id))
+                .count();
+        }
+        let patient_icon = self
+            .hud
+            .textures
+            .get(ui.ctx(), vfs, "UI/Game/infobar/icon_civil_on.dds")
+            .map(|t| t.0);
         let has_sel = vehicle.is_some() || person.is_some();
         let icon_content = self.icon_content.clone();
         let clicks = hud::draw_any(
@@ -503,7 +544,16 @@ impl App {
                             .as_ref()
                             .and_then(|t| icon_content.get(&t.id()).copied());
                     }
-                    "selstate" if in_sel => st.hidden = !has_sel,
+                    "selstate" if in_sel => {
+                        st.hidden = !has_sel;
+                        st.tint = life.map(|k: f32| {
+                            Color32::from_rgb(
+                                (230.0 * (1.0 - k)) as u8,
+                                (60.0 + 170.0 * k) as u8,
+                                40,
+                            )
+                        });
+                    }
                     "infotext" => st.text = Some(name.clone()),
                     _ if id.starts_with("trans") || id == "contam" || id == "repair" => {
                         st.hidden = true
@@ -531,7 +581,11 @@ impl App {
                     }
                 }
                 if d.in_box("transports", id).is_some_and(|x| x.rect == e.rect) {
-                    st.hidden = true;
+                    let seat = id
+                        .strip_prefix("seat")
+                        .and_then(|r| r.parse::<usize>().ok());
+                    st.hidden = seat.is_none_or(|n| n >= patients);
+                    st.picture = patient_icon.clone();
                 }
                 st
             },
@@ -663,11 +717,7 @@ impl App {
                 }
             }
             if !hide[2] {
-                for p in self
-                    .persons
-                    .iter()
-                    .filter(|p| p.in_vehicle.is_none() && p.selectable)
-                {
+                for p in self.persons.iter().filter(|p| p.on_foot() && p.selectable) {
                     let k = match p.asset.squad_type {
                         1 => 0,
                         2 => 1,
@@ -679,6 +729,17 @@ impl App {
                         to_map(p.position.x, p.position.y),
                         4.0,
                     );
+                }
+            }
+            if !hide[1] {
+                for p in &self.persons {
+                    if p.health.injured && !p.health.dead() && p.in_vehicle.is_none() {
+                        dot(
+                            "UI/Game/radar/e3gui_radar_map_injured_nos3tc.tga",
+                            to_map(p.position.x, p.position.y),
+                            8.0,
+                        );
+                    }
                 }
             }
             if !hide[0] {

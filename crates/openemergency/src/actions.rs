@@ -30,6 +30,16 @@ pub enum Action {
     RemoveEquipment,
     /// Put water on a burning object: (target, energy per second).
     Extinguish(i64, f32),
+    /// Hide the owner (true) or show it again.
+    ShowHide(bool),
+    /// Treat an injured person until stable.
+    Heal(u32),
+    /// Pick an injured person up.
+    Lift(u32),
+    /// Lay the carried person down.
+    UnloadPerson,
+    /// Bring the carried person into this vehicle, staying outside.
+    PutInCar(u32),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -98,6 +108,11 @@ impl ActionList {
             Some(Action::GetEquipment(..)) => "EActionGetEquipment",
             Some(Action::RemoveEquipment) => "EActionRemoveEquipment",
             Some(Action::Extinguish(..)) => "EActionExtinguish",
+            Some(Action::ShowHide(_)) => "EActionShowHide",
+            Some(Action::Heal(_)) => "EActionTreatPerson",
+            Some(Action::Lift(_)) => "EActionLift",
+            Some(Action::UnloadPerson) => "EActionUnloadPerson",
+            Some(Action::PutInCar(_)) => "EActionPutInCar",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }
