@@ -27,7 +27,7 @@ impl fmt::Debug for Texture {
 
 impl Texture {
     fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
-        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
         Texture {
             width,
             height,
@@ -307,7 +307,7 @@ mod tests {
         block.extend_from_slice(&[0xFF, 0xFF, 0, 0, 0, 0, 0, 0]);
         d.extend_from_slice(&block);
         let t = decode_dds(&d).unwrap();
-        assert!(t.rgba.chunks(4).all(|p| p[3] == 0));
+        assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
         assert_eq!(&t.rgba[0..3], &[255, 255, 255]);
     }
 
