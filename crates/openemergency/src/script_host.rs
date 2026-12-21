@@ -20,7 +20,7 @@ use crate::persons::Person;
 use crate::units::Vehicle;
 
 /// `Vehicle::SetSpeed` value to our speed.
-const SCRIPT_SPEED: f32 = 24.0;
+const SCRIPT_SPEED: f32 = 88.0;
 
 /// How far a vehicle's water cannon reaches.
 pub const CANNON_RANGE: f32 = 1500.0;

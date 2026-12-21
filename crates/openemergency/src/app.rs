@@ -2584,6 +2584,9 @@ impl App {
                 if let Some(g) = ground {
                     self.order_marker = Some((g, 0.0));
                 }
+                if name.to_lowercase().contains("alarm") {
+                    self.toast("Alarm given: the crew turns out and drives with blue lights");
+                }
             } else {
                 self.toast("Not possible here");
             }

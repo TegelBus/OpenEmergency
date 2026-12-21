@@ -11,9 +11,9 @@ use oe_formats::e4m::Map;
 use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring};
 
 /// How fast a unit's "speed" value from unit.xml is in world units per second.
-pub const SPEED_SCALE: f32 = 3.2;
-const ACCELERATION: f32 = 260.0;
-const BRAKING: f32 = 520.0;
+pub const SPEED_SCALE: f32 = 8.0;
+const ACCELERATION: f32 = 420.0;
+const BRAKING: f32 = 800.0;
 const MAX_STEER: f32 = 0.6;
 
 pub struct Vehicle {
