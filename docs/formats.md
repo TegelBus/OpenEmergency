@@ -221,6 +221,32 @@ Use `oe api --game <dir> [--mod <name>] --out api.md` to list every function
 the scripts of the game and a mod use. That list is the to-do list for the
 OpenEmergency script engine.
 
+### What the engine does (`crates/oe-script`)
+
+- The dialect is C++ without templates: `object Name : CommandScript { … }`,
+  structs, enums, `const char X[] = "…"`, switch with fall-through, C casts.
+  The original compiler accepts some sloppy code (`< =` with a space, a
+  constructor with a different name than its object, local function
+  declarations); we accept it too. `oe scripts` parses all 88 base scripts and
+  116 of 117 scripts of 112 Egmond (the one failure has a real typo in it).
+- Command objects: the constructor calls `SetIcon`, `SetValidTargets`,
+  `SetRestrictions`, `SetPriority`, …; we record those calls as settings.
+  `CheckPossible(Caller)` decides whether the icon shows, `CheckTarget(Caller,
+  Target, childID)` whether a target is valid, and `PushActions(Caller,
+  Target, childID)` queues the unit's actions.
+- A mod's command with the same object name replaces the base game's.
+- Actions (`PushActionMove`, `PushActionLeaveCar`, `PushActionEnterCar`,
+  `PushActionTurnTo`, `PushActionWait`, `PushActionReturnToBase`,
+  `PushActionExecuteCommand`, …) take `ACTION_NEWLIST` (0), `ACTION_APPEND`
+  (1) or `ACTION_INSERT` (2) and are carried out by the engine, not by script.
+- The right-click command is the highest `SetPriority` command whose
+  `CheckTarget` accepts what was clicked; the floor is target id 0.
+- Constants: `VT_*` values are the `TaskType` of the matching base prototype
+  (rtw 24, nef 21, stw 17, tlf 8, …), so they always match the user's files.
+  Unknown flag families (`RESTRICT_*`, `EQUIP_*`, …) get their own bits.
+- A game function we don't have yet logs one line ("… is not supported yet")
+  and returns a harmless default (false, 0, an invalid object).
+
 ## Units: `Units/Vehicles/<department>/<NNNname>/` ✅
 
 Every unit the player can order has a folder under `Units/Vehicles`, one

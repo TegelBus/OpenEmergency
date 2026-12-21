@@ -1,0 +1,1072 @@
+//! Runs the game's and mods' command scripts against our world.
+//!
+//! Every unit has a list of command names from its prototype. Each name is
+//! an `object … : CommandScript` in `Scripts/Game/Command/*.script`. The UI
+//! asks a command `CheckPossible(caller)` to show its button,
+//! `CheckTarget(caller, target)` when the player points at something, and
+//! `PushActions(caller, target)` to carry it out. Scripts talk to the
+//! engine through the functions implemented here.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use glam::{Vec2, Vec3};
+use oe_assets::WorldAsset;
+use oe_script::{Host, Instance, Program, Value};
+use oe_vfs::Vfs;
+
+use crate::actions::{Action, Push};
+use crate::persons::Person;
+use crate::units::Vehicle;
+
+/// Id used for "the ground where the player clicked".
+pub const FLOOR_ID: i64 = 0;
+
+/// Engine constants. Flag families get bits; vehicle types come from the
+/// game's own prototypes so `VT_…` matches `GetVehicleType()`.
+pub struct Constants {
+    values: HashMap<String, i64>,
+    next: i64,
+}
+
+const ACTORS: [&str; 8] = [
+    "ACTOR_FLOOR",
+    "ACTOR_OBJECT",
+    "ACTOR_PERSON",
+    "ACTOR_VEHICLE",
+    "ACTOR_HOUSE",
+    "ACTOR_OPEN_HOUSE",
+    "ACTOR_VIRTUAL",
+    "ACTOR_STREET",
+];
+
+/// Base prototypes of the vehicle types.
+const VEHICLE_TYPES: [(&str, &str); 30] = [
+    ("VT_AMBULANCE_NEF", "Prototypes/Vehicles/Ambulance/nef.e4p"),
+    ("VT_AMBULANCE_RTW", "Prototypes/Vehicles/Ambulance/rtw.e4p"),
+    ("VT_AMBULANCE_RHF", "Prototypes/Vehicles/Ambulance/rhf.e4p"),
+    ("VT_AMBULANCE_ITW", "Prototypes/Vehicles/Ambulance/itw.e4p"),
+    ("VT_AMBULANCE_RHC", "Prototypes/Vehicles/Ambulance/rhc.e4p"),
+    (
+        "VT_FIREFIGHTERS_RW",
+        "Prototypes/Vehicles/Fire Department/rw.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_GTF",
+        "Prototypes/Vehicles/Fire Department/gtf.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_TLF",
+        "Prototypes/Vehicles/Fire Department/tlf.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_DLK",
+        "Prototypes/Vehicles/Fire Department/dlk.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_LPF",
+        "Prototypes/Vehicles/Fire Department/lpf.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_DEKONP",
+        "Prototypes/Vehicles/Fire Department/dekonp.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_FMB",
+        "Prototypes/Vehicles/Fire Department/fmb.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_TFMB",
+        "Prototypes/Vehicles/Fire Department/tfmb.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_FLB",
+        "Prototypes/Vehicles/Fire Department/flb.e4p",
+    ),
+    (
+        "VT_FIREFIGHTERS_LF",
+        "Prototypes/Vehicles/Fire Department/lf.e4p",
+    ),
+    ("VT_FIREFIGHTERS_ASF", "Prototypes/Vehicles/TEC/asf.e4p"),
+    ("VT_POLICE_STW", "Prototypes/Vehicles/Police/stw.e4p"),
+    ("VT_POLICE_MTW", "Prototypes/Vehicles/Police/mtw.e4p"),
+    ("VT_POLICE_SW", "Prototypes/Vehicles/Police/sw.e4p"),
+    ("VT_POLICE_WAW", "Prototypes/Vehicles/Police/waw.e4p"),
+    ("VT_POLICE_GTW", "Prototypes/Vehicles/Police/gtw.e4p"),
+    ("VT_POLICE_PHC", "Prototypes/Vehicles/Police/phc.e4p"),
+    (
+        "VT_POLICE_GETAWAY",
+        "Prototypes/Vehicles/Police/getawaycar.e4p",
+    ),
+    ("VT_THW_FGRI_EKW", "Prototypes/Vehicles/TEC/fgri.e4p"),
+    ("VT_THW_FGRR_BKF", "Prototypes/Vehicles/TEC/fgrr.e4p"),
+    ("VT_THW_FGRR_RL", "Prototypes/Vehicles/TEC/rl.e4p"),
+    ("VT_THW_FGRR_TRL", "Prototypes/Vehicles/TEC/trl.e4p"),
+    ("VT_THW_FGRB_BLF", "Prototypes/Vehicles/TEC/fgrb.e4p"),
+    ("VT_THW_FGRT_BH", "Prototypes/Vehicles/TEC/fgrt.e4p"),
+    (
+        "VT_AMBULANCE_TRANSEVAC",
+        "Prototypes/Vehicles/Ambulance/transevac.e4p",
+    ),
+];
+
+/// Person types by the prototype's file name.
+const PERSON_TYPES: [(&str, &str); 13] = [
+    ("firefighternorm", "PT_FIREFIGHTER_NORMAL"),
+    ("firefightermask", "PT_FIREFIGHTER_MASK"),
+    ("firefighterabc", "PT_FIREFIGHTER_ABC"),
+    ("diver", "PT_DIVER"),
+    ("doctor", "PT_DOCTOR"),
+    ("paramedic", "PT_PARAMEDIC"),
+    ("leaderrescuedog", "PT_LEADERRESCUEDOG"),
+    ("policeman", "PT_POLICEMEN"),
+    ("sharpshooter", "PT_SHARPSHOOTER"),
+    ("shooter", "PT_SHOOTER"),
+    ("scout", "PT_SCOUT"),
+    ("profiler", "PT_PSYCHOLOGIST"),
+    ("engineer", "PT_ENGINEER"),
+];
+
+impl Constants {
+    pub fn new(vfs: &Vfs) -> Constants {
+        let mut values = HashMap::new();
+        for (i, a) in ACTORS.iter().enumerate() {
+            values.insert(a.to_string(), 1i64 << i);
+        }
+        for (k, v) in [
+            ("ACTION_NEWLIST", 0),
+            ("ACTION_APPEND", 1),
+            ("ACTION_INSERT", 2),
+            ("MOVE_ABORT", 0),
+            ("MOVE_TO_POSITION", 1),
+            ("MOVE_INTO_HOUSE", 2),
+            ("MOVE_HOUSE_TO_HOUSE", 3),
+            ("MOVE_HOUSE_TO_POSITION", 4),
+            ("ROLE_CIVILIAN", 1),
+            ("ROLE_SQUAD", 2),
+            ("ROLE_GANGSTER", 3),
+            ("ROLE_ANIMAL", 4),
+            ("EQUIP_NONE", 0),
+            ("VT_NOSQUAD", 0),
+            ("TYPE_PERSON", 4),
+            ("TYPE_VEHICLE", 8),
+        ] {
+            values.insert(k.to_string(), v);
+        }
+        // vehicle types as the game's prototypes number them
+        let mut next_vt = 1000;
+        for (name, proto) in VEHICLE_TYPES {
+            let tt = vfs
+                .read(proto)
+                .ok()
+                .and_then(|d| oe_formats::e4p::Prototype::parse(&d).ok())
+                .and_then(|p| p.int("TaskType"))
+                .map(|t| t as i64);
+            let v = match tt {
+                Some(t) => t,
+                None => {
+                    next_vt += 1;
+                    next_vt
+                }
+            };
+            values.entry(name.to_string()).or_insert(v);
+        }
+        Constants {
+            values,
+            next: 10_000,
+        }
+    }
+
+    pub fn get(&mut self, name: &str) -> Option<i64> {
+        if let Some(v) = self.values.get(name) {
+            return Some(*v);
+        }
+        // any other ALL_CAPS name the scripts use gets a value of its own;
+        // flag families get bits so they can be combined with |
+        let looks_like_constant = name.contains('_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !looks_like_constant {
+            return None;
+        }
+        let family = name.split('_').next().unwrap_or("");
+        let flags = matches!(family, "RESTRICT" | "EQUIP" | "CPE" | "CGROUP");
+        let v = if flags {
+            let used = self
+                .values
+                .iter()
+                .filter(|(k, _)| k.starts_with(family))
+                .count() as i64;
+            1i64 << (used.min(60) + 1)
+        } else {
+            self.next += 1;
+            self.next
+        };
+        self.values.insert(name.to_string(), v);
+        Some(v)
+    }
+}
+
+/// A command script ready to run.
+pub struct CommandDef {
+    pub name: String,
+    program: usize,
+    pub instance: Instance,
+    /// `SetIcon` name, e.g. "emptycar".
+    pub icon: Option<String>,
+}
+
+impl CommandDef {
+    pub fn priority(&self) -> i64 {
+        self.instance
+            .setting("SetPriority")
+            .and_then(|a| a.first())
+            .map_or(0, |v| v.as_int())
+    }
+
+    fn flag(&self, setting: &str, consts: &mut Constants, name: &str) -> bool {
+        let Some(bit) = consts.get(name) else {
+            return false;
+        };
+        self.instance
+            .setting(setting)
+            .and_then(|a| a.first())
+            .is_some_and(|v| v.as_int() & bit != 0)
+    }
+
+    /// Runs on the caller itself, no target to pick.
+    pub fn self_execute(&self, consts: &mut Constants) -> bool {
+        self.flag("SetRestrictions", consts, "RESTRICT_SELFEXECUTE")
+    }
+}
+
+/// All command scripts of the game and the active mod.
+#[derive(Default)]
+pub struct Commands {
+    programs: Vec<Rc<Program>>,
+    defs: Vec<CommandDef>,
+    by_name: HashMap<String, usize>,
+    pub errors: Vec<String>,
+}
+
+impl Commands {
+    pub fn load(vfs: &Vfs, host: &mut dyn Host) -> Commands {
+        let mut c = Commands::default();
+        let files: Vec<String> = vfs
+            .files()
+            .into_keys()
+            .filter(|k| k.starts_with("scripts/game/command/") && k.ends_with(".script"))
+            .map(|k| k.to_string())
+            .collect();
+        for key in files {
+            let Ok(data) = vfs.read(&key) else { continue };
+            let text = oe_formats::modinfo::decode_text(&data);
+            let program = match Program::parse(&key, &text) {
+                Ok(p) => Rc::new(p),
+                Err(e) => {
+                    c.errors.push(format!("{key}: {e}"));
+                    continue;
+                }
+            };
+            let index = c.programs.len();
+            c.programs.push(program.clone());
+            for (name, base) in program.objects() {
+                if base.as_deref() != Some("CommandScript") {
+                    continue;
+                }
+                match program.instantiate(&name, host) {
+                    Ok(instance) => {
+                        let icon = instance
+                            .setting("SetIcon")
+                            .and_then(|a| a.first())
+                            .map(|v| v.as_str())
+                            .filter(|s| !s.is_empty());
+                        // later files (the mod's) win
+                        c.by_name.insert(name.to_lowercase(), c.defs.len());
+                        c.defs.push(CommandDef {
+                            name,
+                            program: index,
+                            instance,
+                            icon,
+                        });
+                    }
+                    Err(e) => c.errors.push(format!("{key} {name}: {e}")),
+                }
+            }
+        }
+        c
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CommandDef> {
+        self.by_name
+            .get(&name.to_lowercase())
+            .map(|&i| &self.defs[i])
+    }
+
+    fn call(
+        &mut self,
+        name: &str,
+        method: &str,
+        args: Vec<Value>,
+        host: &mut dyn Host,
+    ) -> Option<Value> {
+        let &i = self.by_name.get(&name.to_lowercase())?;
+        let def = &mut self.defs[i];
+        let program = self.programs[def.program].clone();
+        if !program.has_method(&def.instance.object, method) {
+            return None;
+        }
+        match program.call_method(&mut def.instance, method, args, host) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = format!("{}::{method}: {e}", def.name);
+                if !self.errors.contains(&msg) {
+                    eprintln!("script error: {msg}");
+                    self.errors.push(msg);
+                }
+                Some(Value::Bool(false))
+            }
+        }
+    }
+
+    /// Should the button be shown for this caller?
+    pub fn check_possible(&mut self, name: &str, caller: i64, host: &mut dyn Host) -> bool {
+        match self.call(
+            name,
+            "CheckPossible",
+            vec![caller_value(caller, host)],
+            host,
+        ) {
+            Some(v) => v.truthy(),
+            None => self.get(name).is_some(),
+        }
+    }
+
+    pub fn check_target(
+        &mut self,
+        name: &str,
+        caller: i64,
+        target: i64,
+        child: i64,
+        host: &mut dyn Host,
+    ) -> bool {
+        let args = vec![
+            caller_value(caller, host),
+            actor_value(target, host),
+            Value::Int(child),
+        ];
+        match self.call(name, "CheckTarget", args, host) {
+            Some(v) => v.truthy(),
+            None => false,
+        }
+    }
+
+    pub fn push_actions(
+        &mut self,
+        name: &str,
+        caller: i64,
+        target: i64,
+        child: i64,
+        host: &mut dyn Host,
+    ) {
+        let args = vec![
+            caller_value(caller, host),
+            actor_value(target, host),
+            Value::Int(child),
+        ];
+        self.call(name, "PushActions", args, host);
+    }
+}
+
+fn caller_value(id: i64, _host: &mut dyn Host) -> Value {
+    Value::handle("GameObject", id)
+}
+
+fn actor_value(id: i64, _host: &mut dyn Host) -> Value {
+    Value::handle("Actor", id)
+}
+
+/// Things scripts asked for that the app has to do afterwards.
+#[derive(Default)]
+pub struct Requests {
+    pub messages: Vec<String>,
+    /// (command, caller, target, child)
+    pub execute: Vec<(String, i64, i64, i64)>,
+    pub select: Vec<i64>,
+    pub deselect: Vec<i64>,
+}
+
+/// The world as scripts see it, for one call.
+pub struct ScriptWorld<'a> {
+    pub vehicles: &'a mut Vec<Vehicle>,
+    pub persons: &'a mut Vec<Person>,
+    pub world: &'a WorldAsset,
+    pub consts: &'a mut Constants,
+    pub command_pos: Vec3,
+    pub requests: &'a mut Requests,
+    pub warned: &'a mut HashSet<String>,
+    pub selected: &'a [i64],
+    pub time: f32,
+}
+
+enum Ent {
+    Vehicle(usize),
+    Person(usize),
+    Floor,
+    None,
+}
+
+fn push_mode(v: Option<&Value>) -> Push {
+    match v.map_or(0, |v| v.as_int()) {
+        1 => Push::Append,
+        2 => Push::Insert,
+        _ => Push::NewList,
+    }
+}
+
+fn vec2(v: &Value) -> Option<Vec2> {
+    match v {
+        Value::Vec3(a) => Some(Vec2::new(a[0] as f32, a[1] as f32)),
+        _ => None,
+    }
+}
+
+fn vec3_value(v: Vec3) -> Value {
+    Value::Vec3([v.x as f64, v.y as f64, v.z as f64])
+}
+
+impl ScriptWorld<'_> {
+    fn find(&self, id: i64) -> Ent {
+        if id == FLOOR_ID {
+            return Ent::Floor;
+        }
+        if id < 0 {
+            return Ent::None;
+        }
+        let id = id as u32;
+        if let Some(i) = self.vehicles.iter().position(|v| v.id == id) {
+            return Ent::Vehicle(i);
+        }
+        if let Some(i) = self.persons.iter().position(|p| p.id == id) {
+            return Ent::Person(i);
+        }
+        Ent::None
+    }
+
+    fn position_of(&self, id: i64) -> Option<Vec3> {
+        match self.find(id) {
+            Ent::Vehicle(i) => Some(self.vehicles[i].transform.w_axis.truncate()),
+            Ent::Person(i) => {
+                let p = &self.persons[i];
+                if let Some(v) = p.in_vehicle {
+                    if let Some(v) = self.vehicles.iter().find(|x| x.id == v) {
+                        return Some(v.transform.w_axis.truncate());
+                    }
+                }
+                Some(p.transform.w_axis.truncate())
+            }
+            Ent::Floor => Some(self.command_pos),
+            Ent::None => None,
+        }
+    }
+
+    fn actions(&mut self, id: i64) -> Option<&mut crate::actions::ActionList> {
+        match self.find(id) {
+            Ent::Vehicle(i) => Some(&mut self.vehicles[i].actions),
+            Ent::Person(i) => Some(&mut self.persons[i].actions),
+            _ => None,
+        }
+    }
+
+    fn commands_of(&mut self, id: i64) -> Option<&mut Vec<String>> {
+        match self.find(id) {
+            Ent::Vehicle(i) => Some(&mut self.vehicles[i].commands),
+            Ent::Person(i) => Some(&mut self.persons[i].commands),
+            _ => None,
+        }
+    }
+
+    fn passengers(&self, vehicle: u32) -> Vec<Value> {
+        self.persons
+            .iter()
+            .filter(|p| p.in_vehicle == Some(vehicle))
+            .map(|p| Value::handle("Person", p.id as i64))
+            .collect()
+    }
+
+    fn person_type(&mut self, i: usize) -> i64 {
+        let proto = self.persons[i].asset.prototype.to_lowercase();
+        let file = proto.rsplit('/').next().unwrap_or(&proto).to_string();
+        for (prefix, name) in PERSON_TYPES {
+            if file.starts_with(prefix) {
+                return self.consts.get(name).unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    fn warn(&mut self, what: String) {
+        if self.warned.insert(what.clone()) {
+            eprintln!("script: {what} is not supported yet");
+        }
+    }
+
+    fn push(&mut self, id: i64, args: &[Value], action: Action) -> Value {
+        let mode = push_mode(args.first());
+        if let Some(list) = self.actions(id) {
+            list.push(mode, action);
+        }
+        Value::Void
+    }
+
+    /// `PushActionMove(mode, target-or-position, …)`
+    fn push_move(&mut self, id: i64, args: &[Value]) -> Value {
+        let action = match args.get(1) {
+            Some(v @ Value::Vec3(_)) => vec2(v).map(Action::Move),
+            Some(Value::Handle { id: t, .. }) if *t == FLOOR_ID => {
+                Some(Action::Move(self.command_pos.truncate()))
+            }
+            Some(Value::Handle { id: t, .. }) => Some(Action::MoveToObject(*t as u32)),
+            _ => None,
+        };
+        match action {
+            Some(a) => self.push(id, args, a),
+            None => Value::Void,
+        }
+    }
+}
+
+/// What unknown functions give back, judged by their name, so scripts can
+/// carry on.
+fn default_result(name: &str) -> Value {
+    if name.starts_with("Is")
+        || name.starts_with("Has")
+        || name.starts_with("Can")
+        || name.starts_with("Exists")
+    {
+        Value::Bool(false)
+    } else if name.starts_with("GetNum") || name.starts_with("Count") {
+        Value::Int(0)
+    } else if name.ends_with("ID") || name.ends_with("Id") {
+        Value::Int(-1)
+    } else if name.ends_with("List")
+        || name.starts_with("GetPassengers")
+        || name.starts_with("GetTransports")
+        || name.starts_with("GetCarried")
+        || name.starts_with("GetGameObjects")
+        || name.starts_with("GetActors")
+        || name.starts_with("GetVehicles")
+        || name.starts_with("GetPersons")
+    {
+        Value::list("GameObjectList", vec![])
+    } else if name.starts_with("GetPosition") || name.ends_with("Position") || name.ends_with("Pos")
+    {
+        Value::Vec3([0.0; 3])
+    } else if name.starts_with("Get") {
+        Value::Int(0)
+    } else {
+        Value::Void
+    }
+}
+
+impl Host for ScriptWorld<'_> {
+    fn constant(&mut self, name: &str) -> Option<Value> {
+        self.consts.get(name).map(Value::Int)
+    }
+
+    fn call_static(
+        &mut self,
+        scope: &str,
+        name: &str,
+        args: &mut [Value],
+    ) -> Result<Value, String> {
+        Ok(match (scope, name) {
+            ("", "StrCompare") | ("", "strcmp") => {
+                let (a, b) = (args[0].as_str(), args[1].as_str());
+                Value::Int(match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            ("", "StrFind") | ("", "strstr") => {
+                Value::Bool(args[0].as_str().contains(&args[1].as_str()))
+            }
+            ("", "StrLen") | ("", "strlen") => Value::Int(args[0].as_str().chars().count() as i64),
+            ("", "StrCopy") | ("", "strcpy") => args.get(1).cloned().unwrap_or(Value::Void),
+            ("System", "Print") | ("System", "Log") => {
+                let text = format_printf(args);
+                eprintln!("[script] {text}");
+                Value::Void
+            }
+            ("Mission", "PlayHint")
+            | ("ScriptInterface", "ShowMessageTickerTextForSinglePlayer") => {
+                let text = args.iter().rev().find_map(|a| match a {
+                    Value::Str(s) => Some(s.to_string()),
+                    _ => None,
+                });
+                if let Some(t) = text {
+                    self.requests.messages.push(t);
+                }
+                Value::Void
+            }
+            ("Math", "rand") => {
+                let x = (self.time * 1000.0) as i64 ^ 0x5DEECE66D;
+                Value::Int((x.wrapping_mul(6364136223846793005) >> 33).abs() % 32768)
+            }
+            ("Math", "dist") => {
+                let a: Vec<f64> = args.iter().map(|v| v.as_float()).collect();
+                let d = if a.len() >= 4 {
+                    ((a[0] - a[2]).powi(2) + (a[1] - a[3]).powi(2)).sqrt()
+                } else {
+                    0.0
+                };
+                Value::Float(d)
+            }
+            ("Game", "IsFreeplay") => Value::Bool(true),
+            ("Game", "IsMultiplayer") => Value::Bool(false),
+            ("Game", "GetCommandPos") => vec3_value(self.command_pos),
+            ("Game", "GetGroundHeight") | ("Game", "GetFloorHeight") => {
+                let x = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                let y = args.get(1).map_or(0.0, |v| v.as_float()) as f32;
+                Value::Float(self.world.map.height_at(x, y) as f64)
+            }
+            ("Game", "IsWater") => Value::Bool(false),
+            ("Game", "GetActor") => Value::handle("Actor", args.first().map_or(-1, |v| v.as_int())),
+            ("Game", "ExecuteCommand") => {
+                let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let caller = args.get(1).map_or(-1, |v| v.handle_id());
+                let target = args.get(2).map_or(caller, |v| v.handle_id());
+                let child = args.get(3).map_or(0, |v| v.as_int());
+                self.requests.execute.push((cmd, caller, target, child));
+                Value::Bool(true)
+            }
+            ("Game", "GetSelectedGameObjects") => Value::list(
+                "GameObjectList",
+                self.selected
+                    .iter()
+                    .map(|id| Value::handle("GameObject", *id))
+                    .collect(),
+            ),
+            ("Game", "ExistsFreeVehicle") => {
+                // ExistsFreeVehicle(type..., passengers, transports)
+                let n = args.len().saturating_sub(2);
+                let types: Vec<i64> = args[..n].iter().map(|v| v.as_int()).collect();
+                let ok = self.vehicles.iter().any(|v| {
+                    types.contains(&(v.asset.task_type as i64))
+                        && v.capacity
+                            > self
+                                .persons
+                                .iter()
+                                .filter(|p| p.in_vehicle == Some(v.id))
+                                .count()
+                });
+                Value::Bool(ok)
+            }
+            ("Game", "ExistsExtinguishableObject") | ("Game", "ExistsInjuredPerson") => {
+                Value::Bool(false)
+            }
+            ("Commands", "CheckMoveConditions") => {
+                let target = args.get(1).map_or(FLOOR_ID, |v| v.handle_id());
+                let pos = match self.find(target) {
+                    Ent::Floor | Ent::None => self.command_pos,
+                    _ => self.position_of(target).unwrap_or(self.command_pos),
+                };
+                let pos = if target == FLOOR_ID {
+                    self.command_pos
+                } else {
+                    pos
+                };
+                Value::new_struct(
+                    "MoveResult",
+                    vec![
+                        (
+                            "Mode",
+                            Value::Int(self.consts.get("MOVE_TO_POSITION").unwrap_or(1)),
+                        ),
+                        ("Target", vec3_value(pos)),
+                        ("Intermediate1", vec3_value(pos)),
+                        ("Intermediate2", vec3_value(pos)),
+                        ("UnInstall", Value::Bool(false)),
+                        ("BasketDown", Value::Bool(false)),
+                        ("EnterHouse", Value::Int(0)),
+                        ("LeaveHouse", Value::Int(0)),
+                    ],
+                )
+            }
+            ("Audio", _) | ("Camera", _) | ("Input", _) | ("Process", _) => default_result(name),
+            _ => {
+                self.warn(if scope.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{scope}::{name}")
+                });
+                default_result(name)
+            }
+        })
+    }
+
+    fn call_method(
+        &mut self,
+        target: &Value,
+        name: &str,
+        args: &mut [Value],
+    ) -> Result<Value, String> {
+        let id = match target {
+            Value::Handle { id, .. } => *id,
+            Value::Null => return Err(format!("{name} on a null object")),
+            _ => return Ok(default_result(name)),
+        };
+        let ent = self.find(id);
+        // shared by every kind of object
+        match name {
+            "IsValid" => return Ok(Value::Bool(!matches!(ent, Ent::None))),
+            "GetID" => return Ok(Value::Int(id)),
+            "GetType" | "GetObjectType" => {
+                let t = match ent {
+                    Ent::Vehicle(_) => "ACTOR_VEHICLE",
+                    Ent::Person(_) => "ACTOR_PERSON",
+                    Ent::Floor => "ACTOR_FLOOR",
+                    Ent::None => "ACTOR_OBJECT",
+                };
+                return Ok(Value::Int(self.consts.get(t).unwrap_or(0)));
+            }
+            "GetPosition" | "GetTargetPoint" => {
+                return Ok(vec3_value(self.position_of(id).unwrap_or(Vec3::ZERO)))
+            }
+            "HasCommand" | "IsCommandEnabled" => {
+                let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let has = self
+                    .commands_of(id)
+                    .is_some_and(|c| c.iter().any(|x| x.eq_ignore_ascii_case(&cmd)));
+                return Ok(Value::Bool(has));
+            }
+            "AssignCommand" => {
+                let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
+                if let Some(c) = self.commands_of(id) {
+                    if !c.iter().any(|x| x.eq_ignore_ascii_case(&cmd)) {
+                        c.push(cmd);
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            "RemoveCommand" => {
+                let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
+                if let Some(c) = self.commands_of(id) {
+                    c.retain(|x| !x.eq_ignore_ascii_case(&cmd));
+                }
+                return Ok(Value::Void);
+            }
+            "IsCurrentAction" => {
+                let want = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let cur = self.actions(id).map(|a| a.current_name()).unwrap_or("");
+                return Ok(Value::Bool(
+                    !cur.is_empty() && cur.eq_ignore_ascii_case(&want),
+                ));
+            }
+            "HasAnyAction" => {
+                return Ok(Value::Bool(self.actions(id).is_some_and(|a| !a.is_idle())))
+            }
+            "GetNumActions" => {
+                return Ok(Value::Int(
+                    self.actions(id)
+                        .map_or(0, |a| a.queue.len() + a.current.is_some() as usize)
+                        as i64,
+                ))
+            }
+            "ClearActions" => {
+                if let Some(a) = self.actions(id) {
+                    a.clear();
+                }
+                return Ok(Value::Void);
+            }
+            "CanStopAction" => return Ok(Value::Bool(true)),
+            "PushActionMove" => return Ok(self.push_move(id, args)),
+            "PushActionWait" => {
+                let t = args.get(1).map_or(0.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::Wait(t)));
+            }
+            "PushActionTurnTo" | "PushActionTurnBase" => {
+                let a = match args.get(1) {
+                    Some(v @ Value::Vec3(_)) => Action::TurnTo(vec2(v).unwrap_or_default()),
+                    Some(Value::Handle { id: t, .. }) => Action::TurnToObject(*t as u32),
+                    _ => return Ok(Value::Void),
+                };
+                return Ok(self.push(id, args, a));
+            }
+            "PushActionEnterCar" => {
+                let car = args.get(1).map_or(-1, |v| v.handle_id());
+                return Ok(self.push(id, args, Action::EnterCar(car.max(0) as u32)));
+            }
+            "PushActionLeaveCar" => return Ok(self.push(id, args, Action::LeaveCar)),
+            "PushActionReturnToBase" => return Ok(self.push(id, args, Action::ReturnToBase)),
+            "PushActionDeleteOwner" => return Ok(self.push(id, args, Action::DeleteOwner)),
+            "PushActionLightOn" => {
+                let on = args.get(1).is_none_or(|v| v.truthy());
+                return Ok(self.push(id, args, Action::LightOn(on)));
+            }
+            "PushActionExecuteCommand" => {
+                let cmd = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                let target = args.get(2).map_or(id, |v| v.handle_id());
+                let child = args.get(3).map_or(0, |v| v.as_int());
+                return Ok(self.push(id, args, Action::ExecuteCommand(cmd, target, child)));
+            }
+            "PushActionTag" => return Ok(self.push(id, args, Action::Wait(0.0))),
+            n if n.starts_with("PushAction") => {
+                self.warn(n.to_string());
+                return Ok(self.push(id, args, Action::Unsupported(n.to_string())));
+            }
+            "Select" => {
+                self.requests.select.push(id);
+                return Ok(Value::Void);
+            }
+            "Deselect" => {
+                self.requests.deselect.push(id);
+                return Ok(Value::Void);
+            }
+            "IsSelected" => return Ok(Value::Bool(self.selected.contains(&id))),
+            "GetName" | "GetPrototypeFileName" => {
+                let s = match ent {
+                    Ent::Vehicle(i) => {
+                        if name == "GetName" {
+                            self.vehicles[i].unit.clone()
+                        } else {
+                            self.vehicles[i].asset.prototype.clone()
+                        }
+                    }
+                    Ent::Person(i) => {
+                        if name == "GetName" {
+                            self.persons[i].title.clone()
+                        } else {
+                            self.persons[i].asset.prototype.clone()
+                        }
+                    }
+                    _ => String::new(),
+                };
+                return Ok(Value::str(&s));
+            }
+            "HasName" => {
+                let want = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let n = match ent {
+                    Ent::Vehicle(i) => self.vehicles[i].unit.clone(),
+                    Ent::Person(i) => self.persons[i].title.clone(),
+                    _ => String::new(),
+                };
+                return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
+            }
+            "IsDestroyed" | "IsBurning" | "IsDead" | "IsInjured" | "IsContaminated"
+            | "IsHidden" => return Ok(Value::Bool(false)),
+            "GetPlayerMP" => return Ok(Value::Int(0)),
+            "GetUserData" => return Ok(Value::Int(0)),
+            _ => {}
+        }
+        match ent {
+            Ent::Vehicle(i) => self.vehicle_method(i, id, name, args),
+            Ent::Person(i) => self.person_method(i, id, name, args),
+            _ => Ok(default_result(name)),
+        }
+    }
+
+    fn get_member(&mut self, _target: &Value, _field: &str) -> Option<Value> {
+        None
+    }
+}
+
+impl ScriptWorld<'_> {
+    fn vehicle_method(
+        &mut self,
+        i: usize,
+        id: i64,
+        name: &str,
+        args: &mut [Value],
+    ) -> Result<Value, String> {
+        let vid = self.vehicles[i].id;
+        Ok(match name {
+            "GetVehicleType" => Value::Int(self.vehicles[i].asset.task_type as i64),
+            "GetNumPassengers" => Value::Int(self.passengers(vid).len() as i64),
+            "GetPassengers" => Value::list("PersonList", self.passengers(vid)),
+            "GetFreePassengers" | "GetFreeTransports" => {
+                let used = self.passengers(vid).len();
+                Value::Int(self.vehicles[i].capacity.saturating_sub(used) as i64)
+            }
+            "GetMaxPassengers" => Value::Int(self.vehicles[i].capacity as i64),
+            "SetMaxPassengers" => {
+                self.vehicles[i].capacity = args.first().map_or(0, |v| v.as_int()).max(0) as usize;
+                Value::Void
+            }
+            "GetNumTransported" => Value::Int(0),
+            "IsOnGround" | "IsReady" => Value::Bool(true),
+            "IsLightOn" | "IsSearchlightOn" => Value::Bool(self.vehicles[i].light_on),
+            "EnableBlueLights" => {
+                self.vehicles[i].blue_lights = args.first().is_none_or(|v| v.truthy());
+                Value::Void
+            }
+            "IsBlueLightEnabled" => Value::Bool(self.vehicles[i].blue_lights),
+            "EnableSiren" => {
+                self.vehicles[i].siren = args.first().is_none_or(|v| v.truthy());
+                Value::Void
+            }
+            "EnableSpecialLights" | "EnableHeadLights" | "EnableBlinker" | "EnableBrakeLights" => {
+                if name == "EnableSpecialLights" {
+                    self.vehicles[i].light_on = args.first().is_none_or(|v| v.truthy());
+                }
+                Value::Void
+            }
+            "GetSpeed" => Value::Float(self.vehicles[i].speed as f64),
+            "SetSpeed" => {
+                let s = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                if s > 0.0 {
+                    self.vehicles[i].max_speed = s;
+                }
+                Value::Void
+            }
+            "IsMoving" => Value::Bool(self.vehicles[i].is_moving()),
+            "GetEnergy" | "GetMaxEnergy" => Value::Float(100.0),
+            "AddPassenger" => {
+                let p = args.first().map_or(-1, |v| v.handle_id());
+                if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
+                    person.in_vehicle = Some(vid);
+                }
+                Value::Void
+            }
+            "RemovePassenger" => {
+                let p = args.first().map_or(-1, |v| v.handle_id());
+                if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
+                    person.in_vehicle = None;
+                }
+                Value::Void
+            }
+            "PlayAnimOpenDoor" | "PlayAnimCloseDoor" | "AttachSound" | "UnattachSound"
+            | "SetChildEnabled" | "SetSelectable" | "SetCommandable" | "Hide"
+            | "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
+            _ => {
+                let _ = id;
+                default_result(name)
+            }
+        })
+    }
+
+    fn person_method(
+        &mut self,
+        i: usize,
+        _id: i64,
+        name: &str,
+        args: &mut [Value],
+    ) -> Result<Value, String> {
+        Ok(match name {
+            "GetRole" => Value::Int(self.persons[i].asset.role as i64),
+            "GetGender" => Value::Int(self.persons[i].asset.gender as i64),
+            "GetPersonType" => Value::Int(self.person_type(i)),
+            "GetEnteredCarID" => Value::Int(self.persons[i].in_vehicle.map_or(-1, |v| v as i64)),
+            "GetEnteredCarTargetID"
+            | "GetEnteredHouseID"
+            | "GetArrestedID"
+            | "GetFirehoseID"
+            | "GetInstallTargetID" => Value::Int(if name == "GetFirehoseID" { 0 } else { -1 }),
+            "GetEquipment" => Value::Int(self.consts.get("EQUIP_NONE").unwrap_or(0)),
+            "IsEquipped" | "IsCarryingPerson" | "IsLinkedWithPerson" | "IsPulling"
+            | "IsCarryingAnything" | "IsInDLKBasket" | "IsArrested" | "IsDrowning" | "IsAiming" => {
+                Value::Bool(false)
+            }
+            "IsParamedicTeam" => Value::Bool(
+                self.persons[i]
+                    .asset
+                    .prototype
+                    .to_lowercase()
+                    .contains("paramedic")
+                    && self.persons[i].asset.bones.len() > 30,
+            ),
+            "IsDoctor" => Value::Bool(
+                self.persons[i]
+                    .asset
+                    .prototype
+                    .to_lowercase()
+                    .contains("doctor"),
+            ),
+            "HasAnimation" => {
+                let a = args.first().map(|v| v.as_str()).unwrap_or_default();
+                Value::Bool(self.persons[i].asset.has_animation(&a))
+            }
+            "CanEnterDekonP" => Value::Bool(true),
+            "SetPosition" => {
+                if let Some(p) = args.first().and_then(vec2) {
+                    self.persons[i].position = p;
+                }
+                Value::Void
+            }
+            _ => default_result(name),
+        })
+    }
+}
+
+/// `System::Print("%s %d", …)` formatting.
+fn format_printf(args: &[Value]) -> String {
+    let Some(fmt) = args.first() else {
+        return String::new();
+    };
+    let fmt = fmt.as_str();
+    let mut out = String::new();
+    let mut rest = args[1..].iter();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            while chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            {
+                chars.next();
+            }
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some(_) => out.push_str(&rest.next().map(|v| v.as_str()).unwrap_or_default()),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A list of command names with a priority, for the right-click default.
+pub fn by_priority(commands: &Commands, names: &[String]) -> Vec<String> {
+    let mut v: Vec<(i64, String)> = names
+        .iter()
+        .filter_map(|n| commands.get(n).map(|d| (d.priority(), d.name.clone())))
+        .collect();
+    v.sort_by_key(|b| std::cmp::Reverse(b.0));
+    v.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Host used while loading command scripts (constructors only set things
+/// up; they don't look at the world).
+pub struct LoadHost<'a> {
+    pub consts: &'a mut Constants,
+}
+
+impl Host for LoadHost<'_> {
+    fn constant(&mut self, name: &str) -> Option<Value> {
+        self.consts.get(name).map(Value::Int)
+    }
+    fn call_static(
+        &mut self,
+        _scope: &str,
+        name: &str,
+        _args: &mut [Value],
+    ) -> Result<Value, String> {
+        Ok(default_result(name))
+    }
+    fn call_method(
+        &mut self,
+        _target: &Value,
+        name: &str,
+        _args: &mut [Value],
+    ) -> Result<Value, String> {
+        Ok(default_result(name))
+    }
+}

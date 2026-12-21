@@ -1,11 +1,13 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actions;
 mod app;
 mod detect;
 mod persons;
 mod post;
 mod renderer;
+mod script_host;
 mod units;
 mod viewer;
 mod world_renderer;

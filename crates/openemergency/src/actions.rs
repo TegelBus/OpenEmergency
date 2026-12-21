@@ -1,0 +1,115 @@
+//! What units are told to do, one step after the other (EM4's action lists).
+
+use std::collections::VecDeque;
+
+use glam::Vec2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Go to a point.
+    Move(Vec2),
+    /// Go next to another object (`TARGET_PASSENGERDOOR` etc.).
+    MoveToObject(u32),
+    /// Get into this vehicle.
+    EnterCar(u32),
+    /// Get out of the vehicle the person is in.
+    LeaveCar,
+    Wait(f32),
+    TurnTo(Vec2),
+    TurnToObject(u32),
+    /// Drive off the map.
+    ReturnToBase,
+    LightOn(bool),
+    /// Run a command later: (command, target id, child id).
+    ExecuteCommand(String, i64, i64),
+    /// Remove the unit.
+    DeleteOwner,
+    /// An action the engine does not do yet; it is skipped.
+    Unsupported(String),
+}
+
+/// How a new action is added (`ACTION_NEWLIST`, `ACTION_APPEND`, `ACTION_INSERT`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Push {
+    NewList,
+    Append,
+    Insert,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActionList {
+    pub queue: VecDeque<Action>,
+    /// The action being carried out.
+    pub current: Option<Action>,
+    /// Seconds spent on the current action.
+    pub elapsed: f32,
+    /// Set when the current action was replaced and the unit must stop
+    /// what it was doing.
+    pub interrupted: bool,
+}
+
+impl ActionList {
+    pub fn push(&mut self, mode: Push, action: Action) {
+        match mode {
+            Push::NewList => {
+                self.queue.clear();
+                if self.current.take().is_some() {
+                    self.interrupted = true;
+                }
+                self.queue.push_back(action);
+            }
+            Push::Append => self.queue.push_back(action),
+            Push::Insert => {
+                // in front of everything still to do, after the current one
+                self.queue.push_front(action);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        if self.current.take().is_some() {
+            self.interrupted = true;
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.current.is_none() && self.queue.is_empty()
+    }
+
+    /// Kind of the current action, as scripts name them (`EActionMove`, …).
+    pub fn current_name(&self) -> &'static str {
+        match &self.current {
+            Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => "EActionMove",
+            Some(Action::EnterCar(_)) => "EActionEnterCar",
+            Some(Action::LeaveCar) => "EActionLeaveCar",
+            Some(Action::Wait(_)) => "EActionWait",
+            Some(Action::TurnTo(_)) | Some(Action::TurnToObject(_)) => "EActionTurnTo",
+            Some(Action::ReturnToBase) => "EActionReturnToBase",
+            Some(Action::LightOn(_)) => "EActionLightOn",
+            Some(Action::ExecuteCommand(..)) => "EActionExecuteCommand",
+            Some(Action::DeleteOwner) => "EActionDeleteOwner",
+            Some(Action::Unsupported(_)) => "EActionUnknown",
+            None => "",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_modes() {
+        let mut l = ActionList::default();
+        l.push(Push::Append, Action::Wait(1.0));
+        l.push(Push::Append, Action::LeaveCar);
+        l.push(Push::Insert, Action::DeleteOwner);
+        assert_eq!(l.queue[0], Action::DeleteOwner);
+        l.current = l.queue.pop_front();
+        l.push(Push::NewList, Action::ReturnToBase);
+        assert!(l.interrupted);
+        assert_eq!(l.queue.len(), 1);
+        assert!(l.current.is_none());
+    }
+}

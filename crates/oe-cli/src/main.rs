@@ -75,6 +75,11 @@ enum Command {
         #[command(flatten)]
         game: GameArgs,
     },
+    /// Parse every script of the game (and mod) and report problems
+    Scripts {
+        #[command(flatten)]
+        game: GameArgs,
+    },
     /// Load a person prototype; optionally export a pose as OBJ
     Person {
         #[command(flatten)]
@@ -124,6 +129,7 @@ fn main() -> Result<()> {
         Command::World { game, map } => cmd_world(&game, &map),
         Command::Proto { prototype } => cmd_proto(&prototype),
         Command::Units { game } => cmd_units(&game),
+        Command::Scripts { game } => cmd_scripts(&game),
         Command::Vehicle { game, prototype } => cmd_vehicle(&game, &prototype),
         Command::Person {
             game,
@@ -370,6 +376,34 @@ fn cmd_proto(path: &Path) -> Result<()> {
     }
     println!("{}", p.path);
     show(&p.root, 0);
+    Ok(())
+}
+
+fn cmd_scripts(args: &GameArgs) -> Result<()> {
+    let (vfs, label) = open_vfs(args)?;
+    let mut files: Vec<(String, std::path::PathBuf)> = vfs
+        .files()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("scripts/") && k.ends_with(".script"))
+        .map(|(k, p)| (k.to_string(), p.to_path_buf()))
+        .collect();
+    files.sort();
+    let (mut ok, mut bad, mut objects) = (0, 0, 0);
+    for (key, _) in &files {
+        let data = vfs.read(key)?;
+        let text = oe_formats::modinfo::decode_text(&data);
+        match oe_script::Program::parse(key, &text) {
+            Ok(p) => {
+                ok += 1;
+                objects += p.objects().len();
+            }
+            Err(e) => {
+                bad += 1;
+                println!("  {key}: {e}");
+            }
+        }
+    }
+    println!("{ok} scripts parsed, {bad} failed, {objects} objects ({label})");
     Ok(())
 }
 

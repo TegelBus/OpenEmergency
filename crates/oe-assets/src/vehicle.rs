@@ -44,6 +44,10 @@ pub struct VehicleAsset {
     pub size: Vec3,
     /// Centre of the body's bounds in vehicle space.
     pub center: Vec3,
+    /// Commands from the prototype (script object names).
+    pub commands: Vec<String>,
+    /// `TaskType`: the vehicle type scripts compare with `VT_…`.
+    pub task_type: i32,
 }
 
 impl VehicleAsset {
@@ -137,6 +141,8 @@ pub fn load_vehicle(
     let center = Vec3::from(body.model.center());
     Ok(VehicleAsset {
         prototype: prototype.to_string(),
+        commands: proto.commands(),
+        task_type: proto.int("TaskType").unwrap_or(0),
         name,
         parts: b.parts,
         lights: b.lights,

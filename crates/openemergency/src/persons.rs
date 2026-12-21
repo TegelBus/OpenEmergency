@@ -41,6 +41,11 @@ pub struct Person {
     anim_time: f32,
     moving: bool,
     pub transform: Mat4,
+    /// The vehicle the person is sitting in.
+    pub in_vehicle: Option<u32>,
+    pub actions: crate::actions::ActionList,
+    /// Commands from the prototype, changed by scripts.
+    pub commands: Vec<String>,
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -57,7 +62,8 @@ impl Person {
         position: Vec2,
         heading: f32,
     ) -> Person {
-        Person {
+        let commands = asset.commands.clone();
+        let mut p = Person {
             id,
             unit: unit.to_string(),
             title: title.to_string(),
@@ -72,7 +78,12 @@ impl Person {
             anim_time: (id as f32 * 977.0) % 5000.0,
             moving: false,
             transform: Mat4::IDENTITY,
-        }
+            in_vehicle: None,
+            actions: Default::default(),
+            commands: Vec::new(),
+        };
+        p.commands = commands;
+        p
     }
 
     pub fn walk_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
@@ -186,7 +197,7 @@ impl Person {
 /// The person under a ray, if any: (distance along the ray, id).
 pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
     let mut best: Option<(f32, u32)> = None;
-    for p in persons {
+    for p in persons.iter().filter(|p| p.in_vehicle.is_none()) {
         let c = p.center();
         let r = p.asset.height * 0.4;
         let t = (c - origin).dot(dir);

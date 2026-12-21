@@ -44,6 +44,12 @@ pub struct PersonAsset {
     sets: Vec<Arc<AnimationSet>>,
     /// Height of the bind pose.
     pub height: f32,
+    /// Commands from the prototype (script object names).
+    pub commands: Vec<String>,
+    /// `Role` (1 civilian, 2 squad, …), `Gender`, `SquadType`.
+    pub role: i32,
+    pub gender: i32,
+    pub squad_type: i32,
 }
 
 /// World matrices of every bone, relative to the person's feet.
@@ -183,6 +189,10 @@ pub fn load_person(
         bind,
         sets,
         height: 0.0,
+        commands: proto.commands(),
+        role: proto.int("Role").unwrap_or(0),
+        gender: proto.int("Gender").unwrap_or(0),
+        squad_type: proto.int("SquadType").unwrap_or(0),
     };
     let pose = person.pose(None, 0.0, false);
     let mut top = 0f32;

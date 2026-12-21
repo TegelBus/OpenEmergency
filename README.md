@@ -15,7 +15,10 @@ from your own copy of the game.
 Pre-alpha. You can start **Free Play** or any campaign mission's map, with or
 without a mod, order emergency vehicles (the game's and the mod's), send
 them anywhere on the map, let their crews get out and walk around (with the
-game's own animations) and get back in. There are no missions or fires yet.
+game's own animations) and get back in. What units can do comes from the
+game's own command scripts (and a mod's, which replace them), run by our own
+script engine — so a mod's changed commands work as the mod meant them.
+There are no missions or fires yet.
 
 | Part | Status |
 |---|---|
@@ -31,8 +34,10 @@ game's own animations) and get back in. There are no missions or fires yet.
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
 | Persons: skinned models, `.vmo` animations, crews get out/in | ✅ |
 | Particles, fire, smoke, night and weather | ⏳ |
-| Unit commands (extinguish, treat, arrest, …), helicopters, boats | ⏳ |
-| Script engine (missions, mod scripts) | ⏳ |
+| Script engine: reads every base and mod `.script` (EM4's C++ dialect) | ✅ |
+| Command scripts drive the units: command bar, right-click default, EmptyCar, EnterCar, MoveTo, … | ✅ |
+| Commands that need fire, injured persons, equipment, hoses, … | ⏳ |
+| Mission and freeplay scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 
 Developer tools: a model viewer (Options → Model viewer) and the `oe`
@@ -52,10 +57,11 @@ command-line tool.
 | Drive there | right-click on the map |
 | Blue lights on/off | B |
 | Send home | Delete |
+| Commands | the bar at the bottom right shows what the selection can do; click one, then click the target |
+| Default command | right-click (on the map, a vehicle or a person; the game's scripts decide) |
 | Crew out | U (vehicle selected) |
 | Select more persons | Shift + click |
-| Walk there / get in | right-click on the map / on a vehicle |
-| Menu | Esc |
+| Menu / cancel | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.
 
@@ -104,6 +110,7 @@ oe unpack --pack path/to/model.v3o       # pack it again
 oe map path/to/freeplay.e4m              # what's inside a map
 oe world --mod egmond                    # load a whole map and report what's missing
 oe proto path/to/itw.e4p                 # print a prototype's tree
+oe scripts --mod egmond                  # parse every script, list command objects
 ```
 
 `--mod` accepts the folder name or part of it.
@@ -115,6 +122,7 @@ crates/
   oe-formats/   readers for the game's file formats
   oe-vfs/       game folder + mod overlay, case-insensitive like Windows
   oe-assets/    models + textures ready for rendering (DDS decoder)
+  oe-script/    lexer, parser and interpreter for EM4's .script files
   oe-cli/       the `oe` command-line tool
   openemergency/  the game (egui + OpenGL): menus, world renderer, model viewer
 docs/

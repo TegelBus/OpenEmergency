@@ -32,9 +32,16 @@ pub struct Vehicle {
     pub blue_lights: bool,
     /// Driving off the map; removed when it gets there.
     pub leaving: bool,
-    /// Personnel ids of the crew on board.
+    /// Personnel ids of crew not created yet (when their person asset
+    /// could not be loaded they stay here).
     pub crew: Vec<String>,
     pub capacity: usize,
+    pub actions: crate::actions::ActionList,
+    /// Commands from the prototype, changed by scripts.
+    pub commands: Vec<String>,
+    /// Searchlights / scene lighting on.
+    pub light_on: bool,
+    pub siren: bool,
     braking: bool,
     wheelbase: f32,
     wheel_radius: f32,
@@ -77,7 +84,8 @@ impl Vehicle {
             })
             .filter(|r| *r > 2.0)
             .unwrap_or(15.0);
-        Vehicle {
+        let commands = asset.commands.clone();
+        let mut v = Vehicle {
             id,
             unit: unit.to_string(),
             asset,
@@ -93,11 +101,17 @@ impl Vehicle {
             leaving: false,
             crew: Vec::new(),
             capacity: 0,
+            actions: Default::default(),
+            commands: Vec::new(),
+            light_on: false,
+            siren: false,
             braking: false,
             wheelbase,
             wheel_radius,
             transform: Mat4::IDENTITY,
-        }
+        };
+        v.commands = commands;
+        v
     }
 
     pub fn destination(&self) -> Option<Vec2> {

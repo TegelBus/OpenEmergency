@@ -1760,6 +1760,7 @@ dependencies = [
  "clap",
  "oe-assets",
  "oe-formats",
+ "oe-script",
  "oe-vfs",
  "regex",
 ]
@@ -1769,6 +1770,13 @@ name = "oe-formats"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oe-script"
+version = "0.1.0"
+dependencies = [
  "thiserror 2.0.21",
 ]
 
@@ -1803,6 +1811,7 @@ dependencies = [
  "image",
  "oe-assets",
  "oe-formats",
+ "oe-script",
  "oe-vfs",
  "rfd",
  "winresource",

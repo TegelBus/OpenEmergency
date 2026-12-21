@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/oe-formats", "crates/oe-vfs", "crates/oe-assets", "crates/oe-cli", "crates/openemergency"]
+members = ["crates/oe-formats", "crates/oe-vfs", "crates/oe-assets",
+    "crates/oe-script", "crates/oe-cli", "crates/openemergency"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +13,7 @@ repository = "https://github.com/TegelBus/OpenEmergency"
 oe-formats = { path = "crates/oe-formats" }
 oe-vfs = { path = "crates/oe-vfs" }
 oe-assets = { path = "crates/oe-assets" }
+oe-script = { path = "crates/oe-script" }
 flate2 = "1"
 thiserror = "2"
 anyhow = "1"

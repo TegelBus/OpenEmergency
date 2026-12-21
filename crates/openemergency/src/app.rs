@@ -15,7 +15,9 @@ use oe_assets::{
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
 use std::collections::HashMap;
 
+use crate::actions::Action;
 use crate::persons::{self, Person, Task};
+use crate::script_host::{self, Commands, Constants, LoadHost, Requests, ScriptWorld, FLOOR_ID};
 use crate::units::{self, Vehicle};
 use crate::viewer::{self, StartupArgs};
 use crate::world_renderer::{FrameScene, Ring, RtsCamera, WorldDrawOptions, WorldRenderer};
@@ -91,6 +93,12 @@ pub struct App {
     animations: oe_assets::person::AnimationCache,
     portraits: HashMap<String, egui::TextureHandle>,
     test_unload: bool,
+    commands: Option<Commands>,
+    consts: Option<Constants>,
+    warned: std::collections::HashSet<String>,
+    command_icons: HashMap<String, Option<egui::TextureHandle>>,
+    /// A command waiting for the player to click its target.
+    targeting: Option<String>,
     /// Index into `catalog` of the unit being ordered (waiting for a click).
     placing: Option<usize>,
     next_id: u32,
@@ -164,6 +172,11 @@ impl App {
             animations: Default::default(),
             portraits: HashMap::new(),
             test_unload: args.unload,
+            commands: None,
+            consts: None,
+            warned: Default::default(),
+            command_icons: HashMap::new(),
+            targeting: None,
             placing: None,
             next_id: 1,
             sim_time: 0.0,
@@ -862,6 +875,23 @@ impl App {
             }
         }
 
+        let mut consts = Constants::new(&vfs);
+        let commands = Commands::load(
+            &vfs,
+            &mut LoadHost {
+                consts: &mut consts,
+            },
+        );
+        println!(
+            "{} command scripts loaded ({} problems)",
+            commands.len(),
+            commands.errors.len()
+        );
+        self.commands = Some(commands);
+        self.consts = Some(consts);
+        self.command_icons.clear();
+        self.targeting = None;
+
         // test runs: order units right away and let time pass
         let wanted = std::mem::take(&mut self.test_spawn);
         for (i, name) in wanted.iter().enumerate() {
@@ -890,13 +920,35 @@ impl App {
                 for _ in 0..30 {
                     self.simulate(1.0 / 30.0);
                 }
-                println!("{} persons on foot", self.persons.len());
-                self.selected_persons = self.persons.iter().map(|p| p.id).collect();
+                let out: Vec<u32> = self
+                    .persons
+                    .iter()
+                    .filter(|p| p.in_vehicle.is_none())
+                    .map(|p| p.id)
+                    .collect();
+                println!(
+                    "{} persons on foot, {} still inside",
+                    out.len(),
+                    self.persons.len() - out.len()
+                );
+                self.selected_persons = out;
                 self.selected = None;
-                // and let them walk a few steps
+                // and let them walk a few steps, like a right-click would
                 if let Some(v) = self.vehicles.last() {
                     let ahead = v.transform.transform_point3(Vec3::new(-450.0, -250.0, 0.0));
-                    self.order_persons(ahead, None);
+                    if !self.default_command(FLOOR_ID, ahead) {
+                        self.order_persons(ahead, None);
+                    }
+                }
+                for p in &self.persons {
+                    if p.in_vehicle.is_none() {
+                        println!(
+                            "  {} doing {} ({} queued)",
+                            p.unit,
+                            p.actions.current_name(),
+                            p.actions.queue.len()
+                        );
+                    }
                 }
                 for _ in 0..40 {
                     self.simulate(1.0 / 30.0);
@@ -994,7 +1046,440 @@ impl App {
             .map(|d| (Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
         self.selected = Some(v.id);
         self.selected_persons.clear();
+        let vid = v.id;
         self.vehicles.push(v);
+        self.create_crew(vid);
+    }
+
+    /// The crew of a new vehicle, sitting inside it.
+    fn create_crew(&mut self, vehicle: u32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(vi) = self.vehicles.iter().position(|v| v.id == vehicle) else {
+            return;
+        };
+        let crew = std::mem::take(&mut self.vehicles[vi].crew);
+        let mut kept = Vec::new();
+        for id in crew {
+            let entry = self
+                .personnel
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(&id))
+                .cloned();
+            let asset = entry.as_ref().and_then(|e| self.person_asset(&e.prototype));
+            let (Some(entry), Some(asset)) = (entry, asset) else {
+                kept.push(id);
+                continue;
+            };
+            let v = &self.vehicles[vi];
+            let mut person = Person::new(
+                self.next_id,
+                &entry.id,
+                &entry.name,
+                asset,
+                v.position,
+                v.heading,
+            );
+            self.next_id += 1;
+            person.in_vehicle = Some(vehicle);
+            person.place(&world.map);
+            self.persons.push(person);
+        }
+        self.vehicles[vi].crew = kept;
+    }
+
+    fn passengers_of(&self, vehicle: u32) -> Vec<&Person> {
+        self.persons
+            .iter()
+            .filter(|p| p.in_vehicle == Some(vehicle))
+            .collect()
+    }
+
+    /// Where the n-th person getting out of a vehicle stands.
+    fn exit_spot(&self, vehicle: &Vehicle, n: usize, world: &WorldAsset) -> (V2, f32) {
+        let side = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
+        let along = ((n / 2) as f32 - 0.5) * 55.0;
+        let local = Vec3::new(
+            vehicle.asset.center.x + along,
+            side * (vehicle.asset.size.y * 0.5 + 40.0),
+            0.0,
+        );
+        let p = vehicle.transform.transform_point3(local);
+        let mut spot = V2::new(p.x, p.y);
+        if !world.nav_person.is_free(spot) {
+            spot = world.nav_person.nearest_free(spot).unwrap_or(spot);
+        }
+        (spot, vehicle.heading + side * std::f32::consts::FRAC_PI_2)
+    }
+
+    /// Run script code with the world borrowed.
+    fn with_scripts<R>(
+        &mut self,
+        command_pos: Vec3,
+        f: impl FnOnce(&mut Commands, &mut ScriptWorld) -> R,
+    ) -> Option<R> {
+        let world = self.world.clone()?;
+        let mut commands = self.commands.take()?;
+        let Some(mut consts) = self.consts.take() else {
+            self.commands = Some(commands);
+            return None;
+        };
+        let mut requests = Requests::default();
+        let mut selected: Vec<i64> = self.selected_persons.iter().map(|&i| i as i64).collect();
+        if let Some(v) = self.selected {
+            selected.push(v as i64);
+        }
+        let r = {
+            let mut sw = ScriptWorld {
+                vehicles: &mut self.vehicles,
+                persons: &mut self.persons,
+                world: &world,
+                consts: &mut consts,
+                command_pos,
+                requests: &mut requests,
+                warned: &mut self.warned,
+                selected: &selected,
+                time: self.sim_time,
+            };
+            f(&mut commands, &mut sw)
+        };
+        self.commands = Some(commands);
+        self.consts = Some(consts);
+        self.handle_requests(requests, command_pos, 0);
+        Some(r)
+    }
+
+    fn handle_requests(&mut self, requests: Requests, command_pos: Vec3, depth: u32) {
+        for m in requests.messages {
+            self.toast(m);
+        }
+        for id in requests.deselect {
+            self.selected_persons.retain(|p| *p as i64 != id);
+            if self.selected.is_some_and(|v| v as i64 == id) {
+                self.selected = None;
+            }
+        }
+        if depth > 8 {
+            return;
+        }
+        for (cmd, caller, target, child) in requests.execute {
+            self.with_scripts(command_pos, |c, w| {
+                c.push_actions(&cmd, caller, target, child, w)
+            });
+        }
+    }
+
+    /// Commands a unit has (from its prototype, changed by scripts).
+    fn unit_commands(&self, id: u32) -> Vec<String> {
+        if let Some(v) = self.vehicles.iter().find(|v| v.id == id) {
+            return v.commands.clone();
+        }
+        if let Some(p) = self.persons.iter().find(|p| p.id == id) {
+            return p.commands.clone();
+        }
+        Vec::new()
+    }
+
+    /// The person or vehicle under the pointer, nearest first.
+    fn pick_actor(&self, origin: Vec3, dir: Vec3) -> Option<u32> {
+        let vehicle = units::pick_vehicle(&self.vehicles, origin, dir).and_then(|id| {
+            let v = self.vehicles.iter().find(|v| v.id == id)?;
+            Some(((v.center() - origin).dot(dir), id))
+        });
+        let person = persons::pick_person(&self.persons, origin, dir);
+        match (person, vehicle) {
+            (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => Some(p.1),
+            (_, Some(v)) => Some(v.1),
+            _ => None,
+        }
+    }
+
+    fn selected_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.selected.into_iter().collect();
+        ids.extend(self.selected_persons.iter().copied());
+        ids
+    }
+
+    /// Carry out `command` for every selected unit that has it.
+    fn run_command(&mut self, command: &str, target: Option<i64>, command_pos: Vec3) -> bool {
+        let mut done = false;
+        for id in self.selected_ids() {
+            if !self
+                .unit_commands(id)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(command))
+            {
+                continue;
+            }
+            let caller = id as i64;
+            let target = target.unwrap_or(caller);
+            let ok = self
+                .with_scripts(command_pos, |c, w| {
+                    if !c.check_possible(command, caller, w) {
+                        return false;
+                    }
+                    if !c.check_target(command, caller, target, 0, w) {
+                        return false;
+                    }
+                    c.push_actions(command, caller, target, 0, w);
+                    true
+                })
+                .unwrap_or(false);
+            done |= ok;
+        }
+        done
+    }
+
+    /// Right-click: each selected unit does the best command for the target.
+    fn default_command(&mut self, target: i64, command_pos: Vec3) -> bool {
+        let mut any = false;
+        for id in self.selected_ids() {
+            let names = match &self.commands {
+                Some(c) => script_host::by_priority(c, &self.unit_commands(id)),
+                None => return false,
+            };
+            if names.is_empty() {
+                continue;
+            }
+            let caller = id as i64;
+            let found = self
+                .with_scripts(command_pos, |c, w| {
+                    for name in &names {
+                        let self_exec = c.get(name).is_some_and(|d| d.self_execute(w.consts));
+                        if self_exec && target != caller {
+                            continue;
+                        }
+                        if c.check_target(name, caller, target, 0, w) {
+                            c.push_actions(name, caller, target, 0, w);
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            any |= found;
+        }
+        any
+    }
+
+    /// Step every unit's action list.
+    fn run_actions(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let mut execute = Vec::new();
+        let mut remove = Vec::new();
+        // vehicles
+        for vi in 0..self.vehicles.len() {
+            let v = &mut self.vehicles[vi];
+            if std::mem::take(&mut v.actions.interrupted) {
+                v.stop();
+                v.leaving = false;
+            }
+            v.actions.elapsed += dt;
+            let finished = match &v.actions.current {
+                None => true,
+                Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => !v.is_moving(),
+                Some(Action::Wait(t)) => v.actions.elapsed >= *t,
+                Some(Action::ReturnToBase) => false,
+                _ => true,
+            };
+            if !finished {
+                continue;
+            }
+            v.actions.current = None;
+            let Some(next) = v.actions.queue.pop_front() else {
+                continue;
+            };
+            v.actions.elapsed = 0.0;
+            match &next {
+                Action::Move(p) => {
+                    v.drive_to(&world.nav, *p);
+                }
+                Action::MoveToObject(t) => {
+                    let pos = self
+                        .persons
+                        .iter()
+                        .find(|p| p.id == *t)
+                        .map(|p| p.position)
+                        .or_else(|| {
+                            self.vehicles
+                                .iter()
+                                .find(|x| x.id == *t)
+                                .map(|x| x.position)
+                        });
+                    if let Some(p) = pos {
+                        self.vehicles[vi].drive_to(&world.nav, p);
+                    }
+                }
+                Action::ReturnToBase => {
+                    let v = &mut self.vehicles[vi];
+                    if let Some((exit, _)) = units::entry_point(&world.map, &world.nav, v.position)
+                    {
+                        if v.drive_to(&world.nav, exit) {
+                            v.leaving = true;
+                        }
+                    }
+                }
+                Action::LightOn(on) => self.vehicles[vi].light_on = *on,
+                Action::ExecuteCommand(cmd, target, child) => {
+                    execute.push((cmd.clone(), self.vehicles[vi].id as i64, *target, *child))
+                }
+                Action::DeleteOwner => remove.push(self.vehicles[vi].id),
+                _ => {}
+            }
+            self.vehicles[vi].actions.current = Some(next);
+        }
+        // persons
+        let mut exits: HashMap<u32, usize> = HashMap::new();
+        for pi in 0..self.persons.len() {
+            if std::mem::take(&mut self.persons[pi].actions.interrupted) {
+                self.persons[pi].stop();
+            }
+            self.persons[pi].actions.elapsed += dt;
+            let finished = match &self.persons[pi].actions.current {
+                None => true,
+                Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => {
+                    !self.persons[pi].is_moving()
+                }
+                Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
+                _ => true,
+            };
+            if !finished {
+                continue;
+            }
+            self.persons[pi].actions.current = None;
+            let Some(next) = self.persons[pi].actions.queue.pop_front() else {
+                continue;
+            };
+            self.persons[pi].actions.elapsed = 0.0;
+            let pid = self.persons[pi].id;
+            match &next {
+                Action::LeaveCar => {
+                    if let Some(vid) = self.persons[pi].in_vehicle {
+                        // a driving vehicle stops first; the crew waits for it
+                        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                            if v.is_moving() {
+                                v.stop();
+                                v.leaving = false;
+                            }
+                            if v.speed > 1.0 {
+                                self.persons[pi].actions.queue.push_front(next);
+                                continue;
+                            }
+                        }
+                        if let Some(v) = self.vehicles.iter().find(|v| v.id == vid) {
+                            let n = exits.entry(vid).or_default();
+                            let (spot, heading) = self.exit_spot(v, *n, &world);
+                            *n += 1;
+                            let p = &mut self.persons[pi];
+                            p.in_vehicle = None;
+                            p.position = spot;
+                            p.heading = heading;
+                            p.place(&world.map);
+                        }
+                    }
+                }
+                Action::Move(to) => {
+                    let p = &mut self.persons[pi];
+                    if p.in_vehicle.is_none() {
+                        p.walk_to(&world.nav_person, *to);
+                    }
+                }
+                Action::MoveToObject(t) => {
+                    let me = self.persons[pi].position;
+                    let spot = if let Some(v) = self.vehicles.iter().find(|v| v.id == *t) {
+                        // the side of the vehicle nearest to us
+                        let a = v.transform.transform_point3(Vec3::new(
+                            v.asset.center.x,
+                            v.asset.size.y * 0.5 + 35.0,
+                            0.0,
+                        ));
+                        let b = v.transform.transform_point3(Vec3::new(
+                            v.asset.center.x,
+                            -(v.asset.size.y * 0.5 + 35.0),
+                            0.0,
+                        ));
+                        let (a, b) = (V2::new(a.x, a.y), V2::new(b.x, b.y));
+                        Some(if a.distance(me) < b.distance(me) {
+                            a
+                        } else {
+                            b
+                        })
+                    } else {
+                        self.persons.iter().find(|p| p.id == *t).map(|p| {
+                            let d = (me - p.position).normalize_or_zero();
+                            p.position + d * 60.0
+                        })
+                    };
+                    if let Some(spot) = spot {
+                        self.persons[pi].walk_to(&world.nav_person, spot);
+                    }
+                }
+                Action::EnterCar(vid) => {
+                    let used = self
+                        .persons
+                        .iter()
+                        .filter(|p| p.in_vehicle == Some(*vid))
+                        .count();
+                    if let Some(v) = self.vehicles.iter().find(|v| v.id == *vid) {
+                        let close = self.persons[pi].position.distance(v.position) < v.asset.size.x;
+                        if close && used < v.capacity {
+                            self.persons[pi].in_vehicle = Some(*vid);
+                            self.persons[pi].stop();
+                            self.selected_persons.retain(|x| *x != pid);
+                        }
+                    }
+                }
+                Action::TurnTo(p) => {
+                    let d = *p - self.persons[pi].position;
+                    if d.length_squared() > 1.0 {
+                        self.persons[pi].heading = d.y.atan2(d.x);
+                    }
+                }
+                Action::TurnToObject(t) => {
+                    let target = self
+                        .vehicles
+                        .iter()
+                        .find(|v| v.id == *t)
+                        .map(|v| v.position)
+                        .or_else(|| self.persons.iter().find(|p| p.id == *t).map(|p| p.position));
+                    if let Some(tp) = target {
+                        let d = tp - self.persons[pi].position;
+                        if d.length_squared() > 1.0 {
+                            self.persons[pi].heading = d.y.atan2(d.x);
+                        }
+                    }
+                }
+                Action::ExecuteCommand(cmd, target, child) => {
+                    execute.push((cmd.clone(), pid as i64, *target, *child))
+                }
+                Action::DeleteOwner => remove.push(pid),
+                _ => {}
+            }
+            self.persons[pi].actions.current = Some(next);
+        }
+        // persons inside vehicles ride along
+        for p in &mut self.persons {
+            if let Some(vid) = p.in_vehicle {
+                if let Some(v) = self.vehicles.iter().find(|v| v.id == vid) {
+                    p.position = v.position;
+                    p.heading = v.heading;
+                }
+            }
+        }
+        if !remove.is_empty() {
+            self.vehicles.retain(|v| !remove.contains(&v.id));
+            self.persons.retain(|p| {
+                !remove.contains(&p.id) && !p.in_vehicle.is_some_and(|v| remove.contains(&v))
+            });
+        }
+        for (cmd, caller, target, child) in execute {
+            self.with_scripts(Vec3::ZERO, |c, w| {
+                c.push_actions(&cmd, caller, target, child, w)
+            });
+        }
     }
 
     fn person_asset(&mut self, prototype: &str) -> Option<Arc<PersonAsset>> {
@@ -1019,6 +1504,43 @@ impl App {
 
     /// Let the crew of a vehicle get out.
     fn unload(&mut self, vehicle: u32) {
+        // the game's own EmptyCar command, when the vehicle has it
+        let has_script = self
+            .unit_commands(vehicle)
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("EmptyCar"))
+            && self
+                .commands
+                .as_ref()
+                .is_some_and(|c| c.get("EmptyCar").is_some());
+        if has_script {
+            let id = vehicle as i64;
+            let ok = self
+                .with_scripts(Vec3::ZERO, |c, w| {
+                    if c.check_possible("EmptyCar", id, w) {
+                        c.push_actions("EmptyCar", id, id, 0, w);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !ok {
+                self.toast("Nobody to get out");
+            }
+            return;
+        }
+        if !self.passengers_of(vehicle).is_empty() {
+            for p in self
+                .persons
+                .iter_mut()
+                .filter(|p| p.in_vehicle == Some(vehicle))
+            {
+                p.actions
+                    .push(crate::actions::Push::NewList, Action::LeaveCar);
+            }
+            return;
+        }
         let Some(world) = self.world.clone() else {
             return;
         };
@@ -1172,8 +1694,12 @@ impl App {
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
         }
+        self.run_actions(dt);
         let mut boarded = Vec::new();
         for p in &mut self.persons {
+            if p.in_vehicle.is_some() {
+                continue;
+            }
             if p.update(dt, &world.map) {
                 if let Task::Boarding(vid) = p.task {
                     boarded.push((p.id, vid));
@@ -1190,17 +1716,29 @@ impl App {
             let Some(pi) = self.persons.iter().position(|p| p.id == pid) else {
                 continue;
             };
-            if v.crew.len() < v.capacity
-                && self.persons[pi].position.distance(v.position) < v.asset.size.x
+            let used = self
+                .persons
+                .iter()
+                .filter(|p| p.in_vehicle == Some(vid))
+                .count();
+            if used < v.capacity && self.persons[pi].position.distance(v.position) < v.asset.size.x
             {
-                v.crew.push(self.persons[pi].unit.to_uppercase());
-                self.persons.remove(pi);
+                self.persons[pi].in_vehicle = Some(vid);
+                self.persons[pi].task = Task::Idle;
                 self.selected_persons.retain(|id| *id != pid);
             } else {
                 self.persons[pi].task = Task::Idle;
             }
         }
         let before = self.vehicles.len();
+        let gone: Vec<u32> = self
+            .vehicles
+            .iter()
+            .filter(|v| v.leaving && !v.is_moving())
+            .map(|v| v.id)
+            .collect();
+        self.persons
+            .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
         self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
         if self.vehicles.len() != before
             && !self.vehicles.iter().any(|v| Some(v.id) == self.selected)
@@ -1226,7 +1764,7 @@ impl App {
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
-        for p in &self.persons {
+        for p in self.persons.iter().filter(|p| p.in_vehicle.is_none()) {
             p.draw(&mut scene, self.selected_persons.contains(&p.id));
         }
         if let Some((p, age)) = self.order_marker {
@@ -1251,6 +1789,8 @@ impl App {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.placing.is_some() {
                 self.placing = None;
+            } else if self.targeting.is_some() {
+                self.targeting = None;
             } else {
                 self.paused = !self.paused;
             }
@@ -1330,12 +1870,15 @@ impl App {
         self.unit_bar(ui, rect);
         self.selection_panel(ui, rect);
         self.persons_panel(ui, rect);
+        self.command_bar(ui, rect);
 
         let hint = if let Some(i) = self.placing {
             format!(
                 "Click on the map where the {} should go · right-click or Esc: cancel",
                 self.catalog[i].name
             )
+        } else if let Some(cmd) = &self.targeting {
+            format!("{cmd}: click the target · right-click or Esc: cancel")
         } else if !self.selected_persons.is_empty() {
             "Right-click: walk there · right-click a vehicle: get in · Shift+click: add to selection"
                 .to_string()
@@ -1411,6 +1954,21 @@ impl App {
             return;
         };
         let (origin, dir) = self.pointer_ray(pos, rect, aspect);
+        if response.clicked() && self.targeting.is_some() {
+            let name = self.targeting.take().unwrap_or_default();
+            let ground = units::pick_ground(&world.map, origin, dir);
+            let target = self.pick_actor(origin, dir).map(|id| id as i64);
+            let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
+            let target = target.unwrap_or(FLOOR_ID);
+            if self.run_command(&name, Some(target), pos) {
+                if let Some(g) = ground {
+                    self.order_marker = Some((g, 0.0));
+                }
+            } else {
+                self.toast("Not possible here");
+            }
+            return;
+        }
         if response.clicked() {
             if let Some(index) = self.placing.take() {
                 if let Some(p) = units::pick_ground(&world.map, origin, dir) {
@@ -1449,8 +2007,20 @@ impl App {
                 }
             }
         } else if response.secondary_clicked() {
-            if self.placing.take().is_some() {
+            if self.placing.take().is_some() || self.targeting.take().is_some() {
                 return;
+            }
+            // the game's own commands decide what a right-click does
+            if self.commands.as_ref().is_some_and(|c| c.len() > 0) {
+                let ground = units::pick_ground(&world.map, origin, dir);
+                let target = self.pick_actor(origin, dir).map(|id| id as i64);
+                let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
+                if self.default_command(target.unwrap_or(FLOOR_ID), pos) {
+                    if let Some(g) = ground {
+                        self.order_marker = Some((g, 0.0));
+                    }
+                    return;
+                }
             }
             if !self.selected_persons.is_empty() {
                 let vehicle = units::pick_vehicle(&self.vehicles, origin, dir);
@@ -1636,6 +2206,138 @@ impl App {
         }
         if unload {
             self.unload(id);
+        }
+    }
+
+    fn command_icon(&mut self, ctx: &egui::Context, icon: &str) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.command_icons.get(icon) {
+            return t.clone();
+        }
+        let tex = self.vfs.as_ref().and_then(|vfs| {
+            let path = format!("UI/Game/Icons/Commands/{icon}_normal.dds");
+            let data = vfs.read(&path).ok()?;
+            let t = oe_assets::texture::decode_texture(&data, &path).ok()?;
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [t.width as usize, t.height as usize],
+                &t.rgba,
+            );
+            Some(ctx.load_texture(format!("cmd/{icon}"), img, egui::TextureOptions::LINEAR))
+        });
+        self.command_icons.insert(icon.to_string(), tex.clone());
+        tex
+    }
+
+    /// The commands the selected units can do right now (EM4's command bar).
+    fn available_commands(&mut self) -> Vec<(String, String)> {
+        let ids = self.selected_ids();
+        if ids.is_empty() || self.commands.is_none() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = Vec::new();
+        for id in &ids {
+            for c in self.unit_commands(*id) {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&c)) {
+                    names.push(c);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let Some(icon) = self
+                .commands
+                .as_ref()
+                .and_then(|c| c.get(&name))
+                .and_then(|d| d.icon.clone())
+            else {
+                continue;
+            };
+            let possible = ids.iter().any(|id| {
+                let caller = *id as i64;
+                self.unit_commands(*id)
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&name))
+                    && self
+                        .with_scripts(Vec3::ZERO, |c, w| c.check_possible(&name, caller, w))
+                        .unwrap_or(false)
+            });
+            if possible {
+                out.push((name, icon));
+            }
+        }
+        out
+    }
+
+    fn command_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let cmds = self.available_commands();
+        if cmds.is_empty() {
+            if self.selected_ids().is_empty() {
+                self.targeting = None;
+            }
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let icons: Vec<_> = cmds
+            .iter()
+            .map(|(_, icon)| self.command_icon(&ctx, icon))
+            .collect();
+        let size = 52.0;
+        let cols = 4usize;
+        let rows = cmds.len().div_ceil(cols);
+        let width = cols as f32 * (size + 4.0) + 20.0;
+        let height = rows as f32 * (size + 4.0) + 20.0;
+        let mut clicked = None;
+        let targeting = self.targeting.clone();
+        egui::Area::new(ui.scope_id().with("commands"))
+            .fixed_pos(rect.right_bottom() - Vec2::new(width + 12.0, height + 150.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("cmdgrid")
+                            .spacing([4.0, 4.0])
+                            .show(ui, |ui| {
+                                for (i, ((name, _), icon)) in cmds.iter().zip(&icons).enumerate() {
+                                    let active = targeting.as_deref() == Some(name.as_str());
+                                    let r = match icon {
+                                        Some(t) => ui.add(
+                                            egui::Button::image(
+                                                egui::Image::new(t)
+                                                    .fit_to_exact_size(Vec2::splat(size)),
+                                            )
+                                            .selected(active)
+                                            .frame(active),
+                                        ),
+                                        None => ui.add_sized(
+                                            [size, size],
+                                            egui::Button::new(RichText::new(name).small())
+                                                .selected(active),
+                                        ),
+                                    };
+                                    if r.on_hover_text(name).clicked() {
+                                        clicked = Some(name.clone());
+                                    }
+                                    if (i + 1) % cols == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+            });
+        if let Some(name) = clicked {
+            let self_exec = match (&self.commands, &mut self.consts) {
+                (Some(c), Some(k)) => c.get(&name).is_some_and(|d| d.self_execute(k)),
+                _ => false,
+            };
+            if self_exec {
+                self.targeting = None;
+                self.run_command(&name, None, Vec3::ZERO);
+            } else if self.targeting.as_deref() == Some(name.as_str()) {
+                self.targeting = None;
+            } else {
+                self.targeting = Some(name);
+            }
         }
     }
 

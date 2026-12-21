@@ -266,6 +266,30 @@ impl Prototype {
     }
 
     /// Lights defined directly on this prototype (children have their own).
+    /// Names of the commands the unit has (`[commands]/[command] name`),
+    /// e.g. "MoveTo", "EmptyCar". They are the names of script objects.
+    pub fn commands(&self) -> Vec<String> {
+        self.root
+            .child("commands")
+            .map(|c| {
+                c.children
+                    .iter()
+                    .filter_map(|n| n.attr_str("name").map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// An integer attribute of the prototype itself.
+    pub fn int(&self, name: &str) -> Option<i32> {
+        match self.root.attr(name)? {
+            Value::Int(v) => Some(*v),
+            Value::Float(f) => Some(*f as i32),
+            _ => None,
+        }
+    }
+
     pub fn lights(&self) -> Vec<Light> {
         let Some(group) = self.root.child("lights") else {
             return Vec::new();
