@@ -183,6 +183,16 @@ object records …
   `Barricade`, `Freely accessible`, `No vehicles`, `CameraFloor`, … For
   water the polygon is the bed and `height` the depth, so the surface is at
   `z + height`.
+* **Routes and streets**: `u32 kind, u32 0x102, u32 n, n x (f32 x, y, z)`.
+  Kind `0x105` is a named route (`traffic_car02`, `Voet01`, `train1`; the name
+  block stands in front, as for objects). Kind `0x101` is the middle of a
+  street; after the points come a u32, the bounding box and `n - 1` lane
+  widths (f32).
+* **Spawners**: `f32 interval, f32 variation, u8 1, u8 has_path, wstr0 route,
+  6 bytes, f32 x, y, z, f32 radius, u32 count, count x (wstr0 prototype,
+  f32 weight)`.
+* **Decals** 🟡: road arrows, manhole covers and grass patches follow after
+  the spawners and sounds; not read yet.
 * Coordinates are centimetres, Z up.
 
 ## Map ground textures: `.eft` ✅
@@ -324,3 +334,9 @@ one, side doors stand wide open.
 ## Specs: `.xml` ✅
 
 Ordinary XML.
+
+## Vehicle `Flags` 🟡
+Bits of a vehicle prototype's `Flags` match the scripts' `OF_…` constants. By
+comparing vehicles: 16 extinguisher, 23 hose. 17-20 are fire axe, shears,
+chainsaw and jump pad and 21-22 road block and flash grenade, but their order
+is an assumption.

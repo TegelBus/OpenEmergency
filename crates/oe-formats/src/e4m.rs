@@ -123,6 +123,37 @@ pub struct Map {
     pub prototypes: Vec<String>,
     pub objects: Vec<MapObject>,
     pub areas: Vec<Area>,
+    /// Named routes (`traffic_car02`, `traffic_person01`, `train1`, …).
+    pub paths: Vec<MapPath>,
+    pub streets: Vec<Street>,
+    pub spawners: Vec<Spawner>,
+}
+
+/// Where the game lets traffic and pedestrians appear.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spawner {
+    /// The route they follow, by name.
+    pub path: Option<String>,
+    /// Seconds between two of them, give or take `variation`.
+    pub interval: f32,
+    pub variation: f32,
+    pub position: [f32; 3],
+    /// Prototype and weight.
+    pub prototypes: Vec<(String, f32)>,
+}
+
+/// A route drawn in the editor, for traffic, pedestrians, trains, scripts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapPath {
+    pub name: String,
+    pub points: Vec<[f32; 3]>,
+}
+
+/// The middle of a street, with the width of a lane for every stretch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Street {
+    pub points: Vec<[f32; 3]>,
+    pub lane_width: Vec<f32>,
 }
 
 struct Reader<'a> {
@@ -244,6 +275,29 @@ impl Map {
         }
         let objects = find_objects(data, r.o);
         let areas = find_areas(data, r.o);
+        let paths = find_lines(data, r.o, 0x105)
+            .into_iter()
+            .filter_map(|(at, points)| {
+                let name = name_before(data, at, r.o)?;
+                Some(MapPath { name, points })
+            })
+            .collect();
+        let streets = find_lines(data, r.o, 0x101)
+            .into_iter()
+            .filter_map(|(at, points)| {
+                // u32, bounding box, then one width per stretch
+                let o = at + 12 + points.len() * 12 + 4 + 24;
+                let n = points.len() - 1;
+                if o + n * 4 > data.len() {
+                    return None;
+                }
+                let lane_width = (0..n)
+                    .map(|k| Some(f32_at(data, o + 4 * k)).filter(|w| (10.0..2000.0).contains(w)))
+                    .map(|w| w.unwrap_or(153.0))
+                    .collect();
+                Some(Street { points, lane_width })
+            })
+            .collect();
         Ok(Map {
             version,
             sub_version,
@@ -256,6 +310,9 @@ impl Map {
             prototypes,
             objects,
             areas,
+            paths,
+            streets,
+            spawners: find_spawners(data, r.o),
         })
     }
 
@@ -381,6 +438,133 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                     last_end = i;
                     continue;
                 }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A UTF-16 string at `at`: `u32 len`, characters, `u16 0`. Gives the text
+/// and the offset behind it.
+fn wstr_at(b: &[u8], at: usize) -> Option<(String, usize)> {
+    let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+    if !(1..400).contains(&n) {
+        return None;
+    }
+    let s = b.get(at + 4..at + 4 + 2 * n)?;
+    if s.chunks(2).any(|c| c[1] != 0 || c[0] < 32)
+        || b.get(at + 4 + 2 * n..at + 6 + 2 * n)? != [0, 0]
+    {
+        return None;
+    }
+    Some((utf16(s), at + 6 + 2 * n))
+}
+
+/// Find spawners: `f32 interval, f32 variation, u8 1, u8 has_path,
+/// wstr0 path, 6 bytes, f32 x, y, z, f32 radius, u32 count`, then `count`
+/// times `wstr0 prototype, f32 weight`.
+fn find_spawners(b: &[u8], start: usize) -> Vec<Spawner> {
+    let needle: Vec<u8> = "mod:P"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let mut out = Vec::new();
+    let mut i = start.max(64) + 8;
+    'scan: while i + needle.len() <= b.len() {
+        if b[i..i + needle.len()] != needle[..] {
+            i += 1;
+            continue;
+        }
+        let c = i - 8;
+        i += 1;
+        let count = u32::from_le_bytes(b[c..c + 4].try_into().unwrap()) as usize;
+        if !(1..400).contains(&count) {
+            continue;
+        }
+        let mut at = c + 4;
+        let mut prototypes = Vec::new();
+        for _ in 0..count {
+            let Some((name, end)) = wstr_at(b, at) else {
+                continue 'scan;
+            };
+            if end + 4 > b.len() || !name.to_lowercase().ends_with(".e4p") {
+                continue 'scan;
+            }
+            let weight = f32_at(b, end);
+            if !(0.0..=10_000.0).contains(&weight) {
+                continue 'scan;
+            }
+            prototypes.push((name, weight));
+            at = end + 4;
+        }
+        let position = [f32_at(b, c - 16), f32_at(b, c - 12), f32_at(b, c - 8)];
+        if !position.iter().all(|v| v.is_finite() && v.abs() < 1.0e6) {
+            continue;
+        }
+        let mut spawner = Spawner {
+            path: None,
+            interval: 60.0,
+            variation: 0.0,
+            position,
+            prototypes,
+        };
+        // the path's name ends 22 bytes before the count
+        let name_end = c - 22;
+        for len in 1..100usize {
+            let Some(s) = name_end.checked_sub(6 + 2 * len).filter(|s| *s > start) else {
+                break;
+            };
+            if let Some((name, end)) = wstr_at(b, s) {
+                if end == name_end {
+                    let (interval, variation) = (f32_at(b, s - 10), f32_at(b, s - 6));
+                    if (0.1..100_000.0).contains(&interval) && (0.0..100_000.0).contains(&variation)
+                    {
+                        spawner.interval = interval;
+                        spawner.variation = variation;
+                    }
+                    spawner.path = Some(name);
+                    break;
+                }
+            }
+        }
+        out.push(spawner);
+        i = at;
+    }
+    out
+}
+
+/// Find polylines: `u32 kind, u32 0x102, u32 n, n x (f32 x, y, z)`. Gives
+/// the offset of `kind` and the points.
+fn find_lines(b: &[u8], start: usize, kind: u32) -> Vec<(usize, Vec<[f32; 3]>)> {
+    let mut mark = kind.to_le_bytes().to_vec();
+    mark.extend_from_slice(&0x102u32.to_le_bytes());
+    let mut out = Vec::new();
+    let mut i = start;
+    while i + 12 <= b.len() {
+        if b[i..i + 8] != mark[..] {
+            i += 1;
+            continue;
+        }
+        let n = u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize;
+        let end = i + 12 + n * 12;
+        if (2..2000).contains(&n) && end <= b.len() {
+            let points: Vec<[f32; 3]> = (0..n)
+                .map(|k| {
+                    let p = i + 12 + k * 12;
+                    [f32_at(b, p), f32_at(b, p + 4), f32_at(b, p + 8)]
+                })
+                .collect();
+            let sane = |p: &[f32; 3]| {
+                p.iter().all(|v| v.is_finite())
+                    && p[0].abs() < 2.0 * WORLD_HALF_SIZE
+                    && p[1].abs() < 2.0 * WORLD_HALF_SIZE
+                    && p[2].abs() < 10_000.0
+            };
+            if points.iter().all(sane) {
+                out.push((i, points));
+                i = end;
+                continue;
             }
         }
         i += 1;
@@ -566,5 +750,25 @@ mod tests {
     #[test]
     fn bad_magic() {
         assert!(matches!(Map::parse(b"NOPE"), Err(E4mError::BadMagic)));
+    }
+
+    #[test]
+    fn finds_routes_and_streets() {
+        let mut b = vec![7u8; 5]; // not aligned
+        let line = |b: &mut Vec<u8>, kind: u32| {
+            for v in [kind, 0x102, 2] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0.0f32, 0.0, 1.0, 500.0, 0.0, 2.0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        line(&mut b, 0x105);
+        b.push(0);
+        line(&mut b, 0x101);
+        assert_eq!(find_lines(&b, 0, 0x105).len(), 1);
+        let streets = find_lines(&b, 0, 0x101);
+        assert_eq!(streets.len(), 1);
+        assert_eq!(streets[0].1[1], [500.0, 0.0, 2.0]);
     }
 }

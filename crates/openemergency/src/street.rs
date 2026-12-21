@@ -5,12 +5,26 @@ use super::*;
 use crate::events::Kind;
 
 /// Passers-by and cars around at the same time.
-const WALKERS: usize = 14;
-const CARS: usize = 7;
+const WALKERS: usize = 30;
+const CARS: usize = 16;
+/// The same, on maps that don't say where they come from.
+const FEW_WALKERS: usize = 14;
+const FEW_CARS: usize = 7;
 /// A crew notices a suspect, and the other way round, from this far.
 const SIGHT: f32 = 700.0;
 /// How far a fire hose reaches.
 pub const HOSE_LENGTH: f32 = 4500.0;
+
+/// A spawner of the map with its route.
+struct Source {
+    cars: bool,
+    route: Vec<V2>,
+    prototypes: Vec<(String, f32)>,
+    interval: f32,
+    variation: f32,
+    /// Seconds until the next one.
+    wait: f32,
+}
 
 #[derive(Default)]
 pub struct Street {
@@ -18,6 +32,11 @@ pub struct Street {
     /// Can be walked to from the road.
     reachable: Vec<bool>,
     gates: Vec<V2>,
+    /// The map's own traffic.
+    sources: Vec<Source>,
+    /// Walkers to put halfway along their routes, so that the streets are
+    /// not empty at the start.
+    head_start: usize,
     /// Civilian car prototypes, once looked up.
     cars: Vec<String>,
     next_car: f32,
@@ -71,6 +90,34 @@ impl Street {
                 })
                 .collect(),
         };
+        let test_car = std::env::var("OE_CIVIL_CAR").ok();
+        let sources: Vec<Source> = world
+            .map
+            .spawners
+            .iter()
+            .enumerate()
+            .filter_map(|(n, s)| {
+                let path = s.path.as_ref()?;
+                let route = world
+                    .map
+                    .paths
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(path))?;
+                let cars = s.prototypes[0].0.to_lowercase().contains("/vehicles/");
+                Some(Source {
+                    cars,
+                    route: route.points.iter().map(|q| V2::new(q[0], q[1])).collect(),
+                    prototypes: match &test_car {
+                        Some(c) if cars => vec![(c.clone(), 1.0)],
+                        _ => s.prototypes.clone(),
+                    },
+                    interval: s.interval,
+                    variation: s.variation,
+                    // not all at the same moment
+                    wait: 1.0 + (n as f32 * 1.7) % s.interval.max(2.0),
+                })
+            })
+            .collect();
         let hydrants = world
             .map
             .objects
@@ -94,6 +141,8 @@ impl Street {
             params: crate::events::Params::load(vfs),
             reachable,
             gates,
+            head_start: sources.iter().filter(|s| !s.cars).count().min(WALKERS / 2),
+            sources,
             cars,
             hydrants,
             next_walker: 1.0,
@@ -120,7 +169,7 @@ fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
         for x in cx.saturating_sub(reach)..(cx + reach + 1).min(nav.width) {
             let p = nav.center(x, y);
             let d = p.distance(at);
-            if nav.cost[y * nav.width + x] < 10 && best.is_none_or(|b| d < b.0) {
+            if nav.is_road(p) && best.is_none_or(|b| d < b.0) {
                 best = Some((d, p));
             }
         }
@@ -238,7 +287,8 @@ impl App {
         sum += self
             .persons
             .iter()
-            .filter(|x| x.role == 3 && x.arrested_by.is_none() && x.in_vehicle.is_none())
+            .filter(|x| x.role == 3 && x.name == "CIVILIAN")
+            .filter(|x| x.arrested_by.is_none() && x.in_vehicle.is_none())
             .count() as f32
             * p.gangster;
         for o in &self.fires.objects {
@@ -378,10 +428,15 @@ impl App {
             .filter(|p| p.role == 2 && p.on_foot())
             .map(|p| p.position)
             .collect();
+        let mut done = Vec::new();
         for i in 0..self.persons.len() {
             let p = &self.persons[i];
             let suspect = p.role == 3 && p.name == "CIVILIAN";
             let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none();
+            if p.on_route && p.ambient && free && !p.is_moving() {
+                done.push(p.id);
+                continue;
+            }
             if !(p.ambient || suspect) || !free || p.is_moving() || !p.actions.is_idle() {
                 continue;
             }
@@ -411,16 +466,20 @@ impl App {
                 p.running = suspect && threat.is_some();
             }
         }
+        // at the end of their route pedestrians are off the map
+        self.persons.retain(|p| !done.contains(&p.id));
         self.clear_wrecks(dt);
     }
 
     fn keep_street_busy(&mut self, dt: f32, world: &WorldAsset) {
-        self.street.next_walker -= dt;
-        if self.street.next_walker <= 0.0 {
-            self.street.next_walker = 2.0;
-            if self.persons.iter().filter(|p| p.ambient).count() < WALKERS {
-                if let Some(at) = self.random_place() {
-                    if let Some(id) = self.new_civilian(at) {
+        if !self.street.sources.is_empty() {
+            self.map_traffic(dt, world);
+        } else {
+            self.street.next_walker -= dt;
+            if self.street.next_walker <= 0.0 {
+                self.street.next_walker = 2.0;
+                if self.persons.iter().filter(|p| p.ambient).count() < FEW_WALKERS {
+                    if let Some(id) = self.random_place().and_then(|at| self.new_civilian(at)) {
                         if let Some(p) = self.person_mut(id) {
                             p.ambient = true;
                         }
@@ -436,12 +495,15 @@ impl App {
             }
         }
         self.street.next_car -= dt;
-        if self.street.next_car > 0.0 || self.street.gates.len() < 2 || self.street.cars.is_empty()
+        if self.street.next_car > 0.0
+            || !self.street.sources.is_empty()
+            || self.street.gates.len() < 2
+            || self.street.cars.is_empty()
         {
             return;
         }
         self.street.next_car = 4.0 + 6.0 * self.random();
-        if self.vehicles.iter().filter(|v| v.ambient).count() >= CARS {
+        if self.vehicles.iter().filter(|v| v.ambient).count() >= FEW_CARS {
             return;
         }
         let n = self.street.gates.len();
@@ -472,6 +534,109 @@ impl App {
         v.heading = d.y.atan2(d.x);
         v.update_transform(&world.map);
         self.vehicles.push(v);
+    }
+
+    /// Traffic and pedestrians from the map's own spawners.
+    fn map_traffic(&mut self, dt: f32, world: &WorldAsset) {
+        let mut cars = self.vehicles.iter().filter(|v| v.ambient).count();
+        let mut walkers = self.persons.iter().filter(|p| p.ambient).count();
+        let mut sources = std::mem::take(&mut self.street.sources);
+        for s in &mut sources {
+            let early = !s.cars && self.street.head_start > 0;
+            s.wait -= dt;
+            if s.wait > 0.0 && !early {
+                continue;
+            }
+            if early {
+                self.street.head_start -= 1;
+            } else {
+                let r = self.random() * 2.0 - 1.0;
+                s.wait = (s.interval + s.variation * r).max(2.0);
+            }
+            if s.cars && cars < CARS {
+                cars += self.route_car(world, s) as usize;
+            } else if !s.cars && walkers < WALKERS {
+                walkers += self.route_walker(s, early) as usize;
+            }
+        }
+        self.street.sources = sources;
+    }
+
+    /// A prototype of the spawner, by weight.
+    fn choose_prototype(&mut self, s: &Source) -> Option<String> {
+        let total: f32 = s.prototypes.iter().map(|p| p.1).sum();
+        let mut left = self.random() * total;
+        s.prototypes
+            .iter()
+            .find(|p| {
+                left -= p.1;
+                left <= 0.0
+            })
+            .map(|p| p.0.clone())
+    }
+
+    fn route_walker(&mut self, s: &Source, halfway: bool) -> bool {
+        let Some(asset) =
+            (0..4).find_map(|_| self.choose_prototype(s).and_then(|p| self.person_asset(&p)))
+        else {
+            return false;
+        };
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let start = if halfway {
+            self.incident_rng.next_u32() as usize % (s.route.len() - 1)
+        } else {
+            0
+        };
+        let at = s.route[start];
+        let d = s.route[start + 1] - at;
+        let title = asset.name.clone();
+        let mut p = Person::new(self.next_id, "CIVILIAN", &title, asset, at, d.y.atan2(d.x));
+        self.next_id += 1;
+        p.selectable = false;
+        p.ambient = true;
+        // a crook only once an event makes one
+        p.role = 1;
+        p.on_route = true;
+        p.path = s.route[start..].to_vec();
+        p.next = 1;
+        p.place(&world.map);
+        self.persons.push(p);
+        true
+    }
+
+    fn route_car(&mut self, world: &WorldAsset, s: &Source) -> bool {
+        let Some(asset) = (0..4).find_map(|_| {
+            self.choose_prototype(s)
+                .and_then(|p| self.vehicle_asset(&p).ok())
+        }) else {
+            return false;
+        };
+        let mut route = s.route.clone();
+        world.nav.keep_right(&mut route, units::LANE);
+        // the first point lies on the edge of the map
+        let d = (route[1] - route[0]).normalize_or_zero();
+        let from = s.route[0] + V2::new(d.y, -d.x) * units::LANE;
+        if self
+            .vehicles
+            .iter()
+            .any(|v| v.position.distance(from) < 700.0)
+        {
+            return false;
+        }
+        let title = asset.name.clone();
+        let mut v = Vehicle::new(self.next_id, &title, asset, 55.0, from, d.y.atan2(d.x));
+        self.next_id += 1;
+        v.ambient = true;
+        v.selectable = false;
+        v.blue_lights = false;
+        v.leaving = true;
+        v.path = route;
+        v.next = 1;
+        v.update_transform(&world.map);
+        self.vehicles.push(v);
+        true
     }
 
     /// Points for event fires that are out before the house was lost.

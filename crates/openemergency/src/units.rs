@@ -27,7 +27,7 @@ pub fn road_gates(map: &Map, nav: &NavGrid) -> Vec<Vec2> {
                 .min(inner[3] - p.x)
                 .min(p.y - inner[1])
                 .min(inner[4] - p.y);
-            let road = nav.cost[y * nav.width + x] < 10;
+            let road = nav.is_road(p);
             if road && (0.0..450.0).contains(&e) && gates.iter().all(|g| g.distance(p) > 900.0) {
                 gates.push(p);
             }
@@ -36,6 +36,8 @@ pub fn road_gates(map: &Map, nav: &NavGrid) -> Vec<Vec2> {
     gates
 }
 
+/// How far right of the middle of a street vehicles keep.
+pub const LANE: f32 = 130.0;
 const MAX_STEER: f32 = 0.6;
 
 pub struct Vehicle {
@@ -175,6 +177,7 @@ impl Vehicle {
         match nav.find_path(self.position, to) {
             Some(path) if path.len() >= 2 => {
                 self.path = path;
+                nav.keep_right(&mut self.path, LANE);
                 self.next = 1;
                 true
             }
@@ -392,8 +395,8 @@ pub fn entry_point(map: &Map, nav: &NavGrid, towards: Vec2) -> Option<(Vec2, f32
     for pass in 0..2 {
         for y in 0..nav.height {
             for x in 0..nav.width {
-                let c = nav.cost[y * nav.width + x];
-                let ok = reachable[y * nav.width + x] && if pass == 0 { c < 10 } else { true };
+                let ok =
+                    reachable[y * nav.width + x] && (pass == 1 || nav.is_road(nav.center(x, y)));
                 if !ok {
                     continue;
                 }

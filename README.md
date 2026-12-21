@@ -54,7 +54,8 @@ extinguishers, with the game's own flame and smoke effects.
 | Police: suspects walk off or run from officers; arrest, release, bring to the car, drive to the station | ✅ |
 | Fire hoses on hydrants and pump vehicles, drawn on the ground | ✅ |
 | Car accidents: free the trapped driver with the shears | ✅ |
-| Passers-by and traffic | ✅ |
+| Passers-by and traffic from the map's own spawners and routes (base game and mods) | ✅ |
+| Units keep to the streets, on the right-hand lane | ✅ |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |

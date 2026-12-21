@@ -60,7 +60,12 @@ pub struct NavGrid {
     pub height: usize,
     /// Per cell: 0 = blocked, otherwise the cost of entering (10 = normal).
     pub cost: Vec<u8>,
+    /// Cells that cost at most this are road.
+    pub road_cost: u8,
 }
+
+/// Cost of a cell on one of the map's streets.
+const STREET: u8 = 4;
 
 fn point_in_polygon(p: Vec2, pts: &[[f32; 3]]) -> bool {
     let mut inside = false;
@@ -145,6 +150,30 @@ impl NavGrid {
             }
         }
 
+        // the street network of the map
+        for street in &map.streets {
+            for (k, w) in street.points.windows(2).enumerate() {
+                let (a, b) = (Vec2::new(w[0][0], w[0][1]), Vec2::new(w[1][0], w[1][1]));
+                // a lane on either side of the middle
+                let half = street.lane_width[k] * 2.0;
+                let (lo, hi) = (a.min(b) - half, a.max(b) + half);
+                let cell_at = |v: f32, o: f32, max: usize| {
+                    (((v - o) / cell).floor().max(0.0) as usize).min(max - 1)
+                };
+                for y in cell_at(lo.y, origin.y, height)..=cell_at(hi.y, origin.y, height) {
+                    for x in cell_at(lo.x, origin.x, width)..=cell_at(hi.x, origin.x, width) {
+                        let p = center(x, y);
+                        let t = ((p - a).dot(b - a) / (b - a).length_squared().max(1.0))
+                            .clamp(0.0, 1.0);
+                        let c = &mut cost[y * width + x];
+                        if *c != BLOCKED && p.distance(a.lerp(b, t)) <= half {
+                            *c = STREET;
+                        }
+                    }
+                }
+            }
+        }
+
         // steep terrain (quay walls, cliffs)
         for y in 0..height {
             for x in 0..width {
@@ -195,7 +224,35 @@ impl NavGrid {
             width,
             height,
             cost,
+            road_cost: if map.streets.is_empty() { 9 } else { STREET },
         }
+    }
+
+    pub fn is_road(&self, p: Vec2) -> bool {
+        self.cell_of(p).is_some_and(|(x, y)| {
+            let c = self.cost[y * self.width + x];
+            c != BLOCKED && c <= self.road_cost
+        })
+    }
+
+    /// Move the corners of a path onto the right-hand lane where it follows
+    /// a street.
+    pub fn keep_right(&self, path: &mut [Vec2], offset: f32) {
+        let old = path.to_vec();
+        for i in 1..old.len().saturating_sub(1) {
+            if !self.is_road(old[i]) {
+                continue;
+            }
+            let d = (old[i] - old[i - 1]).normalize_or_zero()
+                + (old[i + 1] - old[i]).normalize_or_zero();
+            let right = Vec2::new(d.y, -d.x).normalize_or_zero();
+            let p = old[i] + right * offset;
+            if self.is_road(p) && self.line_free(old[i], p) {
+                path[i] = p;
+            }
+        }
+        // a straight stretch has no corners of its own: that is fine, the
+        // ones at its ends set the lane
     }
 
     pub fn cell_of(&self, p: Vec2) -> Option<(usize, usize)> {
@@ -324,7 +381,7 @@ impl NavGrid {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
             let (dx, dy) = ((x - gx as f32).abs(), (y - gy as f32).abs());
             // octile distance with the cheapest (road) cost
-            6.0 * (dx.max(dy) + 0.414 * dx.min(dy))
+            STREET as f32 * (dx.max(dy) + 0.414 * dx.min(dy))
         };
         open.push(Node { f: heur(s), idx: s });
         const DIRS: [(i32, i32, f32); 8] = [
@@ -417,6 +474,7 @@ mod tests {
             width: w,
             height: h,
             cost: vec![10; w * h],
+            road_cost: 9,
         };
         for y in 0..h {
             for x in 0..w {

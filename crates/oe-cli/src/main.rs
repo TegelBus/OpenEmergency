@@ -364,6 +364,20 @@ fn cmd_map(path: &Path) -> Result<()> {
         .iter()
         .filter(|o| !o.name.eq_ignore_ascii_case("unnamed"))
         .collect();
+    let km: f32 = map
+        .streets
+        .iter()
+        .flat_map(|s| s.points.windows(2))
+        .map(|w| ((w[0][0] - w[1][0]).powi(2) + (w[0][1] - w[1][1]).powi(2)).sqrt())
+        .sum::<f32>()
+        / 100_000.0;
+    println!("  streets:        {} ({km:.1} km)", map.streets.len());
+    println!(
+        "  routes:         {}, {} spawners ({} on a route)",
+        map.paths.len(),
+        map.spawners.len(),
+        map.spawners.iter().filter(|s| s.path.is_some()).count()
+    );
     println!("  named objects:  {}", named.len());
     if std::env::var_os("OE_LIST_NAMES").is_some() {
         for o in &named {
@@ -371,6 +385,19 @@ fn cmd_map(path: &Path) -> Result<()> {
         }
         for a in map.areas.iter().filter(|a| !a.name.is_empty()) {
             println!("    area {:<15} {}", a.name, a.class);
+        }
+        for s in &map.spawners {
+            println!(
+                "    spawner on {:<20} every {:.0}±{:.0}s, {} kinds, e.g. {}",
+                s.path.as_deref().unwrap_or("-"),
+                s.interval,
+                s.variation,
+                s.prototypes.len(),
+                s.prototypes[0].0
+            );
+        }
+        for p in &map.paths {
+            println!("    route {:<20} {} points", p.name, p.points.len());
         }
     }
     let named_areas = map.areas.iter().filter(|a| !a.name.is_empty()).count();

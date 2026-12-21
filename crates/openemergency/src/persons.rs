@@ -71,6 +71,8 @@ pub struct Person {
     pub trapped_in: Option<u32>,
     /// A passer-by the game moves around.
     pub ambient: bool,
+    /// Follows one of the map's walking routes.
+    pub on_route: bool,
     /// Seconds until a passer-by or suspect walks on.
     pub pause: f32,
     /// Seconds of work done on the current action.
@@ -196,6 +198,7 @@ impl Person {
             hose: None,
             trapped_in: None,
             ambient: false,
+            on_route: false,
             pause: 0.0,
             work: 0.0,
             pace: 1.0,
