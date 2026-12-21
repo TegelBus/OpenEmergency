@@ -43,7 +43,10 @@ extinguishers, with the game's own flame and smoke effects.
 | Command scripts drive the units: command bar, right-click default, EmptyCar, EnterCar, MoveTo, … | ✅ |
 | Equipment (extinguisher) and extinguishing commands | ✅ |
 | Hoses, hydrants, injured persons, arrests, … | ⏳ |
-| Mission and freeplay scripts, helicopters, boats | ⏳ |
+| Freeplay mission script (`fp_freeplay.script`, e.g. 112 Egmond's alarm groups) | ✅ |
+| Vehicles and persons placed on the map are real units (stations, dispatch) | ✅ |
+| Unit groups 1–6 | ✅ |
+| Other mission scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 
 Developer tools: a model viewer (Options → Model viewer) and the `oe`
@@ -67,6 +70,7 @@ command-line tool.
 | Default command | right-click (on the map, a vehicle or a person; the game's scripts decide) |
 | Crew out | U (vehicle selected) |
 | Select more persons | Shift + click |
+| Unit groups | 1–6 or the group buttons; Ctrl+1–6 / Ctrl+click stores the selection |
 | Jump to the last incident | Space |
 | Menu / cancel | Esc |
 

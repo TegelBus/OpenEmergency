@@ -247,6 +247,22 @@ OpenEmergency script engine.
 - A game function we don't have yet logs one line ("… is not supported yet")
   and returns a harmless default (false, 0, an invalid object).
 
+## Map object names and commands ✅
+
+Each object record in an `.e4m` starts with its editor name: `u32 len`,
+UTF-16 name, `u16 0`, a bounding box (6 floats), a few bytes, a UTF-16 group
+string (e.g. `TEC`), then the prototype path, 4 bytes and the 12-float
+transform. Shortly after the transform comes the idle animation name
+(`u32 len`, ASCII, 0) and the object's own command list: `u32 count`, then
+`count` × (`u32 len`, ASCII name, 0). These replace the prototype's commands:
+112 Egmond's dispatch persons ("alarm", "alarm2", …) carry the alarm
+commands this way. Virtual objects (named areas such as "park") have the same
+name block in front of their class string.
+
+Vehicles placed on the map with a name, and all persons, are actors: the
+game and its scripts move them (Egmond's fire stations hold vehicles named
+"tas", "ovd", … that the alarm scripts send out).
+
 ## Fire ✅
 
 - `Specs/materials.xml` (UTF-16): `<material name combustion maxtemp burntime

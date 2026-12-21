@@ -33,6 +33,7 @@ Usage: OpenEmergency [options]
   --unload             (test) then let the crews get out
   --ignite             (test) set something near the camera on fire
   --extinguish         (test) then fight that fire with the ordered units
+  --alarm CMD          (test) give a mod's alarm command (to the camera spot)
   --classic            start with the original look (no enhanced graphics)
   --viewer             open the developer model viewer
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
@@ -85,6 +86,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--unload" => args.unload = true,
             "--ignite" => args.ignite = true,
             "--extinguish" => args.extinguish = true,
+            "--alarm" => args.alarm = Some(value("--alarm")?),
             "--classic" => args.classic = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--no-textures" => args.no_textures = true,

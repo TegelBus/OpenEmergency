@@ -100,6 +100,7 @@ pub struct App {
     next_incident: f32,
     test_ignite: bool,
     test_extinguish: bool,
+    test_alarm: Option<String>,
     warned: std::collections::HashSet<String>,
     command_icons: HashMap<String, Option<egui::TextureHandle>>,
     /// A command waiting for the player to click its target.
@@ -108,6 +109,12 @@ pub struct App {
     drag_start: Option<Pos2>,
     /// More vehicles in the selection (box select), next to `selected`.
     group: Vec<u32>,
+    /// The six unit groups of the game (filled by Ctrl+1…6 or scripts).
+    groups: [Vec<u32>; 6],
+    /// A help text window from a script, and how long it stays.
+    help_text: Option<(String, f32)>,
+    /// The freeplay mission script (`Scripts/Game/Mission/fp_freeplay.script`).
+    mission: Option<oe_script::Program>,
     /// Index into `catalog` of the unit being ordered (waiting for a click).
     placing: Option<usize>,
     next_id: u32,
@@ -191,11 +198,15 @@ impl App {
             next_incident: 45.0,
             test_ignite: args.ignite,
             test_extinguish: args.extinguish,
+            test_alarm: args.alarm.clone(),
             warned: Default::default(),
             command_icons: HashMap::new(),
             targeting: None,
             drag_start: None,
             group: Vec::new(),
+            groups: Default::default(),
+            help_text: None,
+            mission: None,
             placing: None,
             next_id: 1,
             sim_time: 0.0,
@@ -933,6 +944,10 @@ impl App {
             self.fires.points.len()
         );
         self.next_incident = 45.0;
+        self.spawn_map_actors();
+        self.groups = Default::default();
+        self.help_text = None;
+        self.start_mission(&vfs);
         self.command_icons.clear();
         self.targeting = None;
 
@@ -1007,6 +1022,9 @@ impl App {
                 for _ in 0..40 {
                     self.simulate(1.0 / 30.0);
                 }
+            }
+            if let Some(cmd) = self.test_alarm.take() {
+                self.test_alarm_run(&cmd);
             }
             if std::mem::take(&mut self.test_extinguish) {
                 self.test_firefight();
@@ -1108,6 +1126,93 @@ impl App {
         self.create_crew(vid);
     }
 
+    /// Run the mission script's `Start()` (freeplay: fp_freeplay.script,
+    /// which a mod may replace).
+    fn start_mission(&mut self, vfs: &Vfs) {
+        self.mission = None;
+        if !self.freeplay {
+            return;
+        }
+        let path = "Scripts/Game/Mission/fp_freeplay.script";
+        let Ok(data) = vfs.read(path) else {
+            return;
+        };
+        let text = oe_formats::modinfo::decode_text(&data);
+        let program = match oe_script::Program::parse(path, &text) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("mission script: {e}");
+                return;
+            }
+        };
+        if program.has_function("Start") {
+            let r = self.with_scripts(Vec3::ZERO, |_, w| program.call_function("Start", vec![], w));
+            match r {
+                Some(Err(e)) => eprintln!("mission script Start(): {e}"),
+                Some(Ok(_)) => println!("mission script started"),
+                None => {}
+            }
+        }
+        self.mission = Some(program);
+    }
+
+    /// Vehicles and persons the map places (stations, alarm persons, …)
+    /// become actors the game and its scripts can move.
+    fn spawn_map_actors(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let (mut vehicles, mut persons, mut failed) = (0, 0, 0);
+        for &i in &world.actors {
+            let obj = &world.map.objects[i];
+            let rot = oe_assets::world::rotation_from_rows(&obj.rotation);
+            let ahead = rot * Vec3::X;
+            let heading = ahead.y.atan2(ahead.x);
+            let pos = V2::new(obj.position[0], obj.position[1]);
+            let lower = obj.prototype.to_lowercase();
+            if lower.contains("prototypes/persons/") {
+                let Some(asset) = self.person_asset(&obj.prototype) else {
+                    failed += 1;
+                    continue;
+                };
+                let title = asset.name.clone();
+                let mut p = Person::new(self.next_id, &obj.name, &title, asset, pos, heading);
+                self.next_id += 1;
+                p.name = obj.name.clone();
+                if let Some(c) = &obj.commands {
+                    p.commands = c.clone();
+                }
+                // civilians belong to nobody
+                p.selectable = p.asset.role != 1 || obj.commands.is_some();
+                p.place(&world.map);
+                self.persons.push(p);
+                persons += 1;
+            } else {
+                let asset = match self.vehicle_asset(&obj.prototype) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        failed += 1;
+                        continue;
+                    }
+                };
+                let mut v = Vehicle::new(self.next_id, &obj.name, asset, 90.0, pos, heading);
+                self.next_id += 1;
+                v.name = obj.name.clone();
+                if let Some(c) = &obj.commands {
+                    v.commands = c.clone();
+                }
+                v.selectable = !v.commands.is_empty();
+                v.capacity = 6;
+                v.update_transform(&world.map);
+                self.vehicles.push(v);
+                vehicles += 1;
+            }
+        }
+        println!(
+            "map actors: {vehicles} vehicles, {persons} persons ({failed} could not be loaded)"
+        );
+    }
+
     /// The crew of a new vehicle, sitting inside it.
     fn create_crew(&mut self, vehicle: u32) {
         let Some(world) = self.world.clone() else {
@@ -1188,9 +1293,18 @@ impl App {
             selected.push(v as i64);
         }
         let mut fires = std::mem::replace(&mut self.fires, crate::fire::Fires::empty());
+        let mut spawner = AssetSpawner {
+            vfs: self.vfs.clone(),
+            person_assets: &mut self.person_assets,
+            vehicle_assets: &mut self.vehicle_assets,
+            textures: &mut self.vehicle_textures,
+            animations: &mut self.animations,
+        };
         let r = {
             let mut sw = ScriptWorld {
                 fires: &mut fires,
+                spawner: &mut spawner,
+                next_id: &mut self.next_id,
                 vehicles: &mut self.vehicles,
                 persons: &mut self.persons,
                 world: &world,
@@ -1213,6 +1327,14 @@ impl App {
     fn handle_requests(&mut self, requests: Requests, command_pos: Vec3, depth: u32) {
         for m in requests.messages {
             self.toast(m);
+        }
+        for h in requests.help {
+            self.help_text = Some((h, 14.0));
+        }
+        for (id, g) in requests.groups {
+            if id >= 0 && g < self.groups.len() && !self.groups[g].contains(&(id as u32)) {
+                self.groups[g].push(id as u32);
+            }
         }
         for id in requests.deselect {
             self.selected_persons.retain(|p| *p as i64 != id);
@@ -2069,6 +2191,71 @@ impl App {
         self.selected_persons.clear();
     }
 
+    /// (test) select whoever has the alarm command `cmd` (through the
+    /// groups, as a player would) and alarm to the camera's spot.
+    fn test_alarm_run(&mut self, cmd: &str) {
+        let step = |app: &mut App, secs: f32| {
+            for _ in 0..(secs * 30.0) as usize {
+                app.simulate(1.0 / 30.0);
+            }
+        };
+        for (g, ids) in self.groups.iter().enumerate() {
+            println!("group {}: {:?}", g + 1, ids);
+        }
+        let g = (0..6).find(|&g| {
+            self.groups[g].iter().any(|id| {
+                self.unit_commands(*id)
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(cmd))
+            })
+        });
+        let Some(g) = g else {
+            println!("no group has {cmd}");
+            return;
+        };
+        self.select_group(g);
+        let avail: Vec<String> = self.available_commands().into_iter().map(|c| c.0).collect();
+        println!("group {} selected, commands: {}", g + 1, avail.join(" "));
+        let to = Vec3::new(self.camera.target.x, self.camera.target.y, 0.0);
+        let ok = self.run_command(cmd, Some(FLOOR_ID), to);
+        println!("{cmd} -> {ok}");
+        for t in [5.0, 15.0, 30.0] {
+            step(
+                self,
+                if t == 5.0 {
+                    5.0
+                } else {
+                    t - 5.0 - if t == 30.0 { 10.0 } else { 0.0 }
+                },
+            );
+            let out: Vec<String> = self
+                .vehicles
+                .iter()
+                .filter(|v| v.speed > 1.0 || v.is_moving() || !v.actions.is_idle())
+                .map(|v| {
+                    let inside = self
+                        .persons
+                        .iter()
+                        .filter(|p| p.in_vehicle == Some(v.id))
+                        .count();
+                    format!(
+                        "{} {} ({} inside, at {:.0},{:.0})",
+                        v.name,
+                        v.actions.current_name(),
+                        inside,
+                        v.position.x,
+                        v.position.y
+                    )
+                })
+                .collect();
+            let walking = self.persons.iter().filter(|p| p.is_moving()).count();
+            println!(
+                "after {t}s: {walking} persons walking; vehicles: {}",
+                out.join(", ")
+            );
+        }
+    }
+
     /// Freeplay: now and then something catches fire somewhere.
     fn incidents(&mut self, dt: f32) {
         if std::mem::take(&mut self.test_ignite) {
@@ -2236,6 +2423,8 @@ impl App {
         self.selection_panel(ui, rect);
         self.persons_panel(ui, rect);
         self.command_bar(ui, rect);
+        self.group_bar(ui, rect);
+        self.help_window(ui, rect);
 
         let hint = if let Some(i) = self.placing {
             format!(
@@ -2648,6 +2837,138 @@ impl App {
         out
     }
 
+    /// Select the units of group `g` (what is still around).
+    fn select_group(&mut self, g: usize) {
+        let ids = self.groups[g].clone();
+        self.selected = None;
+        self.group.clear();
+        self.selected_persons.clear();
+        self.targeting = None;
+        for id in ids {
+            if self
+                .persons
+                .iter()
+                .any(|p| p.id == id && p.in_vehicle.is_none())
+            {
+                self.selected_persons.push(id);
+            } else if self.vehicles.iter().any(|v| v.id == id) {
+                if self.selected.is_none() {
+                    self.selected = Some(id);
+                } else {
+                    self.group.push(id);
+                }
+            }
+        }
+        if self.selected_ids().is_empty() {
+            self.toast(format!("Group {} is empty", g + 1));
+        }
+    }
+
+    fn assign_group(&mut self, g: usize) {
+        self.groups[g] = self.selected_ids();
+        self.toast(format!(
+            "Group {} set ({} units)",
+            g + 1,
+            self.groups[g].len()
+        ));
+    }
+
+    /// The six group buttons, like the original; Ctrl+click or Ctrl+1…6
+    /// stores the selection, 1…6 calls it back.
+    fn group_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        const KEYS: [Key; 6] = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+        ];
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        for (g, k) in KEYS.iter().enumerate() {
+            if !typing && ui.input(|i| i.key_pressed(*k)) {
+                if ui.input(|i| i.modifiers.command) {
+                    self.assign_group(g);
+                } else {
+                    self.select_group(g);
+                }
+            }
+        }
+        let mut clicked = None;
+        let ctx = ui.ctx().clone();
+        egui::Area::new(ui.scope_id().with("groups"))
+            .fixed_pos(rect.left_bottom() + Vec2::new(12.0, -176.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(6.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for g in 0..6 {
+                                let filled = !self.groups[g].is_empty();
+                                let text =
+                                    RichText::new(format!("{}", g + 1))
+                                        .strong()
+                                        .color(if filled {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_gray(120)
+                                        });
+                                let b = egui::Button::new(text).min_size(Vec2::new(30.0, 26.0));
+                                let r = ui.add(b).on_hover_text(if filled {
+                                    "Select this group (Ctrl+click: store the selection)"
+                                } else {
+                                    "Empty group (Ctrl+click: store the selection)"
+                                });
+                                if r.clicked() {
+                                    clicked = Some((g, ui.input(|i| i.modifiers.command)));
+                                }
+                            }
+                        });
+                    });
+            });
+        if let Some((g, store)) = clicked {
+            if store {
+                self.assign_group(g);
+            } else {
+                self.select_group(g);
+            }
+        }
+    }
+
+    fn help_window(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some((text, left)) = self.help_text.as_mut() else {
+            return;
+        };
+        *left -= ui.input(|i| i.stable_dt).min(0.1);
+        if *left <= 0.0 {
+            self.help_text = None;
+            return;
+        }
+        let text = text.clone();
+        let mut close = false;
+        egui::Area::new(ui.scope_id().with("help"))
+            .fixed_pos(rect.center_top() + Vec2::new(-260.0, 90.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .corner_radius(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.label(RichText::new(text).color(Color32::WHITE));
+                        if ui.small_button("OK").clicked() {
+                            close = true;
+                        }
+                    });
+            });
+        if close {
+            self.help_text = None;
+        }
+    }
+
     fn command_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let cmds = self.available_commands();
         if cmds.is_empty() {
@@ -2662,7 +2983,7 @@ impl App {
             .map(|(_, icon)| self.command_icon(&ctx, icon))
             .collect();
         let size = 52.0;
-        let cols = 4usize;
+        let cols = 5usize;
         let rows = cmds.len().div_ceil(cols);
         let width = cols as f32 * (size + 4.0) + 20.0;
         let height = rows as f32 * (size + 4.0) + 20.0;
@@ -3148,4 +3469,47 @@ fn style(ctx: &egui::Context) {
         s.visuals.hyperlink_color = ACCENT;
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
     });
+}
+
+/// Lets scripts load persons and vehicles (`Game::CreatePerson`, …) while
+/// the rest of the app is borrowed by the script world.
+struct AssetSpawner<'a> {
+    vfs: Option<Arc<Vfs>>,
+    person_assets: &'a mut HashMap<String, Option<Arc<PersonAsset>>>,
+    vehicle_assets: &'a mut HashMap<String, Arc<VehicleAsset>>,
+    textures: &'a mut Option<TextureCache>,
+    animations: &'a mut oe_assets::person::AnimationCache,
+}
+
+impl script_host::Spawner for AssetSpawner<'_> {
+    fn person(&mut self, prototype: &str) -> Option<Arc<PersonAsset>> {
+        if let Some(a) = self.person_assets.get(prototype) {
+            return a.clone();
+        }
+        let vfs = self.vfs.clone()?;
+        let textures = self.textures.get_or_insert_with(|| TextureCache::new(&vfs));
+        let asset = load_person(&vfs, textures, self.animations, prototype)
+            .map_err(|e| eprintln!("{e}"))
+            .ok()
+            .map(Arc::new);
+        self.person_assets
+            .insert(prototype.to_string(), asset.clone());
+        asset
+    }
+
+    fn vehicle(&mut self, prototype: &str) -> Option<Arc<VehicleAsset>> {
+        if let Some(a) = self.vehicle_assets.get(prototype) {
+            return Some(a.clone());
+        }
+        let vfs = self.vfs.clone()?;
+        let textures = self.textures.get_or_insert_with(|| TextureCache::new(&vfs));
+        let asset = Arc::new(
+            load_vehicle(&vfs, textures, prototype)
+                .map_err(|e| eprintln!("{e}"))
+                .ok()?,
+        );
+        self.vehicle_assets
+            .insert(prototype.to_string(), asset.clone());
+        Some(asset)
+    }
 }

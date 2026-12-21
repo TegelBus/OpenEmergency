@@ -25,6 +25,10 @@ pub enum Task {
 }
 
 pub struct Person {
+    /// Name scripts know it by.
+    pub name: String,
+    /// The player can select and command this person.
+    pub selectable: bool,
     pub id: u32,
     /// Personnel id from unit.xml (FIREFIGHTER, DOCTOR, …).
     pub unit: String,
@@ -87,6 +91,8 @@ impl Person {
             commands: Vec::new(),
             equipment: 0,
             busy_anim: None,
+            name: unit.to_string(),
+            selectable: true,
         };
         p.commands = commands;
         p

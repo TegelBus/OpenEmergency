@@ -359,6 +359,22 @@ fn cmd_map(path: &Path) -> Result<()> {
     for (k, n) in kinds {
         println!("    {k:<12} {n}");
     }
+    let named: Vec<&oe_formats::e4m::MapObject> = map
+        .objects
+        .iter()
+        .filter(|o| !o.name.eq_ignore_ascii_case("unnamed"))
+        .collect();
+    println!("  named objects:  {}", named.len());
+    if std::env::var_os("OE_LIST_NAMES").is_some() {
+        for o in &named {
+            println!("    {:<20} {}", o.name, o.prototype);
+        }
+        for a in map.areas.iter().filter(|a| !a.name.is_empty()) {
+            println!("    area {:<15} {}", a.name, a.class);
+        }
+    }
+    let named_areas = map.areas.iter().filter(|a| !a.name.is_empty()).count();
+    println!("  named areas:    {named_areas}");
     Ok(())
 }
 

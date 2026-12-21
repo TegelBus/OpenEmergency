@@ -56,7 +56,23 @@ pub struct WorldAsset {
     pub ground_mips: HashMap<usize, Vec<Vec<u8>>>,
     pub models: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
+    /// Map objects that are actors in the game (named vehicles, persons):
+    /// indices into `map.objects`. They are not part of `instances`.
+    pub actors: Vec<usize>,
     pub stats: WorldStats,
+}
+
+/// Is this map object an actor (a vehicle or person the game moves),
+/// rather than scenery?
+pub fn is_actor(obj: &oe_formats::e4m::MapObject) -> bool {
+    let p = obj.prototype.to_lowercase();
+    if p.contains("prototypes/persons/") {
+        return true;
+    }
+    p.contains("prototypes/vehicles/")
+        && !p.contains("wreck")
+        && !obj.name.eq_ignore_ascii_case("unnamed")
+        && !obj.name.is_empty()
 }
 
 /// Interpret a row-major 3x3 rotation from the game files.
@@ -224,9 +240,14 @@ pub fn load_world(
     let mut instances = Vec::new();
     let mut blockers = Vec::new();
     let total = map.objects.len().max(1);
+    let mut actors = Vec::new();
     for (i, obj) in map.objects.iter().enumerate() {
         if i % 64 == 0 {
             progress(0.1 + 0.75 * i as f32 / total as f32, "Loading objects");
+        }
+        if is_actor(obj) {
+            actors.push(i);
+            continue;
         }
         let t = Mat4::from_translation(Vec3::from(obj.position))
             * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
@@ -284,6 +305,7 @@ pub fn load_world(
         ground_mips,
         models: loader.models,
         instances,
+        actors,
         stats,
     })
 }

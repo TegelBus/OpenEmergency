@@ -87,6 +87,8 @@ pub struct StartupArgs {
     pub ignite: bool,
     /// (test) then fight the fire with what was ordered
     pub extinguish: bool,
+    /// (test) give this alarm command from whoever has it (mods)
+    pub alarm: Option<String>,
     /// start with the original look (no enhanced graphics)
     pub classic: bool,
 }

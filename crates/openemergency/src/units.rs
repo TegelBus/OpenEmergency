@@ -17,6 +17,10 @@ const BRAKING: f32 = 520.0;
 const MAX_STEER: f32 = 0.6;
 
 pub struct Vehicle {
+    /// Name scripts know it by (the map's name for placed vehicles).
+    pub name: String,
+    /// The player can select and command it (not civilian traffic).
+    pub selectable: bool,
     pub id: u32,
     /// Unit name from the order menu, e.g. "RTW".
     pub unit: String,
@@ -87,6 +91,8 @@ impl Vehicle {
         let commands = asset.commands.clone();
         let mut v = Vehicle {
             id,
+            name: unit.to_string(),
+            selectable: true,
             unit: unit.to_string(),
             asset,
             position,

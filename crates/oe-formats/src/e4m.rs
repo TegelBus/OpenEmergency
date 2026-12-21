@@ -47,6 +47,8 @@ pub struct Border {
 /// The polygon's z values are the surface height (used for water).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Area {
+    /// Name of the virtual object, e.g. "park" (scripts find it by name).
+    pub name: String,
     /// Terrain class as named by the game, e.g. "Deep Water", "Road".
     pub class: String,
     /// The polygon lies at the bottom of the area (e.g. the river bed).
@@ -64,10 +66,48 @@ impl Area {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapObject {
+    /// Name given in the editor ("Unnamed" when none), used by scripts.
+    pub name: String,
     pub prototype: String,
     pub position: [f32; 3],
     /// Row-major 3x3 rotation.
     pub rotation: [f32; 9],
+    /// Commands set on this object in the editor (they replace the
+    /// prototype's), e.g. the alarm commands of a mod's dispatch person.
+    pub commands: Option<Vec<String>>,
+}
+
+/// The command list stored after an object's transform: `u32 count`, then
+/// `count` times `u32 len, len ASCII bytes, 0`. It follows the idle
+/// animation name a little after the floats.
+fn commands_after(b: &[u8], pos: usize) -> Option<Vec<String>> {
+    for q in pos..(pos + 160).min(b.len().saturating_sub(4)) {
+        let count = u32::from_le_bytes(b[q..q + 4].try_into().ok()?) as usize;
+        if !(1..=100).contains(&count) {
+            continue;
+        }
+        let mut r = q + 4;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            if r + 4 > b.len() {
+                break;
+            }
+            let n = u32::from_le_bytes(b[r..r + 4].try_into().ok()?) as usize;
+            if !(1..64).contains(&n) || r + 5 + n > b.len() {
+                break;
+            }
+            let s = &b[r + 4..r + 4 + n];
+            if !s.iter().all(|c| (33..127).contains(c)) || b[r + 4 + n] != 0 {
+                break;
+            }
+            out.push(String::from_utf8_lossy(s).into_owned());
+            r += 5 + n;
+        }
+        if out.len() == count {
+            return Some(out);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +314,38 @@ fn is_rotation(m: &[f32]) -> bool {
 }
 
 /// Find object placements after the prototype table (see module docs).
+/// The name in front of an object or virtual object record: a length-
+/// prefixed UTF-16 string, its terminator, then a bounding box (6 floats).
+/// The last such string between `lo` and `pos` wins.
+fn name_before(b: &[u8], pos: usize, lo: usize) -> Option<String> {
+    let mut best = None;
+    let from = lo.max(pos.saturating_sub(220));
+    for k in from..pos.saturating_sub(4) {
+        let n = u32::from_le_bytes(b[k..k + 4].try_into().unwrap()) as usize;
+        if !(1..64).contains(&n) {
+            continue;
+        }
+        let e = k + 4 + 2 * n;
+        if e + 2 + 24 > pos {
+            continue;
+        }
+        let s = &b[k + 4..e];
+        if s.chunks(2).any(|c| c[1] != 0 || !(32..127).contains(&c[0])) {
+            continue;
+        }
+        if b[e..e + 2] != [0, 0] {
+            continue;
+        }
+        if (0..6).all(|q| {
+            let v = f32_at(b, e + 2 + 4 * q);
+            v.is_finite() && v.abs() < 1.0e6
+        }) {
+            best = Some(utf16(s));
+        }
+    }
+    best
+}
+
 fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
     let needle: Vec<u8> = "mod:"
         .encode_utf16()
@@ -281,6 +353,7 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
         .collect();
     let mut out = Vec::new();
     let mut i = start + 4;
+    let mut last_end = start;
     while i + needle.len() <= b.len() {
         // strings are not aligned, so scan byte by byte
         if b[i..i + needle.len()] != needle[..] {
@@ -295,12 +368,17 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
             if name.to_lowercase().ends_with(".e4p") {
                 let f: Vec<f32> = (0..12).map(|k| f32_at(b, end + 4 + 4 * k)).collect();
                 if f.iter().all(|v| v.is_finite() && v.abs() < 1.0e6) && is_rotation(&f[3..]) {
+                    let label =
+                        name_before(b, i - 4, last_end).unwrap_or_else(|| "Unnamed".to_string());
                     out.push(MapObject {
+                        name: label,
                         prototype: name,
                         position: [f[0], f[1], f[2]],
                         rotation: f[3..12].try_into().unwrap(),
+                        commands: commands_after(b, end + 4 + 48),
                     });
                     i = end + 4 + 48;
+                    last_end = i;
                     continue;
                 }
             }
@@ -356,7 +434,12 @@ fn find_areas(b: &[u8], start: usize) -> Vec<Area> {
                     .flatten()
                     .all(|v| v.is_finite() && v.abs() < 1.0e6)
                 {
+                    // the class string starts `class.len()` bytes before
+                    // the mark, after its u32 length
+                    let class_start = end - class.len() - 4;
                     out.push(Area {
+                        name: name_before(b, class_start, i.saturating_sub(4000))
+                            .unwrap_or_default(),
                         class,
                         points,
                         height,

@@ -19,6 +19,9 @@ use crate::actions::{Action, Push};
 use crate::persons::Person;
 use crate::units::Vehicle;
 
+/// `Vehicle::SetSpeed` value to our speed.
+const SCRIPT_SPEED: f32 = 24.0;
+
 /// How far a vehicle's water cannon reaches.
 pub const CANNON_RANGE: f32 = 1500.0;
 
@@ -441,6 +444,10 @@ fn actor_value(id: i64, _host: &mut dyn Host) -> Value {
 #[derive(Default)]
 pub struct Requests {
     pub messages: Vec<String>,
+    /// `Game::AddToGroup(object, group)`
+    pub groups: Vec<(i64, usize)>,
+    /// `Game::ShowHelpTextWindow`
+    pub help: Vec<String>,
     /// (command, caller, target, child)
     pub execute: Vec<(String, i64, i64, i64)>,
     pub select: Vec<i64>,
@@ -459,6 +466,18 @@ pub struct ScriptWorld<'a> {
     pub selected: &'a [i64],
     pub time: f32,
     pub fires: &'a mut crate::fire::Fires,
+    /// Loads person and vehicle assets for `Game::CreatePerson/Vehicle`.
+    pub spawner: &'a mut dyn Spawner,
+    pub next_id: &'a mut u32,
+}
+
+/// Map areas (virtual objects) get ids from here on.
+pub const VIRTUAL_ID_BASE: i64 = 2_000_000;
+
+/// What scripts need to make new actors.
+pub trait Spawner {
+    fn person(&mut self, prototype: &str) -> Option<std::sync::Arc<oe_assets::PersonAsset>>;
+    fn vehicle(&mut self, prototype: &str) -> Option<std::sync::Arc<oe_assets::VehicleAsset>>;
 }
 
 enum Ent {
@@ -466,6 +485,8 @@ enum Ent {
     Person(usize),
     /// A map object that can burn (houses, cars, trees…).
     Object,
+    /// A virtual object (named area of the map).
+    Virtual(usize),
     Floor,
     None,
 }
@@ -507,7 +528,79 @@ impl ScriptWorld<'_> {
         if self.fires.object(id as i64).is_some() {
             return Ent::Object;
         }
+        let v = id as i64 - VIRTUAL_ID_BASE;
+        if v >= 0 && (v as usize) < self.world.map.areas.len() {
+            return Ent::Virtual(v as usize);
+        }
         Ent::None
+    }
+
+    /// Everything that answers to `name` (case-insensitive), or starts with
+    /// it when `prefix` is set: vehicles, persons and virtual objects.
+    pub fn named(&self, name: &str, prefix: bool, areas: bool) -> Vec<Value> {
+        let name = name.to_lowercase();
+        let hit = |n: &str| {
+            let n = n.to_lowercase();
+            if prefix {
+                n.starts_with(&name)
+            } else {
+                n == name
+            }
+        };
+        let mut out = Vec::new();
+        for v in self.vehicles.iter() {
+            if hit(&v.name) {
+                out.push(Value::handle("Vehicle", v.id as i64));
+            }
+        }
+        for p in self.persons.iter() {
+            if hit(&p.name) {
+                out.push(Value::handle("Person", p.id as i64));
+            }
+        }
+        if areas {
+            for (i, a) in self.world.map.areas.iter().enumerate() {
+                if !a.name.is_empty() && hit(&a.name) {
+                    out.push(Value::handle("Actor", VIRTUAL_ID_BASE + i as i64));
+                }
+            }
+        }
+        out
+    }
+
+    fn area_center(&self, i: usize) -> Vec3 {
+        let a = &self.world.map.areas[i];
+        let n = a.points.len().max(1) as f32;
+        let sum = a.points.iter().fold(Vec3::ZERO, |s, p| s + Vec3::from(*p));
+        sum / n
+    }
+
+    fn create_person(&mut self, proto: &str, name: &str) -> Value {
+        let Some(asset) = self.spawner.person(proto) else {
+            return Value::handle("Person", -1);
+        };
+        let id = *self.next_id;
+        *self.next_id += 1;
+        let title = asset.name.clone();
+        let mut p = Person::new(id, name, &title, asset, glam::Vec2::ZERO, 0.0);
+        p.name = name.to_string();
+        p.place(&self.world.map);
+        self.persons.push(p);
+        Value::handle("Person", id as i64)
+    }
+
+    fn create_vehicle(&mut self, proto: &str, name: &str) -> Value {
+        let Some(asset) = self.spawner.vehicle(proto) else {
+            return Value::handle("Vehicle", -1);
+        };
+        let id = *self.next_id;
+        *self.next_id += 1;
+        let mut v = Vehicle::new(id, name, asset, 100.0, glam::Vec2::ZERO, 0.0);
+        v.name = name.to_string();
+        v.capacity = 6;
+        v.update_transform(&self.world.map);
+        self.vehicles.push(v);
+        Value::handle("Vehicle", id as i64)
     }
 
     /// Is this a fire department vehicle (carries extinguishers, hoses)?
@@ -542,6 +635,7 @@ impl ScriptWorld<'_> {
                 }
             }
             Ent::Floor => "ACTOR_FLOOR",
+            Ent::Virtual(_) => "ACTOR_VIRTUAL",
             Ent::None => "ACTOR_OBJECT",
         };
         self.consts.get(t).unwrap_or(0)
@@ -585,6 +679,7 @@ impl ScriptWorld<'_> {
                 Some(p.transform.w_axis.truncate())
             }
             Ent::Object => self.fires.object(id).map(|o| o.center),
+            Ent::Virtual(i) => Some(self.area_center(i)),
             Ent::Floor => Some(self.command_pos),
             Ent::None => None,
         }
@@ -690,6 +785,17 @@ fn default_result(name: &str) -> Value {
 }
 
 impl Host for ScriptWorld<'_> {
+    fn construct(&mut self, ty: &str, args: &[Value]) -> Option<Value> {
+        // ActorList list("name"): every actor with that name
+        if ty.ends_with("List") {
+            if let Some(Value::Str(n)) = args.first() {
+                let n = n.to_string();
+                return Some(Value::list(ty, self.named(&n, false, true)));
+            }
+        }
+        None
+    }
+
     fn constant(&mut self, name: &str) -> Option<Value> {
         self.consts.get(name).map(Value::Int)
     }
@@ -784,6 +890,57 @@ impl Host for ScriptWorld<'_> {
                 Value::Bool(ok)
             }
             ("Game", "ExistsExtinguishableObject") => Value::Bool(self.fires.any_burning()),
+            ("Game", "GetGameObjects")
+            | ("Game", "GetActors")
+            | ("Game", "GetVehicles")
+            | ("Game", "GetPersons")
+                if !args.is_empty() =>
+            {
+                let n = args[0].as_str();
+                let mut items = self.named(&n, false, name == "GetActors");
+                if name == "GetVehicles" {
+                    items.retain(
+                        |v| matches!(v, Value::Handle { class, .. } if &**class == "Vehicle"),
+                    );
+                }
+                if name == "GetPersons" {
+                    items.retain(
+                        |v| matches!(v, Value::Handle { class, .. } if &**class == "Person"),
+                    );
+                }
+                Value::list("GameObjectList", items)
+            }
+            ("Game", "GetGameObjectsWithPrefix") | ("Game", "GetActorsWithPrefix") => {
+                let n = args.first().map(|v| v.as_str()).unwrap_or_default();
+                Value::list(
+                    "GameObjectList",
+                    self.named(&n, true, name == "GetActorsWithPrefix"),
+                )
+            }
+            ("Game", "CreatePerson") => {
+                let proto = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let n = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                self.create_person(&proto, &n)
+            }
+            ("Game", "CreateVehicle") => {
+                let proto = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let n = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                self.create_vehicle(&proto, &n)
+            }
+            ("Game", "FindFreePosition") => Value::Bool(true),
+            ("Game", "AddToGroup") => {
+                let id = args.first().map_or(-1, |v| v.handle_id());
+                let g = args.get(1).map_or(0, |v| v.as_int()).clamp(0, 9) as usize;
+                self.requests.groups.push((id, g));
+                Value::Void
+            }
+            ("Game", "IsInTrigger") => Value::Bool(false),
+            ("Game", "ShowHelpTextWindow") | ("Mission", "ShowHelpText") => {
+                if let Some(t) = args.first() {
+                    self.requests.help.push(t.as_str());
+                }
+                Value::Void
+            }
             ("Game", "ExistsInjuredPerson") => Value::Bool(false),
             ("Game", "ExistsNormalObjectWithFlagSet") => {
                 let flag = args.first().map_or(0, |v| v.as_int());
@@ -1018,14 +1175,14 @@ impl Host for ScriptWorld<'_> {
                 let s = match ent {
                     Ent::Vehicle(i) => {
                         if name == "GetName" {
-                            self.vehicles[i].unit.clone()
+                            self.vehicles[i].name.clone()
                         } else {
                             self.vehicles[i].asset.prototype.clone()
                         }
                     }
                     Ent::Person(i) => {
                         if name == "GetName" {
-                            self.persons[i].title.clone()
+                            self.persons[i].name.clone()
                         } else {
                             self.persons[i].asset.prototype.clone()
                         }
@@ -1037,8 +1194,8 @@ impl Host for ScriptWorld<'_> {
             "HasName" => {
                 let want = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let n = match ent {
-                    Ent::Vehicle(i) => self.vehicles[i].unit.clone(),
-                    Ent::Person(i) => self.persons[i].title.clone(),
+                    Ent::Vehicle(i) => self.vehicles[i].name.clone(),
+                    Ent::Person(i) => self.persons[i].name.clone(),
                     _ => String::new(),
                 };
                 return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
@@ -1105,12 +1262,22 @@ impl ScriptWorld<'_> {
             "GetSpeed" => Value::Float(self.vehicles[i].speed as f64),
             "SetSpeed" => {
                 let s = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                // scripts give m/s-like values (14 for a run with the
+                // siren); our units are about 1/24 of that
                 if s > 0.0 {
-                    self.vehicles[i].max_speed = s;
+                    self.vehicles[i].max_speed = s * SCRIPT_SPEED;
                 }
                 Value::Void
             }
             "IsMoving" => Value::Bool(self.vehicles[i].is_moving()),
+            "SetPosition" => {
+                if let Some(p) = args.first().and_then(vec2) {
+                    let v = &mut self.vehicles[i];
+                    v.position = p;
+                    v.update_transform(&self.world.map);
+                }
+                Value::Void
+            }
             "CheckExtinguishDistance" => {
                 let t = args.first().map_or(-1, |v| v.handle_id());
                 let from = self.vehicles[i].transform.w_axis.truncate();
