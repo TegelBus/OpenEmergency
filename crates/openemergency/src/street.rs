@@ -1080,6 +1080,46 @@ impl App {
                 }
                 self.test_look = Some(spot);
             }
+            "overtake" => {
+                let Some(v) = self.vehicles.iter().find(|v| v.id == vid) else {
+                    return;
+                };
+                let (from, asset, heading) = (v.position, v.asset.clone(), v.heading);
+                let Some(world) = self.world.clone() else {
+                    return;
+                };
+                let to = from - V2::from_angle(heading) * 4000.0;
+                let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) else {
+                    return;
+                };
+                println!("sent {}", v.drive_to(&world.nav, to));
+                // somebody parked right on the route
+                let k = (v.path.len() / 2).max(1);
+                let (a, b) = (v.path[k - 1], v.path[k]);
+                let spot = a.lerp(b, 0.5);
+                let mut parked = Vehicle::new(
+                    self.next_id,
+                    "parked",
+                    asset,
+                    50.0,
+                    spot,
+                    (b - a).y.atan2((b - a).x),
+                );
+                self.next_id += 1;
+                parked.update_transform(&world.map);
+                self.vehicles.push(parked);
+                for _ in 0..6 {
+                    step(self, 5.0);
+                    if let Some(v) = self.vehicles.iter().find(|v| v.id == vid) {
+                        println!(
+                            "  {:.0} to go, speed {:.0}, {:.0} from the parked one",
+                            v.position.distance(to),
+                            v.speed,
+                            v.position.distance(spot)
+                        );
+                    }
+                }
+            }
             other => println!("unknown scenario {other}"),
         }
     }

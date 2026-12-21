@@ -2173,6 +2173,7 @@ impl App {
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
         }
+        units::overtake(&mut self.vehicles, &world.nav, dt);
         self.update_street(dt);
         self.check_hoses();
         self.update_health(dt);

@@ -73,6 +73,10 @@ pub struct Vehicle {
     pub wreck: bool,
     /// Seconds spent waiting (traffic) or cleared (wreck).
     pub waiting: f32,
+    /// Seconds held up by a vehicle in front.
+    pub held: f32,
+    /// Driving around this parked vehicle, for so many more seconds.
+    pub passing: Option<(u32, f32)>,
     pub actions: crate::actions::ActionList,
     /// Commands from the prototype, changed by scripts.
     pub commands: Vec<String>,
@@ -145,6 +149,8 @@ impl Vehicle {
             ambient: false,
             wreck: false,
             waiting: 0.0,
+            held: 0.0,
+            passing: None,
             actions: Default::default(),
             commands: Vec::new(),
             light_on: false,
@@ -366,6 +372,7 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
                 .iter()
                 // crews on a call find their way through the traffic
                 .filter(|b| b.id != a.id && (a.ambient || !b.ambient))
+                .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
                 .filter_map(|b| {
                     let gap = ahead(a, b)?;
                     // two vehicles waiting for each other: the older one goes
@@ -377,6 +384,78 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
                 .reduce(f32::min)
         })
         .collect()
+}
+
+/// Vehicles held up by one that is parked in their way drive around it; at
+/// the end of their route they just stop behind it.
+pub fn overtake(vehicles: &mut [Vehicle], nav: &NavGrid, dt: f32) {
+    for i in 0..vehicles.len() {
+        let a = &vehicles[i];
+        let held = a.is_moving() && a.speed < 5.0 && !a.wreck;
+        // ambient traffic keeps its own count
+        let held_for = if held { a.held + dt } else { 0.0 };
+        vehicles[i].held = held_for;
+        if let Some((id, left)) = vehicles[i].passing {
+            vehicles[i].passing = (left > dt).then_some((id, left - dt));
+        }
+        if held_for < if vehicles[i].ambient { 6.0 } else { 2.0 } {
+            continue;
+        }
+        let a = &vehicles[i];
+        let fwd = Vec2::from_angle(a.heading);
+        let look = a.half_length() + 350.0;
+        let Some(b) = vehicles
+            .iter()
+            .filter(|b| b.id != a.id && !b.is_moving())
+            .filter(|b| {
+                let d = b.position - a.position;
+                let along = d.dot(fwd);
+                along > 0.0
+                    && along < look + b.half_length()
+                    && d.perp_dot(fwd).abs() < (a.asset.size.y + b.asset.size.y) * 0.5 + 20.0
+            })
+            .min_by(|x, y| {
+                x.position
+                    .distance(a.position)
+                    .total_cmp(&y.position.distance(a.position))
+            })
+        else {
+            continue;
+        };
+        let reach = a.half_length() + b.half_length();
+        let end = a.path.last().copied().unwrap_or(a.position);
+        if end.distance(b.position) < reach + 150.0 {
+            vehicles[i].stop();
+            vehicles[i].held = 0.0;
+            continue;
+        }
+        let gap = (a.asset.size.y + b.asset.size.y) * 0.5 + 45.0;
+        // left first, as on the road
+        let way = [1.0f32, -1.0].into_iter().find_map(|side| {
+            let out = fwd.perp() * gap * side;
+            let p = b.position + out - fwd * b.half_length();
+            let q = b.position + out + fwd * (b.half_length() + a.half_length());
+            (nav.line_free(p, q) && nav.is_free(p)).then_some((p, q))
+        });
+        let past = b.position.dot(fwd) + reach;
+        let other = b.id;
+        let v = &mut vehicles[i];
+        v.held = 0.0;
+        if let Some((p, q)) = way {
+            // skip the corners beside the obstacle
+            while v.next + 1 < v.path.len()
+                && v.path[v.next].dot(fwd) < past
+                && v.path[v.next].distance(q) < 800.0
+            {
+                v.next += 1;
+            }
+            let rest = v.path.split_off(v.next);
+            v.path = vec![v.position, p, q];
+            v.path.extend(rest);
+            v.next = 1;
+            v.passing = Some((other, 12.0));
+        }
+    }
 }
 
 /// Where new units drive onto the map: a road cell close to the edge of the
