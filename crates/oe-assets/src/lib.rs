@@ -1,7 +1,9 @@
 //! Turns game files into data a renderer can use directly: a model's
 //! triangles grouped per surface, each with its decoded RGBA texture.
 
+pub mod nav;
 pub mod texture;
+pub mod vehicle;
 pub mod world;
 
 use std::collections::HashMap;
@@ -11,7 +13,10 @@ use oe_formats::Model;
 use oe_vfs::Vfs;
 use thiserror::Error;
 
-pub use texture::{decode_dxt1, decode_texture, Texture};
+pub use texture::{decode_dxt1, decode_texture, dxt1_mip_chain, encode_dxt1, Texture};
+pub use vehicle::{
+    load_vehicle, unit_catalog, PartKind, UnitEntry, VehicleAsset, VehicleLight, VehiclePart,
+};
 pub use world::{load_world, Instance, WorldAsset};
 
 #[derive(Debug, Error)]

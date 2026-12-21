@@ -4,6 +4,7 @@
 mod app;
 mod detect;
 mod renderer;
+mod units;
 mod viewer;
 mod world_renderer;
 
@@ -21,6 +22,8 @@ Usage: OpenEmergency [options]
   --play <map>         start a map right away: freeplay, m01, d02, ...
   --screen <name>      start on a menu screen: menu, campaign, mods, options
   --camera x,y,d,yaw,pitch   starting camera (cm, cm, cm, degrees, degrees)
+  --spawn a,b,...      (test) order these units after loading, e.g. RTW,STW
+  --sim <seconds>      (test) let this much game time pass before the first frame
   --viewer             open the developer model viewer
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
   --screenshot <file>  render one frame to a PNG and exit
@@ -61,6 +64,14 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
                     .map_err(|_| "--camera expects x,y,distance,yaw,pitch")?;
                 args.camera = Some(c);
             }
+            "--spawn" => {
+                args.spawn = value("--spawn")?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            "--sim" => args.sim_seconds = value("--sim")?.parse().map_err(|_| "bad --sim value")?,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--no-textures" => args.no_textures = true,
             "--msaa" => msaa = value("--msaa")?.parse().map_err(|_| "bad --msaa value")?,

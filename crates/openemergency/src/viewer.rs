@@ -77,6 +77,10 @@ pub struct StartupArgs {
     pub screen: Option<String>,
     /// Camera for the first frame: x, y, distance, yaw°, pitch°.
     pub camera: Option<[f32; 5]>,
+    /// (test) units to order right after the map has loaded
+    pub spawn: Vec<String>,
+    /// (test) seconds of game time to run before the first frame
+    pub sim_seconds: f32,
 }
 
 struct ScreenshotJob {

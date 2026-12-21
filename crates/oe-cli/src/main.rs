@@ -70,6 +70,18 @@ enum Command {
     },
     /// Show the tree inside a prototype (.e4p)
     Proto { prototype: PathBuf },
+    /// List the units that can be ordered in free play
+    Units {
+        #[command(flatten)]
+        game: GameArgs,
+    },
+    /// Load a vehicle prototype with all its parts and lights
+    Vehicle {
+        #[command(flatten)]
+        game: GameArgs,
+        /// Prototype path, e.g. Prototypes/Vehicles/01 Ambulance/rtw.e4p
+        prototype: String,
+    },
     /// List the script functions used by the game (and mod) scripts
     Api {
         #[command(flatten)]
@@ -95,6 +107,8 @@ fn main() -> Result<()> {
         Command::Map { map } => cmd_map(&map),
         Command::World { game, map } => cmd_world(&game, &map),
         Command::Proto { prototype } => cmd_proto(&prototype),
+        Command::Units { game } => cmd_units(&game),
+        Command::Vehicle { game, prototype } => cmd_vehicle(&game, &prototype),
     }
 }
 
@@ -333,6 +347,50 @@ fn cmd_proto(path: &Path) -> Result<()> {
     }
     println!("{}", p.path);
     show(&p.root, 0);
+    Ok(())
+}
+
+fn cmd_units(args: &GameArgs) -> Result<()> {
+    let (vfs, label) = open_vfs(args)?;
+    let units = oe_assets::unit_catalog(&vfs);
+    println!("{} units ({label})", units.len());
+    for u in &units {
+        println!(
+            "  {:<16} {:<12} {:>6} {:>5}  {}{}",
+            u.department,
+            u.name,
+            u.price.map(|p| p.to_string()).unwrap_or_default(),
+            u.speed.map(|p| p.to_string()).unwrap_or_default(),
+            u.prototype,
+            if vfs.exists(&u.prototype) {
+                ""
+            } else {
+                "  (missing)"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_vehicle(args: &GameArgs, prototype: &str) -> Result<()> {
+    let (vfs, _) = open_vfs(args)?;
+    let mut textures = oe_assets::TextureCache::new(&vfs);
+    let v = oe_assets::load_vehicle(&vfs, &mut textures, prototype).map_err(anyhow::Error::msg)?;
+    println!("{} ({})", v.name, v.prototype);
+    println!("  size {:?} center {:?}", v.size, v.center);
+    for p in &v.parts {
+        let t = p.local.w_axis;
+        println!(
+            "  {:?} {} at ({:.0}, {:.0}, {:.0})",
+            p.kind, p.model.path, t.x, t.y, t.z
+        );
+    }
+    for l in &v.lights {
+        println!(
+            "  light {:?} color {:08x} freq {:?} at {:?}",
+            l.light.kind, l.light.color, l.light.flash_frequency, l.position
+        );
+    }
     Ok(())
 }
 

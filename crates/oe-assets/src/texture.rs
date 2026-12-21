@@ -184,6 +184,86 @@ pub fn decode_dxt1(data: &[u8], width: u32, height: u32) -> Result<Texture, Stri
     ))
 }
 
+/// Encode RGBA to DXT1 (simple bounding-box encoder; good enough for mip
+/// levels). Width and height must be multiples of 4.
+pub fn encode_dxt1(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = Vec::with_capacity(w * h / 2);
+    let to565 = |c: [u8; 3]| -> u16 {
+        ((c[0] as u16 >> 3) << 11) | ((c[1] as u16 >> 2) << 5) | (c[2] as u16 >> 3)
+    };
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let mut px = [[0u8; 3]; 16];
+            for (i, p) in px.iter_mut().enumerate() {
+                let (x, y) = ((bx + i % 4).min(w - 1), (by + i / 4).min(h - 1));
+                let o = (y * w + x) * 4;
+                *p = [rgba[o], rgba[o + 1], rgba[o + 2]];
+            }
+            let mut lo = [255u8; 3];
+            let mut hi = [0u8; 3];
+            for p in &px {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            let (mut c0, mut c1) = (to565(hi), to565(lo));
+            if c0 < c1 {
+                std::mem::swap(&mut c0, &mut c1);
+            }
+            out.extend_from_slice(&c0.to_le_bytes());
+            out.extend_from_slice(&c1.to_le_bytes());
+            if c0 == c1 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let (a, b) = (rgb565(c0), rgb565(c1));
+            let pal: [[i32; 3]; 4] = [
+                [a[0] as i32, a[1] as i32, a[2] as i32],
+                [b[0] as i32, b[1] as i32, b[2] as i32],
+                [
+                    (2 * a[0] as i32 + b[0] as i32) / 3,
+                    (2 * a[1] as i32 + b[1] as i32) / 3,
+                    (2 * a[2] as i32 + b[2] as i32) / 3,
+                ],
+                [
+                    (a[0] as i32 + 2 * b[0] as i32) / 3,
+                    (a[1] as i32 + 2 * b[1] as i32) / 3,
+                    (a[2] as i32 + 2 * b[2] as i32) / 3,
+                ],
+            ];
+            let mut bits = 0u32;
+            for (i, p) in px.iter().enumerate() {
+                let best = (0..4)
+                    .min_by_key(|&k| {
+                        (0..3)
+                            .map(|c| (p[c] as i32 - pal[k][c]).pow(2))
+                            .sum::<i32>()
+                    })
+                    .unwrap();
+                bits |= (best as u32) << (2 * i);
+            }
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Full DXT1 mip chain (level 0 first, down to 4x4) for a square DXT1 image.
+pub fn dxt1_mip_chain(level0: &[u8], size: u32) -> Vec<Vec<u8>> {
+    let mut levels = vec![level0.to_vec()];
+    let Ok(mut img) = decode_dxt1(level0, size, size) else {
+        return levels;
+    };
+    while img.width > 4 {
+        let half = img.width / 2;
+        img = img.limit_size(half);
+        levels.push(encode_dxt1(&img.rgba, img.width, img.height));
+    }
+    levels
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Bc {
     Dxt1,
@@ -348,6 +428,27 @@ mod tests {
         let t = decode_dds(&d).unwrap();
         assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
         assert_eq!(&t.rgba[0..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn dxt1_roundtrip_and_mips() {
+        let mut rgba = Vec::new();
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                rgba.extend_from_slice(&[if x < 8 { 255 } else { 0 }, (y * 16) as u8, 0, 255]);
+            }
+        }
+        let enc = encode_dxt1(&rgba, 16, 16);
+        assert_eq!(enc.len(), 16 * 16 / 2);
+        let dec = decode_dxt1(&enc, 16, 16).unwrap();
+        // red half stays red-ish, other half has no red
+        assert!(dec.rgba[0] > 200);
+        assert!(dec.rgba[(15 * 4) as usize] < 50);
+        let chain = dxt1_mip_chain(&enc, 16);
+        assert_eq!(
+            chain.iter().map(|l| l.len()).collect::<Vec<_>>(),
+            vec![128, 32, 8]
+        );
     }
 
     #[test]

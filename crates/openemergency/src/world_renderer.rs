@@ -1,4 +1,6 @@
-//! Renders a loaded map: terrain with its ground texture and every object.
+//! Renders a loaded map: sky, terrain with its ground texture, every object,
+//! the player's vehicles, sun shadows, water, selection rings and the
+//! flashing emergency lights.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +44,52 @@ impl RtsCamera {
         let right = Vec3::new(-sy, cy, 0.0);
         (forward, right)
     }
+
+    /// World-space ray through a point of the screen given in normalized
+    /// device coordinates (-1..1, y up).
+    pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj(aspect).inverse();
+        let a = inv.project_point3(Vec3::new(ndc_x, ndc_y, -1.0));
+        let b = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        (a, (b - a).normalize())
+    }
+}
+
+/// A model drawn somewhere this frame (vehicles and other moving things).
+#[derive(Clone)]
+pub struct DynamicModel {
+    pub model: Arc<ModelAsset>,
+    pub transform: Mat4,
+}
+
+/// A glowing light (headlights, blue lights).
+#[derive(Clone, Copy)]
+pub struct Corona {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub size: f32,
+}
+
+/// A flat ring on the ground (selection, destination).
+#[derive(Clone, Copy)]
+pub struct Ring {
+    pub center: Vec3,
+    pub radius: f32,
+    pub color: [f32; 4],
+}
+
+/// Everything that changes from frame to frame.
+#[derive(Clone, Default)]
+pub struct FrameScene {
+    pub dynamic: Vec<DynamicModel>,
+    pub coronas: Vec<Corona>,
+    pub rings: Vec<Ring>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WorldDrawOptions {
+    pub fog: bool,
+    pub shadows: bool,
 }
 
 struct Mesh {
@@ -62,6 +110,12 @@ struct TerrainCell {
     texture: Option<glow::Texture>,
 }
 
+struct ShadowMap {
+    fbo: glow::Framebuffer,
+    depth: glow::Texture,
+    size: i32,
+}
+
 pub struct WorldRenderer {
     program: glow::Program,
     terrain: Vec<TerrainCell>,
@@ -70,14 +124,19 @@ pub struct WorldRenderer {
     water: Option<Mesh>,
     /// per model: (transform, bounding sphere) of each instance
     instances: Vec<Vec<(Mat4, Vec4)>>,
+    /// model textures, shared between surfaces and models
+    textures: HashMap<usize, glow::Texture>,
+    /// GPU copies of dynamic models, keyed by the asset's address (the Arc
+    /// is kept so the address stays unique)
+    dynamic: HashMap<usize, (Arc<ModelAsset>, Vec<GpuSurface>)>,
+    /// per-frame quads (sky, rings, coronas)
+    scratch: Option<Mesh>,
+    shadow: Option<ShadowMap>,
+    shadow_tried: bool,
+    anisotropy: Option<f32>,
     pending: Option<Arc<WorldAsset>>,
     pub ready: bool,
     pub drawn_last_frame: usize,
-}
-
-#[derive(Clone, Copy)]
-pub struct WorldDrawOptions {
-    pub fog: bool,
 }
 
 const VERTEX: &str = r#"
@@ -118,22 +177,75 @@ IN vec3 v_normal;
 IN vec2 v_uv;
 IN vec3 v_world;
 uniform sampler2D u_tex;
-uniform int u_use_tex;      // 0 = grey, 1 = texture, 2 = u_color (water)
+uniform sampler2D u_shadow;
+uniform int u_pass;         // 0 = colour, 1 = shadow depth
+// 0 = grey, 1 = texture, 2 = water, 3 = corona, 4 = ring, 5 = sky
+// (for 3-5 the colour comes in through the normal)
+uniform int u_use_tex;
 uniform int u_alpha_test;
+uniform int u_shadow_on;
+uniform float u_spec;
 uniform vec4 u_color;
 uniform vec3 u_eye;
 uniform vec3 u_sun;
+uniform vec3 u_sun_color;
 uniform vec3 u_fog_color;
 uniform float u_fog_start;
 uniform float u_fog_end;
+uniform mat4 u_light_vp;
+uniform float u_texel;
+
+float sun_visible(vec3 w, float ndl) {
+  if (u_shadow_on == 0) return 1.0;
+  vec4 lp = u_light_vp * vec4(w, 1.0);
+  vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
+  if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
+  float bias = 0.0008 + 0.0025 * (1.0 - ndl);
+  float lit = 0.0;
+  for (int i = -1; i <= 1; i++) {
+    for (int j = -1; j <= 1; j++) {
+      float d = texture2D(u_shadow, p.xy + vec2(float(i), float(j)) * u_texel).r;
+      lit += (p.z - bias > d) ? 0.0 : 1.0;
+    }
+  }
+  // fade out towards the edge of the shadow map
+  vec2 e = abs(p.xy - 0.5) * 2.0;
+  float edge = smoothstep(0.85, 1.0, max(e.x, e.y));
+  return mix(lit / 9.0, 1.0, edge);
+}
+
 void main() {
+  if (u_pass == 1) {
+    if (u_use_tex == 1 && u_alpha_test == 1 && texture2D(u_tex, v_uv).a < 0.5) discard;
+    gl_FragColor = vec4(1.0);
+    return;
+  }
+  if (u_use_tex == 5) {
+    float t = clamp(v_uv.x, 0.0, 1.0);
+    gl_FragColor = vec4(mix(u_fog_color, vec3(0.33, 0.53, 0.84), pow(t, 0.55)), 1.0);
+    return;
+  }
+  if (u_use_tex == 3) {
+    float r = length(v_uv * 2.0 - 1.0);
+    float a = exp(-r * r * 6.0) * 0.85 + exp(-r * r * 45.0);
+    gl_FragColor = vec4(v_normal * a, 1.0);
+    return;
+  }
+  if (u_use_tex == 4) {
+    float r = length(v_uv * 2.0 - 1.0);
+    float a = smoothstep(0.74, 0.82, r) * (1.0 - smoothstep(0.93, 1.0, r));
+    gl_FragColor = vec4(v_normal, a * u_color.a);
+    return;
+  }
   float d = distance(v_world, u_eye);
   float f = clamp((d - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);
   if (u_use_tex == 2) {
     // water: darker straight down, brighter (sky reflection) at grazing angles
     vec3 view = normalize(u_eye - v_world);
     float fresnel = pow(1.0 - max(view.z, 0.0), 3.0);
-    vec3 w = mix(u_color.rgb, vec3(0.62, 0.72, 0.80), fresnel * 0.7);
+    vec3 h = normalize(view + u_sun);
+    float glint = pow(max(h.z, 0.0), 120.0) * sun_visible(v_world, 1.0);
+    vec3 w = mix(u_color.rgb, vec3(0.60, 0.72, 0.84), fresnel * 0.7) + u_sun_color * glint * 0.8;
     gl_FragColor = vec4(mix(w, u_fog_color, f * f), mix(u_color.a, 1.0, fresnel * 0.5));
     return;
   }
@@ -141,12 +253,21 @@ void main() {
   if (u_alpha_test == 1 && base.a < 0.5) discard;
   vec3 n = normalize(v_normal);
   if (!gl_FrontFacing) n = -n;
-  float sun = max(dot(n, u_sun), 0.0);
-  float sky = 0.55 + 0.45 * n.z;
-  vec3 color = base.rgb * (0.38 * sky + 0.72 * sun);
+  float ndl = max(dot(n, u_sun), 0.0);
+  float sun = sun_visible(v_world, ndl);
+  vec3 ambient = mix(vec3(0.30, 0.28, 0.26), vec3(0.40, 0.46, 0.56), n.z * 0.5 + 0.5);
+  vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun);
+  if (u_spec > 0.0) {
+    vec3 h = normalize(normalize(u_eye - v_world) + u_sun);
+    color += u_sun_color * pow(max(dot(n, h), 0.0), 48.0) * u_spec * sun;
+  }
   gl_FragColor = vec4(mix(color, u_fog_color, f * f), 1.0);
 }
 "#;
+
+const SUN: Vec3 = Vec3::new(0.42, -0.38, 0.82);
+const SUN_COLOR: Vec3 = Vec3::new(0.80, 0.74, 0.62);
+const HORIZON: Vec3 = Vec3::new(0.74, 0.81, 0.89);
 
 unsafe fn compile(gl: &glow::Context) -> Result<glow::Program, String> {
     let version = ShaderVersion::get(gl);
@@ -227,13 +348,38 @@ unsafe fn upload_mesh(gl: &glow::Context, vertices: &[[f32; 8]], indices: &[u32]
     })
 }
 
+/// Replace the contents of a scratch mesh (or create it).
+unsafe fn update_mesh(
+    gl: &glow::Context,
+    mesh: &mut Option<Mesh>,
+    vertices: &[[f32; 8]],
+    indices: &[u32],
+) -> Option<i32> {
+    if mesh.is_none() {
+        *mesh = upload_mesh(gl, vertices, indices);
+        return mesh.as_ref().map(|m| m.count);
+    }
+    let m = mesh.as_mut()?;
+    gl.bind_vertex_array(Some(m.vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(m.vbo));
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(vertices), glow::STREAM_DRAW);
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(m.ebo));
+    gl.buffer_data_u8_slice(
+        glow::ELEMENT_ARRAY_BUFFER,
+        as_bytes(indices),
+        glow::STREAM_DRAW,
+    );
+    m.count = indices.len() as i32;
+    Some(m.count)
+}
+
 unsafe fn delete_mesh(gl: &glow::Context, m: &Mesh) {
     gl.delete_vertex_array(m.vao);
     gl.delete_buffer(m.vbo);
     gl.delete_buffer(m.ebo);
 }
 
-unsafe fn set_sampling(gl: &glow::Context, mipmaps: bool, wrap: u32) {
+unsafe fn set_sampling(gl: &glow::Context, mipmaps: bool, wrap: u32, anisotropy: Option<f32>) {
     let min = if mipmaps {
         glow::LINEAR_MIPMAP_LINEAR
     } else {
@@ -247,9 +393,17 @@ unsafe fn set_sampling(gl: &glow::Context, mipmaps: bool, wrap: u32) {
     );
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
+    if let (true, Some(a)) = (mipmaps, anisotropy) {
+        gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, a);
+    }
 }
 
-unsafe fn upload_rgba(gl: &glow::Context, tex: &Texture, wrap: u32) -> Option<glow::Texture> {
+unsafe fn upload_rgba(
+    gl: &glow::Context,
+    tex: &Texture,
+    wrap: u32,
+    anisotropy: Option<f32>,
+) -> Option<glow::Texture> {
     let t = gl.create_texture().ok()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -265,40 +419,56 @@ unsafe fn upload_rgba(gl: &glow::Context, tex: &Texture, wrap: u32) -> Option<gl
         glow::PixelUnpackData::Slice(Some(&tex.rgba)),
     );
     gl.generate_mipmap(glow::TEXTURE_2D);
-    set_sampling(gl, true, wrap);
+    set_sampling(gl, true, wrap, anisotropy);
     Some(t)
 }
 
-/// Ground tiles are DXT1. Upload them compressed when the driver supports
-/// S3TC (practically every desktop GPU), otherwise decode them.
+/// Ground tiles are DXT1. Upload them compressed, with their mip levels,
+/// when the driver supports S3TC (practically every desktop GPU),
+/// otherwise decode them.
 unsafe fn upload_ground_tile(
     gl: &glow::Context,
+    world: &WorldAsset,
     ground: &GroundTexture,
     tile: usize,
     s3tc: bool,
+    anisotropy: Option<f32>,
 ) -> Option<glow::Texture> {
-    let size = TILE_PIXELS as u32;
+    let size = TILE_PIXELS as i32;
     if s3tc {
         let t = gl.create_texture().ok()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(t));
-        gl.compressed_tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::COMPRESSED_RGB_S3TC_DXT1_EXT as i32,
-            size as i32,
-            size as i32,
-            0,
-            ground.tile(tile).len() as i32,
-            ground.tile(tile),
-        );
+        let single = [ground.tile(tile).to_vec()];
+        let levels: &[Vec<u8>] = world.ground_mips.get(&tile).map_or(&single[..], |l| &l[..]);
+        for (i, data) in levels.iter().enumerate() {
+            let s = (size >> i).max(4);
+            gl.compressed_tex_image_2d(
+                glow::TEXTURE_2D,
+                i as i32,
+                glow::COMPRESSED_RGB_S3TC_DXT1_EXT as i32,
+                s,
+                s,
+                0,
+                data.len() as i32,
+                data,
+            );
+        }
         if gl.get_error() == glow::NO_ERROR {
-            set_sampling(gl, false, glow::CLAMP_TO_EDGE);
+            let mips = levels.len() > 1;
+            if mips {
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAX_LEVEL,
+                    levels.len() as i32 - 1,
+                );
+            }
+            set_sampling(gl, mips, glow::CLAMP_TO_EDGE, anisotropy);
             return Some(t);
         }
         gl.delete_texture(t);
     }
-    let decoded = decode_dxt1(ground.tile(tile), size, size).ok()?;
-    upload_rgba(gl, &decoded, glow::CLAMP_TO_EDGE)
+    let decoded = decode_dxt1(ground.tile(tile), size as u32, size as u32).ok()?;
+    upload_rgba(gl, &decoded, glow::CLAMP_TO_EDGE, anisotropy)
 }
 
 /// Terrain mesh for one cell of the 16x16 world grid.
@@ -366,8 +536,81 @@ fn sphere_visible(planes: &[Vec4; 6], s: Vec4) -> bool {
         .all(|p| p.truncate().dot(s.truncate()) + p.w >= -s.w)
 }
 
+fn quad(
+    out: &mut (Vec<[f32; 8]>, Vec<u32>),
+    corners: [Vec3; 4],
+    color: [f32; 3],
+    uvs: [[f32; 2]; 4],
+) {
+    let base = out.0.len() as u32;
+    for (c, uv) in corners.iter().zip(uvs) {
+        out.0
+            .push([c.x, c.y, c.z, color[0], color[1], color[2], uv[0], uv[1]]);
+    }
+    out.1
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+const UV_QUAD: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+unsafe fn create_shadow_map(gl: &glow::Context, size: i32) -> Option<ShadowMap> {
+    let depth = gl.create_texture().ok()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(depth));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::DEPTH_COMPONENT24 as i32,
+        size,
+        size,
+        0,
+        glow::DEPTH_COMPONENT,
+        glow::UNSIGNED_INT,
+        glow::PixelUnpackData::Slice(None),
+    );
+    for (p, v) in [
+        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+    }
+    let previous = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+    let fbo = gl.create_framebuffer().ok()?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::DEPTH_ATTACHMENT,
+        glow::TEXTURE_2D,
+        Some(depth),
+        0,
+    );
+    gl.draw_buffers(&[glow::NONE]);
+    gl.read_buffer(glow::NONE);
+    let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, previous);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    if ok && gl.get_error() == glow::NO_ERROR {
+        Some(ShadowMap { fbo, depth, size })
+    } else {
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(depth);
+        None
+    }
+}
+
 impl WorldRenderer {
     pub fn new(gl: &glow::Context) -> Result<WorldRenderer, String> {
+        let anisotropy = unsafe {
+            gl.supported_extensions()
+                .iter()
+                .any(|e| e.contains("texture_filter_anisotropic"))
+                .then(|| {
+                    gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT)
+                        .min(8.0)
+                })
+                .filter(|a| *a > 1.0)
+        };
         Ok(WorldRenderer {
             program: unsafe { compile(gl)? },
             terrain: Vec::new(),
@@ -375,6 +618,12 @@ impl WorldRenderer {
             models: Vec::new(),
             water: None,
             instances: Vec::new(),
+            textures: HashMap::new(),
+            dynamic: HashMap::new(),
+            scratch: None,
+            shadow: None,
+            shadow_tried: false,
+            anisotropy,
             pending: None,
             ready: false,
             drawn_last_frame: 0,
@@ -396,10 +645,15 @@ impl WorldRenderer {
         for m in self.models.drain(..) {
             for s in m {
                 delete_mesh(gl, &s.mesh);
-                if let Some(t) = s.texture {
-                    gl.delete_texture(t);
-                }
             }
+        }
+        for (_, (_, surfaces)) in self.dynamic.drain() {
+            for s in surfaces {
+                delete_mesh(gl, &s.mesh);
+            }
+        }
+        for (_, t) in self.textures.drain() {
+            gl.delete_texture(t);
         }
         self.instances.clear();
         if let Some(w) = self.water.take() {
@@ -432,7 +686,7 @@ impl WorldRenderer {
                     if let Some(t) = tile_textures.get(&tile) {
                         return Some(*t);
                     }
-                    let t = upload_ground_tile(gl, g, tile, s3tc)?;
+                    let t = upload_ground_tile(gl, world, g, tile, s3tc, self.anisotropy)?;
                     tile_textures.insert(tile, t);
                     Some(t)
                 });
@@ -441,11 +695,9 @@ impl WorldRenderer {
         }
         self.terrain_textures = tile_textures.into_values().collect();
 
-        // Models (textures shared between models are uploaded once).
-        let mut tex_cache: HashMap<*const Texture, glow::Texture> = HashMap::new();
         for asset in &world.models {
-            self.models
-                .push(Self::upload_model(gl, asset, &mut tex_cache));
+            let surfaces = self.upload_model(gl, asset);
+            self.models.push(surfaces);
         }
         if !world.water.1.is_empty() {
             self.water = upload_mesh(gl, &world.water.0, &world.water.1);
@@ -459,23 +711,19 @@ impl WorldRenderer {
         }
     }
 
-    unsafe fn upload_model(
-        gl: &glow::Context,
-        asset: &ModelAsset,
-        cache: &mut HashMap<*const Texture, glow::Texture>,
-    ) -> Vec<GpuSurface> {
+    unsafe fn upload_model(&mut self, gl: &glow::Context, asset: &ModelAsset) -> Vec<GpuSurface> {
         let mut out = Vec::new();
         for s in &asset.surfaces {
             let Some(mesh) = upload_mesh(gl, &s.vertices, &s.indices) else {
                 continue;
             };
             let texture = s.texture.as_ref().and_then(|t| {
-                let key = Arc::as_ptr(t);
-                if let Some(gt) = cache.get(&key) {
+                let key = Arc::as_ptr(t) as usize;
+                if let Some(gt) = self.textures.get(&key) {
                     return Some(*gt);
                 }
-                let gt = upload_rgba(gl, t, glow::REPEAT)?;
-                cache.insert(key, gt);
+                let gt = upload_rgba(gl, t, glow::REPEAT, self.anisotropy)?;
+                self.textures.insert(key, gt);
                 Some(gt)
             });
             out.push(GpuSurface {
@@ -487,38 +735,197 @@ impl WorldRenderer {
         out
     }
 
+    unsafe fn ensure_dynamic(&mut self, gl: &glow::Context, scene: &FrameScene) {
+        for d in &scene.dynamic {
+            let key = Arc::as_ptr(&d.model) as usize;
+            if !self.dynamic.contains_key(&key) {
+                let surfaces = self.upload_model(gl, &d.model);
+                self.dynamic.insert(key, (d.model.clone(), surfaces));
+            }
+        }
+    }
+
+    /// Draw every object (static and dynamic) inside the frustum `planes`.
+    unsafe fn draw_objects(
+        &self,
+        gl: &glow::Context,
+        planes: &[Vec4; 6],
+        scene: &FrameScene,
+        shadow_pass: bool,
+    ) -> usize {
+        let loc = |name: &str| gl.get_uniform_location(self.program, name);
+        let (u_model, u_use_tex, u_alpha, u_spec) = (
+            loc("u_model"),
+            loc("u_use_tex"),
+            loc("u_alpha_test"),
+            loc("u_spec"),
+        );
+        let bind = |s: &GpuSurface| {
+            gl.uniform_1_i32(u_use_tex.as_ref(), s.texture.is_some() as i32);
+            gl.uniform_1_i32(u_alpha.as_ref(), (s.texture.is_some() && s.alpha) as i32);
+            gl.bind_texture(glow::TEXTURE_2D, s.texture);
+            gl.bind_vertex_array(Some(s.mesh.vao));
+        };
+        let mut drawn = 0;
+        gl.uniform_1_f32(u_spec.as_ref(), 0.0);
+        for (surfaces, instances) in self.models.iter().zip(&self.instances) {
+            let visible: Vec<&Mat4> = instances
+                .iter()
+                .filter(|(_, s)| sphere_visible(planes, *s))
+                .map(|(m, _)| m)
+                .collect();
+            if visible.is_empty() {
+                continue;
+            }
+            drawn += visible.len();
+            for s in surfaces {
+                if shadow_pass && s.alpha && s.texture.is_none() {
+                    continue;
+                }
+                bind(s);
+                for m in &visible {
+                    gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &m.to_cols_array());
+                    gl.draw_elements(glow::TRIANGLES, s.mesh.count, glow::UNSIGNED_INT, 0);
+                }
+            }
+        }
+        gl.uniform_1_f32(u_spec.as_ref(), 0.35);
+        for d in &scene.dynamic {
+            let c = d.transform.transform_point3(Vec3::from(d.model.center()));
+            let r = d.model.radius() * d.transform.x_axis.truncate().length();
+            if !sphere_visible(planes, c.extend(r)) {
+                continue;
+            }
+            let Some((_, surfaces)) = self.dynamic.get(&(Arc::as_ptr(&d.model) as usize)) else {
+                continue;
+            };
+            drawn += 1;
+            gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &d.transform.to_cols_array());
+            for s in surfaces {
+                bind(s);
+                gl.draw_elements(glow::TRIANGLES, s.mesh.count, glow::UNSIGNED_INT, 0);
+            }
+        }
+        gl.uniform_1_f32(u_spec.as_ref(), 0.0);
+        drawn
+    }
+
+    fn light_view_proj(camera: &RtsCamera) -> (Mat4, f32) {
+        let half = (camera.distance * 1.15).clamp(1500.0, 9000.0);
+        let sun = SUN.normalize();
+        let view = Mat4::look_at_rh(camera.target + sun * 30000.0, camera.target, Vec3::Z);
+        // snap to whole shadow-map texels so shadows don't shimmer while
+        // the camera moves
+        let texel = 2.0 * half / 2048.0;
+        let o = view.transform_point3(camera.target);
+        let snap = Vec3::new(
+            (o.x / texel).round() * texel - o.x,
+            (o.y / texel).round() * texel - o.y,
+            0.0,
+        );
+        let view = Mat4::from_translation(snap) * view;
+        let proj = Mat4::orthographic_rh_gl(-half, half, -half, half, 20000.0, 42000.0);
+        (proj * view, half)
+    }
+
     pub fn paint(
         &mut self,
         gl: &glow::Context,
         camera: &RtsCamera,
         aspect: f32,
         opts: WorldDrawOptions,
+        scene: &FrameScene,
     ) {
         unsafe {
             if let Some(world) = self.pending.take() {
                 self.upload(gl, &world);
                 self.ready = true;
             }
-            let fog = Vec3::new(0.70, 0.78, 0.86);
-            gl.clear_color(fog.x, fog.y, fog.z, 1.0);
-            gl.clear_depth_f32(1.0);
-            gl.depth_mask(true);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LEQUAL);
+            self.ensure_dynamic(gl, scene);
+            if opts.shadows && !self.shadow_tried {
+                self.shadow_tried = true;
+                self.shadow = create_shadow_map(gl, 2048);
+            }
+
+            gl.use_program(Some(self.program));
+            let loc = |name: &str| gl.get_uniform_location(self.program, name);
+            let (u_model, u_use_tex, u_alpha, u_vp, u_pass) = (
+                loc("u_model"),
+                loc("u_use_tex"),
+                loc("u_alpha_test"),
+                loc("u_vp"),
+                loc("u_pass"),
+            );
+            gl.uniform_1_i32(loc("u_tex").as_ref(), 0);
+            gl.uniform_1_i32(loc("u_shadow").as_ref(), 1);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LEQUAL);
+            gl.depth_mask(true);
+
+            // ---- shadow map ------------------------------------------------
+            let (light_vp, _) = Self::light_view_proj(camera);
+            let shadows = opts.shadows && self.shadow.is_some();
+            if let Some(sm) = self.shadow.as_ref().filter(|_| opts.shadows) {
+                let mut viewport = [0i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+                let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+                let previous = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(sm.fbo));
+                gl.disable(glow::SCISSOR_TEST);
+                gl.viewport(0, 0, sm.size, sm.size);
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::DEPTH_BUFFER_BIT);
+                gl.color_mask(false, false, false, false);
+                gl.uniform_1_i32(u_pass.as_ref(), 1);
+                gl.uniform_matrix_4_f32_slice(u_vp.as_ref(), false, &light_vp.to_cols_array());
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.5, 2.0);
+                self.draw_objects(gl, &frustum_planes(&light_vp), scene, true);
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+                gl.color_mask(true, true, true, true);
+                gl.uniform_1_i32(u_pass.as_ref(), 0);
+
+                gl.bind_framebuffer(glow::FRAMEBUFFER, previous);
+                gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+                if scissor {
+                    gl.enable(glow::SCISSOR_TEST);
+                }
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(sm.depth));
+                gl.active_texture(glow::TEXTURE0);
+            }
+
+            // ---- main view -------------------------------------------------
+            let fog = HORIZON;
+            gl.clear_color(fog.x, fog.y, fog.z, 1.0);
+            gl.clear_depth_f32(1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 
             let vp = camera.view_proj(aspect);
             let eye = camera.eye();
-            gl.use_program(Some(self.program));
-            let loc = |name: &str| gl.get_uniform_location(self.program, name);
-            let (u_model, u_use_tex, u_alpha) =
-                (loc("u_model"), loc("u_use_tex"), loc("u_alpha_test"));
-            gl.uniform_matrix_4_f32_slice(loc("u_vp").as_ref(), false, &vp.to_cols_array());
+            let sun = SUN.normalize();
+            gl.uniform_1_i32(u_pass.as_ref(), 0);
+            gl.uniform_1_i32(loc("u_shadow_on").as_ref(), shadows as i32);
+            gl.uniform_matrix_4_f32_slice(
+                loc("u_light_vp").as_ref(),
+                false,
+                &light_vp.to_cols_array(),
+            );
+            gl.uniform_1_f32(loc("u_texel").as_ref(), 1.0 / 2048.0);
             gl.uniform_3_f32(loc("u_eye").as_ref(), eye.x, eye.y, eye.z);
-            let sun = Vec3::new(0.45, -0.35, 0.82).normalize();
             gl.uniform_3_f32(loc("u_sun").as_ref(), sun.x, sun.y, sun.z);
+            gl.uniform_3_f32(
+                loc("u_sun_color").as_ref(),
+                SUN_COLOR.x,
+                SUN_COLOR.y,
+                SUN_COLOR.z,
+            );
             gl.uniform_3_f32(loc("u_fog_color").as_ref(), fog.x, fog.y, fog.z);
             let fog_end = if opts.fog {
                 camera.distance * 2.2 + 18000.0
@@ -527,8 +934,44 @@ impl WorldRenderer {
             };
             gl.uniform_1_f32(loc("u_fog_start").as_ref(), fog_end * 0.45);
             gl.uniform_1_f32(loc("u_fog_end").as_ref(), fog_end);
-            gl.uniform_1_i32(loc("u_tex").as_ref(), 0);
+            gl.uniform_1_f32(loc("u_spec").as_ref(), 0.0);
             gl.active_texture(glow::TEXTURE0);
+
+            // sky: a screen-filling quad, coloured by how far above the
+            // horizon each corner looks
+            {
+                let mut sky = (Vec::new(), Vec::new());
+                let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+                let base = 0u32;
+                for (x, y) in corners {
+                    let (_, dir) = camera.ray(x, y, aspect);
+                    sky.0
+                        .push([x, y, 0.0, 0.0, 0.0, 0.0, dir.z.max(0.0) * 2.5, 0.0]);
+                }
+                sky.1
+                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                if let Some(count) = update_mesh(gl, &mut self.scratch, &sky.0, &sky.1) {
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.depth_mask(false);
+                    gl.uniform_matrix_4_f32_slice(
+                        u_vp.as_ref(),
+                        false,
+                        &Mat4::IDENTITY.to_cols_array(),
+                    );
+                    gl.uniform_matrix_4_f32_slice(
+                        u_model.as_ref(),
+                        false,
+                        &Mat4::IDENTITY.to_cols_array(),
+                    );
+                    gl.uniform_1_i32(u_use_tex.as_ref(), 5);
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+                    gl.enable(glow::DEPTH_TEST);
+                    gl.depth_mask(true);
+                }
+            }
+
+            gl.uniform_matrix_4_f32_slice(u_vp.as_ref(), false, &vp.to_cols_array());
 
             // terrain
             gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &Mat4::IDENTITY.to_cols_array());
@@ -540,51 +983,79 @@ impl WorldRenderer {
                 gl.draw_elements(glow::TRIANGLES, c.mesh.count, glow::UNSIGNED_INT, 0);
             }
 
-            // objects
-            let planes = frustum_planes(&vp);
-            let mut drawn = 0;
-            for (surfaces, instances) in self.models.iter().zip(&self.instances) {
-                let visible: Vec<&Mat4> = instances
-                    .iter()
-                    .filter(|(_, s)| sphere_visible(&planes, *s))
-                    .map(|(m, _)| m)
-                    .collect();
-                if visible.is_empty() {
-                    continue;
-                }
-                drawn += visible.len();
-                for s in surfaces {
-                    gl.uniform_1_i32(u_use_tex.as_ref(), s.texture.is_some() as i32);
-                    gl.uniform_1_i32(u_alpha.as_ref(), (s.texture.is_some() && s.alpha) as i32);
-                    gl.bind_texture(glow::TEXTURE_2D, s.texture);
-                    gl.bind_vertex_array(Some(s.mesh.vao));
-                    for m in &visible {
-                        gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &m.to_cols_array());
-                        gl.draw_elements(glow::TRIANGLES, s.mesh.count, glow::UNSIGNED_INT, 0);
-                    }
-                }
-            }
-            self.drawn_last_frame = drawn;
+            // objects and vehicles
+            self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
 
-            // water last, blended over everything below it
+            // water, blended over everything below it
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &Mat4::IDENTITY.to_cols_array());
             if let Some(w) = &self.water {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                gl.depth_mask(false);
-                gl.uniform_matrix_4_f32_slice(
-                    u_model.as_ref(),
-                    false,
-                    &Mat4::IDENTITY.to_cols_array(),
-                );
                 gl.uniform_1_i32(u_use_tex.as_ref(), 2);
-                gl.uniform_4_f32(loc("u_color").as_ref(), 0.16, 0.30, 0.34, 0.82);
+                gl.uniform_4_f32(loc("u_color").as_ref(), 0.15, 0.28, 0.33, 0.84);
                 gl.bind_vertex_array(Some(w.vao));
                 gl.draw_elements(glow::TRIANGLES, w.count, glow::UNSIGNED_INT, 0);
-                gl.depth_mask(true);
-                gl.disable(glow::BLEND);
             }
 
+            // selection rings, lying on the ground
+            if !scene.rings.is_empty() {
+                let mut q = (Vec::new(), Vec::new());
+                for r in &scene.rings {
+                    let c = r.center + Vec3::Z * 6.0;
+                    let (dx, dy) = (Vec3::X * r.radius, Vec3::Y * r.radius);
+                    let col = [r.color[0], r.color[1], r.color[2]];
+                    quad(
+                        &mut q,
+                        [c - dx - dy, c + dx - dy, c + dx + dy, c - dx + dy],
+                        col,
+                        UV_QUAD,
+                    );
+                }
+                if update_mesh(gl, &mut self.scratch, &q.0, &q.1).is_some() {
+                    gl.uniform_1_i32(u_use_tex.as_ref(), 4);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    for (i, r) in scene.rings.iter().enumerate() {
+                        gl.uniform_4_f32(loc("u_color").as_ref(), 1.0, 1.0, 1.0, r.color[3]);
+                        gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, i as i32 * 24);
+                    }
+                    gl.enable(glow::DEPTH_TEST);
+                }
+            }
+
+            // glowing lights: camera-facing quads, added on top
+            if !scene.coronas.is_empty() {
+                let view = Mat4::look_at_rh(eye, camera.target, Vec3::Z);
+                let right = view.row(0).truncate();
+                let up = view.row(1).truncate();
+                let mut q = (Vec::new(), Vec::new());
+                for c in &scene.coronas {
+                    // pull the glow a little towards the camera so the lamp
+                    // housing doesn't hide it
+                    let p = c.position + (eye - c.position).normalize() * c.size * 0.6;
+                    let (r, u) = (right * c.size, up * c.size);
+                    quad(
+                        &mut q,
+                        [p - r - u, p + r - u, p + r + u, p - r + u],
+                        c.color,
+                        UV_QUAD,
+                    );
+                }
+                if let Some(count) = update_mesh(gl, &mut self.scratch, &q.0, &q.1) {
+                    gl.blend_func(glow::ONE, glow::ONE);
+                    gl.uniform_1_i32(u_use_tex.as_ref(), 3);
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+                }
+            }
+
+            gl.depth_mask(true);
+            gl.disable(glow::BLEND);
             gl.bind_vertex_array(None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
             gl.disable(glow::DEPTH_TEST);
@@ -594,6 +1065,13 @@ impl WorldRenderer {
     pub fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
             self.clear(gl);
+            if let Some(m) = self.scratch.take() {
+                delete_mesh(gl, &m);
+            }
+            if let Some(s) = self.shadow.take() {
+                gl.delete_framebuffer(s.fbo);
+                gl.delete_texture(s.depth);
+            }
             gl.delete_program(self.program);
         }
     }

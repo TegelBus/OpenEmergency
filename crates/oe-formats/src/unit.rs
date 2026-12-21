@@ -1,0 +1,98 @@
+//! Unit definitions: `Units/<Vehicles|Personnel|Equipment>/<Department>/<NNNName>/unit.xml`.
+//!
+//! ```xml
+//! <unit id="ITW">
+//!   <campaign> <missions value="…"> <prototype name="mod:…e4p"/> <price value="6000"/> … </missions> </campaign>
+//!   <freeplay> <missions value="…"> <prototype …/> <price …/> <speed value="80"/> <count value="0"/> … </missions> </freeplay>
+//! </unit>
+//! ```
+//!
+//! The folder name starts with a number that orders the units in the menu.
+
+use crate::modinfo::decode_text;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UnitParams {
+    pub prototype: String,
+    pub price: Option<i32>,
+    /// Top speed as written in the file (km/h-like units).
+    pub speed: Option<f32>,
+    /// How many are available in free play (`None` = not limited/not given).
+    pub count: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UnitDef {
+    pub id: String,
+    pub campaign: Option<UnitParams>,
+    pub freeplay: Option<UnitParams>,
+}
+
+fn attr_in(block: &str, tag: &str, attr: &str) -> Option<String> {
+    let start = block.find(&format!("<{tag} "))?;
+    let rest = &block[start..];
+    let end = rest.find('>')?;
+    let tag_text = &rest[..end];
+    let key = format!("{attr}=\"");
+    let a = tag_text.find(&key)? + key.len();
+    let b = tag_text[a..].find('"')? + a;
+    Some(tag_text[a..b].to_string())
+}
+
+fn section(text: &str, name: &str) -> Option<UnitParams> {
+    let start = text.find(&format!("<{name}>"))?;
+    let end = text[start..]
+        .find(&format!("</{name}>"))
+        .map_or(text.len(), |e| e + start);
+    let block = &text[start..end];
+    // personnel lists contain nested <unit> tags; only look before them
+    let block = block.split("<personnel").next().unwrap_or(block);
+    Some(UnitParams {
+        prototype: attr_in(block, "prototype", "name")?,
+        price: attr_in(block, "price", "value").and_then(|v| v.trim().parse().ok()),
+        speed: attr_in(block, "speed", "value").and_then(|v| v.trim().parse().ok()),
+        count: attr_in(block, "count", "value").and_then(|v| v.trim().parse().ok()),
+    })
+}
+
+impl UnitDef {
+    pub fn parse(data: &[u8]) -> Option<UnitDef> {
+        let text = decode_text(data);
+        Some(UnitDef {
+            id: attr_in(&text, "unit", "id").unwrap_or_default(),
+            campaign: section(&text, "campaign"),
+            freeplay: section(&text, "freeplay"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_unit() {
+        let xml = r#"<unit id="ITW">
+	<campaign><missions value="1 2">
+		<prototype name="mod:Prototypes/Vehicles/Ambulance/itw.e4p" />
+		<price value="6000" /><speed value="80" />
+	</missions></campaign>
+	<freeplay><missions value="1">
+		<prototype name="mod:Prototypes/Vehicles/Ambulance/itw2.e4p" />
+		<price value="500" /><speed value="120" /><count value="6" />
+		<personnel><unit id="DOCTOR"><defaultcount value="1" /></unit></personnel>
+	</missions></freeplay>
+</unit>"#;
+        let mut data = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            data.extend_from_slice(&u.to_le_bytes());
+        }
+        let u = UnitDef::parse(&data).unwrap();
+        assert_eq!(u.id, "ITW");
+        assert_eq!(u.campaign.as_ref().unwrap().price, Some(6000));
+        let f = u.freeplay.unwrap();
+        assert_eq!(f.prototype, "mod:Prototypes/Vehicles/Ambulance/itw2.e4p");
+        assert_eq!(f.speed, Some(120.0));
+        assert_eq!(f.count, Some(6));
+    }
+}

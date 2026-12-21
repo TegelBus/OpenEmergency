@@ -1,0 +1,221 @@
+//! Vehicles as movable objects (all parts and lights relative to the body),
+//! and the catalogue of units the player can order.
+
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3};
+use oe_formats::e4p::{Light, Prototype};
+use oe_formats::unit::UnitDef;
+use oe_vfs::Vfs;
+
+use crate::world::rotation_from_rows;
+use crate::{decode_texture, load_model, ModelAsset, Texture, TextureCache};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PartKind {
+    Body,
+    Wheel { steering: bool },
+    Door,
+    Child,
+}
+
+#[derive(Debug, Clone)]
+pub struct VehiclePart {
+    pub model: Arc<ModelAsset>,
+    /// Part-to-vehicle transform.
+    pub local: Mat4,
+    pub kind: PartKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct VehicleLight {
+    pub light: Light,
+    /// Position in vehicle space.
+    pub position: Vec3,
+}
+
+#[derive(Debug, Clone)]
+pub struct VehicleAsset {
+    pub prototype: String,
+    pub name: String,
+    pub parts: Vec<VehiclePart>,
+    pub lights: Vec<VehicleLight>,
+    /// Size of the body (x = length, y = width, z = height), cm.
+    pub size: Vec3,
+    /// Centre of the body's bounds in vehicle space.
+    pub center: Vec3,
+}
+
+impl VehicleAsset {
+    pub fn radius(&self) -> f32 {
+        self.size.length() / 2.0
+    }
+}
+
+struct Builder<'a> {
+    vfs: &'a Vfs,
+    textures: &'a mut TextureCache,
+    parts: Vec<VehiclePart>,
+    lights: Vec<VehicleLight>,
+}
+
+impl Builder<'_> {
+    fn add(&mut self, proto_path: &str, transform: Mat4, kind: PartKind, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let Some(proto) = self
+            .vfs
+            .read(proto_path)
+            .ok()
+            .and_then(|d| Prototype::parse(&d).ok())
+        else {
+            return;
+        };
+        if let Some(model_path) = proto.model_name() {
+            if let Ok(model) = load_model(self.vfs, self.textures, model_path) {
+                if !model.skinned {
+                    self.parts.push(VehiclePart {
+                        model: Arc::new(model),
+                        local: transform,
+                        kind,
+                    });
+                }
+            }
+        }
+        for light in proto.lights() {
+            let position = transform.transform_point3(Vec3::from(light.offset));
+            self.lights.push(VehicleLight { light, position });
+        }
+        for part in proto.parts() {
+            let local = Mat4::from_translation(Vec3::from(part.position))
+                * Mat4::from_mat3(rotation_from_rows(&part.rotation));
+            let kind = match part.group.as_str() {
+                "Wheels" => PartKind::Wheel {
+                    steering: part.steering,
+                },
+                "Doors" => PartKind::Door,
+                _ => PartKind::Child,
+            };
+            self.add(&part.prototype, transform * local, kind, depth + 1);
+        }
+    }
+}
+
+/// Load a vehicle prototype with all its parts.
+pub fn load_vehicle(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    prototype: &str,
+) -> Result<VehicleAsset, String> {
+    let data = vfs.read(prototype).map_err(|e| e.to_string())?;
+    let proto = Prototype::parse(&data).map_err(|e| format!("{prototype}: {e}"))?;
+    let name = proto
+        .root
+        .attr_str("Name")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut b = Builder {
+        vfs,
+        textures,
+        parts: Vec::new(),
+        lights: Vec::new(),
+    };
+    b.add(prototype, Mat4::IDENTITY, PartKind::Body, 0);
+    if b.parts.is_empty() {
+        return Err(format!("{prototype}: no visible model"));
+    }
+    let body = b
+        .parts
+        .iter()
+        .find(|p| p.kind == PartKind::Body)
+        .unwrap_or(&b.parts[0]);
+    let bb = body.model.bounds;
+    let size = Vec3::new(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]);
+    let center = Vec3::from(body.model.center());
+    Ok(VehicleAsset {
+        prototype: prototype.to_string(),
+        name,
+        parts: b.parts,
+        lights: b.lights,
+        size,
+        center,
+    })
+}
+
+/// A unit the player can order in free play.
+#[derive(Debug, Clone)]
+pub struct UnitEntry {
+    /// "Ambulance", "Fire Department", "Police", "TEC" or a mod's own.
+    pub department: String,
+    /// Folder name, e.g. "040ITW" (sorts the menu).
+    pub key: String,
+    /// Display name, e.g. "ITW".
+    pub name: String,
+    pub prototype: String,
+    pub price: Option<i32>,
+    pub speed: Option<f32>,
+    pub icon: Option<Arc<Texture>>,
+}
+
+/// All vehicle units of the game (and active mod) available in free play.
+pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
+    let mut out = Vec::new();
+    let roots: Vec<_> = vfs
+        .layer_roots()
+        .into_iter()
+        .map(|p| p.to_path_buf())
+        .collect();
+    for (key, real) in vfs.files() {
+        let Some(rest) = key.strip_prefix("units/vehicles/") else {
+            continue;
+        };
+        if !rest.ends_with("/unit.xml") {
+            continue;
+        }
+        let Some(def) = std::fs::read(real).ok().and_then(|d| UnitDef::parse(&d)) else {
+            continue;
+        };
+        let Some(params) = def.freeplay.or(def.campaign) else {
+            continue;
+        };
+        // Display names come from the real (cased) folder names.
+        let rel = roots
+            .iter()
+            .find_map(|r| real.strip_prefix(r).ok())
+            .unwrap_or(real);
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let (department, key_folder) = match comps.as_slice() {
+            [_, _, dept, unit, ..] => (dept.clone(), unit.clone()),
+            _ => continue,
+        };
+        let name = key_folder
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim()
+            .to_string();
+        let folder = key.trim_end_matches("unit.xml");
+        let icon = ["big.dds", "icon_on.dds", "icon.dds"].iter().find_map(|f| {
+            let p = format!("{folder}{f}");
+            vfs.read(&p)
+                .ok()
+                .and_then(|d| decode_texture(&d, &p).ok())
+                .map(Arc::new)
+        });
+        out.push(UnitEntry {
+            department,
+            key: key_folder,
+            name: if name.is_empty() { def.id } else { name },
+            prototype: params.prototype,
+            price: params.price,
+            speed: params.speed,
+            icon,
+        });
+    }
+    out.sort_by(|a, b| a.department.cmp(&b.department).then(a.key.cmp(&b.key)));
+    out
+}

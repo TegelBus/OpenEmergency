@@ -7,12 +7,16 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::{egui_glow, glow};
-use glam::Vec3;
-use oe_assets::{load_world, WorldAsset};
+use glam::{Vec2 as V2, Vec3};
+use oe_assets::{
+    load_vehicle, load_world, unit_catalog, TextureCache, UnitEntry, VehicleAsset, WorldAsset,
+};
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
+use std::collections::HashMap;
 
+use crate::units::{self, Vehicle};
 use crate::viewer::{self, StartupArgs};
-use crate::world_renderer::{RtsCamera, WorldDrawOptions, WorldRenderer};
+use crate::world_renderer::{FrameScene, Ring, RtsCamera, WorldDrawOptions, WorldRenderer};
 
 pub const ACCENT: Color32 = Color32::from_rgb(47, 128, 255);
 const WARN: Color32 = Color32::from_rgb(240, 190, 60);
@@ -66,7 +70,26 @@ pub struct App {
     camera: RtsCamera,
     paused: bool,
     fog: bool,
+    shadows: bool,
     minimap: Option<egui::TextureHandle>,
+
+    // units
+    catalog: Vec<UnitEntry>,
+    unit_icons: HashMap<String, egui::TextureHandle>,
+    department: usize,
+    vehicles: Vec<Vehicle>,
+    vehicle_assets: HashMap<String, Arc<VehicleAsset>>,
+    vehicle_textures: Option<TextureCache>,
+    selected: Option<u32>,
+    /// Index into `catalog` of the unit being ordered (waiting for a click).
+    placing: Option<usize>,
+    next_id: u32,
+    sim_time: f32,
+    /// Where the last order went, and how long ago.
+    order_marker: Option<(Vec3, f32)>,
+    toast: Option<(String, f32)>,
+    test_spawn: Vec<String>,
+    test_sim: f32,
 
     viewer: Option<viewer::OpenEmergencyApp>,
     screenshot: Option<ScreenshotJob>,
@@ -114,7 +137,22 @@ impl App {
             },
             paused: false,
             fog: true,
+            shadows: true,
             minimap: None,
+            catalog: Vec::new(),
+            unit_icons: HashMap::new(),
+            department: 0,
+            vehicles: Vec::new(),
+            vehicle_assets: HashMap::new(),
+            vehicle_textures: None,
+            selected: None,
+            placing: None,
+            next_id: 1,
+            sim_time: 0.0,
+            order_marker: None,
+            toast: None,
+            test_spawn: args.spawn.clone(),
+            test_sim: args.sim_seconds,
             viewer: None,
             screenshot: args.screenshot.clone().map(|path| ScreenshotJob {
                 path,
@@ -354,6 +392,7 @@ impl App {
                 self.world = Some(world);
                 self.paused = false;
                 self.screen = Screen::InGame;
+                self.start_session(ctx);
             }
             Err(e) => {
                 self.message = Some((format!("Could not load the map: {e}"), WARN));
@@ -659,6 +698,7 @@ impl App {
         let mut original = false;
         let mut viewer = false;
         let mut fog = self.fog;
+        let mut shadows = self.shadows;
         let (back, _) = Self::page(ui, "Options", |ui| {
             ui.label(
                 RichText::new("EMERGENCY 4 FOLDER")
@@ -682,6 +722,7 @@ impl App {
                     .color(Color32::GRAY),
             );
             ui.checkbox(&mut fog, "Distance fog");
+            ui.checkbox(&mut shadows, "Shadows");
             ui.add_space(16.0);
             ui.label(RichText::new("OTHER").small().strong().color(Color32::GRAY));
             original = ui
@@ -698,6 +739,7 @@ impl App {
                 .clicked();
         });
         self.fog = fog;
+        self.shadows = shadows;
         if choose {
             self.choose_folder();
         }
@@ -752,6 +794,224 @@ impl App {
         ui.ctx().request_repaint();
     }
 
+    // ---- in-game ------------------------------------------------------------
+
+    /// A map was loaded: find the units that can be ordered and reset the
+    /// session state.
+    fn start_session(&mut self, ctx: &egui::Context) {
+        self.vehicles.clear();
+        self.selected = None;
+        self.placing = None;
+        self.order_marker = None;
+        self.sim_time = 0.0;
+        self.vehicle_assets.clear();
+        self.unit_icons.clear();
+        let Some(vfs) = self.vfs.clone() else { return };
+        self.vehicle_textures = Some(TextureCache::new(&vfs));
+        self.catalog = unit_catalog(&vfs)
+            .into_iter()
+            .filter(|u| vfs.exists(&u.prototype))
+            .collect();
+        for u in &self.catalog {
+            if let Some(icon) = &u.icon {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                let key = format!("{}/{}", u.department, u.key);
+                let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+                self.unit_icons.insert(key, tex);
+            }
+        }
+        self.department = 0;
+
+        // test runs: order units right away and let time pass
+        let wanted = std::mem::take(&mut self.test_spawn);
+        for (i, name) in wanted.iter().enumerate() {
+            let Some(idx) = self.catalog.iter().position(|u| {
+                u.name.eq_ignore_ascii_case(name) || u.key.eq_ignore_ascii_case(name)
+            }) else {
+                eprintln!("no unit called {name}");
+                continue;
+            };
+            let t = self.camera.target;
+            let (f, r) = self.camera.ground_axes();
+            let dest = t + r * ((i as f32 - (wanted.len() as f32 - 1.0) / 2.0) * 450.0) + f * 100.0;
+            self.order_unit(idx, Vec3::new(dest.x, dest.y, 0.0));
+        }
+        if self.test_sim > 0.0 {
+            let steps = (self.test_sim * 30.0) as usize;
+            for _ in 0..steps {
+                self.simulate(1.0 / 30.0);
+            }
+            self.test_sim = 0.0;
+            // look at the last ordered unit
+            if let Some(v) = self.vehicles.last() {
+                for v in &self.vehicles {
+                    println!(
+                        "{} at ({:.0}, {:.0}) heading {:.0}° speed {:.0}, {} waypoints left",
+                        v.unit,
+                        v.position.x,
+                        v.position.y,
+                        v.heading.to_degrees(),
+                        v.speed,
+                        v.path.len().saturating_sub(v.next)
+                    );
+                }
+                let c = v.center();
+                self.camera.target = c;
+            }
+        }
+    }
+
+    fn vehicle_asset(&mut self, prototype: &str) -> Result<Arc<VehicleAsset>, String> {
+        if let Some(a) = self.vehicle_assets.get(prototype) {
+            return Ok(a.clone());
+        }
+        let vfs = self.vfs.clone().ok_or("no game folder")?;
+        let textures = self
+            .vehicle_textures
+            .get_or_insert_with(|| TextureCache::new(&vfs));
+        let asset = Arc::new(load_vehicle(&vfs, textures, prototype)?);
+        self.vehicle_assets
+            .insert(prototype.to_string(), asset.clone());
+        Ok(asset)
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), 3.5));
+    }
+
+    /// Order a unit from the menu to drive to `dest`.
+    fn order_unit(&mut self, index: usize, dest: Vec3) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let unit = self.catalog[index].clone();
+        let asset = match self.vehicle_asset(&unit.prototype) {
+            Ok(a) => a,
+            Err(e) => {
+                self.toast(format!("{} can't be used: {e}", unit.name));
+                return;
+            }
+        };
+        let to = V2::new(dest.x, dest.y);
+        let Some((mut start, heading)) = units::entry_point(&world.map, &world.nav, to) else {
+            self.toast("There is no road onto this map");
+            return;
+        };
+        // queue up behind units that are still at the entry
+        let back = -V2::from_angle(heading);
+        while self
+            .vehicles
+            .iter()
+            .any(|o| o.position.distance(start) < o.half_length() + asset.size.x * 0.5 + 80.0)
+        {
+            start += back * (asset.size.x * 0.5 + 60.0);
+        }
+        let mut v = Vehicle::new(
+            self.next_id,
+            &unit.name,
+            asset,
+            unit.speed.unwrap_or(100.0),
+            start,
+            heading,
+        );
+        self.next_id += 1;
+        v.update_transform(&world.map);
+        if !v.drive_to(&world.nav, to) {
+            self.toast(format!("The {} can't get there", unit.name));
+        }
+        self.order_marker = v
+            .destination()
+            .map(|d| (Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
+        self.selected = Some(v.id);
+        self.vehicles.push(v);
+    }
+
+    fn selected_vehicle(&mut self) -> Option<&mut Vehicle> {
+        let id = self.selected?;
+        self.vehicles.iter_mut().find(|v| v.id == id)
+    }
+
+    fn send_selected(&mut self, dest: Vec3) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(v) = self.selected_vehicle() else {
+            return;
+        };
+        v.leaving = false;
+        if v.drive_to(&world.nav, V2::new(dest.x, dest.y)) {
+            let d = v.destination().unwrap_or(V2::new(dest.x, dest.y));
+            self.order_marker = Some((Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
+        } else {
+            self.toast("The vehicle can't get there");
+        }
+    }
+
+    fn send_home(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(v) = self.selected_vehicle() else {
+            return;
+        };
+        let here = v.position;
+        if let Some((exit, _)) = units::entry_point(&world.map, &world.nav, here) {
+            if v.drive_to(&world.nav, exit) {
+                v.leaving = true;
+            }
+        }
+        self.selected = None;
+    }
+
+    fn simulate(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        self.sim_time += dt;
+        let gaps = units::gaps(&self.vehicles);
+        for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
+            v.update(dt, &world.map, gap);
+        }
+        let before = self.vehicles.len();
+        self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
+        if self.vehicles.len() != before
+            && !self.vehicles.iter().any(|v| Some(v.id) == self.selected)
+        {
+            self.selected = None;
+        }
+        if let Some((_, age)) = &mut self.order_marker {
+            *age += dt;
+            if *age > 1.2 {
+                self.order_marker = None;
+            }
+        }
+        if let Some((_, t)) = &mut self.toast {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn frame_scene(&self) -> FrameScene {
+        let mut scene = FrameScene::default();
+        for v in &self.vehicles {
+            v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
+        }
+        if let Some((p, age)) = self.order_marker {
+            let k = age / 1.2;
+            scene.rings.push(Ring {
+                center: p,
+                radius: 60.0 + 80.0 * k,
+                color: [1.0, 0.85, 0.2, 1.0 - k],
+            });
+        }
+        scene
+    }
+
     fn game_screen(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
@@ -761,21 +1021,32 @@ impl App {
         };
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.paused = !self.paused;
+            if self.placing.is_some() {
+                self.placing = None;
+            } else {
+                self.paused = !self.paused;
+            }
         }
+        let aspect = rect.width() / rect.height().max(1.0);
         if !self.paused {
             self.update_camera(ui, &response, rect, &world);
+            let dt = ui.input(|i| i.stable_dt.min(0.1));
+            self.simulate(dt);
+            self.handle_clicks(ui, &response, rect, aspect, &world);
         }
 
         let renderer = self.world_renderer.clone();
         let camera = self.camera;
-        let aspect = rect.width() / rect.height().max(1.0);
-        let opts = WorldDrawOptions { fog: self.fog };
+        let opts = WorldDrawOptions {
+            fog: self.fog,
+            shadows: self.shadows,
+        };
+        let scene = Arc::new(self.frame_scene());
         ui.painter().add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 if let Some(r) = renderer.lock().unwrap().as_mut() {
-                    r.paint(painter.gl(), &camera, aspect, opts);
+                    r.paint(painter.gl(), &camera, aspect, opts, &scene);
                 }
             })),
         });
@@ -826,21 +1097,46 @@ impl App {
             ACCENT,
         );
 
-        // minimap
         self.draw_minimap(ui, rect, &world);
+        self.unit_bar(ui, rect);
+        self.selection_panel(ui, rect);
 
-        // controls hint and stats
+        let hint = if let Some(i) = self.placing {
+            format!(
+                "Click on the map where the {} should go · right-click or Esc: cancel",
+                self.catalog[i].name
+            )
+        } else if self.selected.is_some() {
+            "Right-click: drive there · B: blue lights · Del: send home · WASD/scroll: camera"
+                .to_string()
+        } else {
+            "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
+        };
         painter.text(
-            rect.left_bottom() + Vec2::new(14.0, -12.0),
-            Align2::LEFT_BOTTOM,
-            "WASD / arrows: move · Q/E: rotate · R/F: tilt · scroll: zoom · right-drag: rotate · Esc: menu",
-            FontId::proportional(13.0),
-            Color32::from_gray(235),
+            rect.center_top() + Vec2::new(0.0, 18.0),
+            Align2::CENTER_TOP,
+            hint,
+            FontId::proportional(14.0),
+            Color32::from_gray(240),
         );
+        if let Some((t, _)) = &self.toast {
+            painter.text(
+                rect.center_top() + Vec2::new(0.0, 42.0),
+                Align2::CENTER_TOP,
+                t,
+                FontId::proportional(15.0),
+                WARN,
+            );
+        }
         painter.text(
             rect.right_top() + Vec2::new(-14.0, 14.0),
             Align2::RIGHT_TOP,
-            format!("{} objects · {} drawn", world.stats.instances, drawn),
+            format!(
+                "{} objects · {} drawn · {} units",
+                world.stats.instances,
+                drawn,
+                self.vehicles.len()
+            ),
             FontId::proportional(12.0),
             Color32::from_gray(235),
         );
@@ -849,6 +1145,204 @@ impl App {
             self.pause_menu(ui, rect);
         } else {
             ui.ctx().request_repaint();
+        }
+    }
+
+    fn pointer_ray(&self, pos: Pos2, rect: Rect, aspect: f32) -> (Vec3, Vec3) {
+        let x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+        let y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+        self.camera.ray(x, y, aspect)
+    }
+
+    fn handle_clicks(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        aspect: f32,
+        world: &WorldAsset,
+    ) {
+        if ui.input(|i| i.key_pressed(Key::B)) {
+            if let Some(v) = self.selected_vehicle() {
+                v.blue_lights = !v.blue_lights;
+            }
+        }
+        if ui.input(|i| i.key_pressed(Key::Delete)) {
+            self.send_home();
+        }
+        let Some(pos) = response.interact_pointer_pos() else {
+            return;
+        };
+        let (origin, dir) = self.pointer_ray(pos, rect, aspect);
+        if response.clicked() {
+            if let Some(index) = self.placing.take() {
+                if let Some(p) = units::pick_ground(&world.map, origin, dir) {
+                    self.order_unit(index, p);
+                }
+            } else {
+                self.selected = units::pick_vehicle(&self.vehicles, origin, dir);
+            }
+        } else if response.secondary_clicked() {
+            if self.placing.take().is_some() {
+                return;
+            }
+            if self.selected.is_some() {
+                if let Some(p) = units::pick_ground(&world.map, origin, dir) {
+                    self.send_selected(p);
+                }
+            }
+        }
+    }
+
+    /// The order menu along the bottom: departments and their units.
+    fn unit_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        if self.catalog.is_empty() {
+            return;
+        }
+        let mut departments: Vec<String> = Vec::new();
+        for u in &self.catalog {
+            if !departments.contains(&u.department) {
+                departments.push(u.department.clone());
+            }
+        }
+        self.department = self.department.min(departments.len() - 1);
+        let ctx = ui.ctx().clone();
+        let mut order = None;
+        egui::Area::new(ui.scope_id().with("unit_bar"))
+            .fixed_pos(rect.left_bottom() + Vec2::new(14.0, -150.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((rect.width() - 290.0).max(300.0));
+                        ui.horizontal(|ui| {
+                            for (i, d) in departments.iter().enumerate() {
+                                let color = department_color(d);
+                                let text =
+                                    RichText::new(d).strong().color(if i == self.department {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_gray(170)
+                                    });
+                                let b = egui::Button::new(text)
+                                    .fill(if i == self.department {
+                                        color.gamma_multiply(0.75)
+                                    } else {
+                                        Color32::from_gray(35)
+                                    })
+                                    .corner_radius(4.0);
+                                if ui.add(b).clicked() {
+                                    self.department = i;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (i, u) in self.catalog.iter().enumerate() {
+                                    if u.department != departments[self.department] {
+                                        continue;
+                                    }
+                                    let key = format!("{}/{}", u.department, u.key);
+                                    let active = self.placing == Some(i);
+                                    ui.vertical(|ui| {
+                                        let resp = match self.unit_icons.get(&key) {
+                                            Some(tex) => ui.add(
+                                                egui::Button::image(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(Vec2::splat(64.0)),
+                                                )
+                                                .selected(active),
+                                            ),
+                                            None => ui.add_sized(
+                                                [72.0, 72.0],
+                                                egui::Button::new(&u.name).selected(active),
+                                            ),
+                                        };
+                                        let resp = resp.on_hover_text(format!(
+                                            "{}{}",
+                                            u.name,
+                                            u.price
+                                                .map(|p| format!(" · {p} €"))
+                                                .unwrap_or_default()
+                                        ));
+                                        if resp.clicked() {
+                                            order = Some(i);
+                                        }
+                                        ui.label(RichText::new(&u.name).small().strong());
+                                    });
+                                }
+                            });
+                        });
+                    });
+            });
+        if let Some(i) = order {
+            self.placing = if self.placing == Some(i) {
+                None
+            } else {
+                Some(i)
+            };
+        }
+    }
+
+    /// Details and commands of the selected vehicle.
+    fn selection_panel(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(id) = self.selected else { return };
+        let Some(v) = self.vehicles.iter().find(|v| v.id == id) else {
+            self.selected = None;
+            return;
+        };
+        let (name, title, lights, moving, speed) = (
+            v.unit.clone(),
+            v.asset.name.clone(),
+            v.blue_lights,
+            v.is_moving(),
+            v.speed,
+        );
+        let ctx = ui.ctx().clone();
+        let (mut toggle, mut stop, mut home) = (false, false, false);
+        egui::Area::new(ui.scope_id().with("selection"))
+            .fixed_pos(rect.left_top() + Vec2::new(12.0, 86.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_width(276.0);
+                        ui.label(RichText::new(&name).size(18.0).strong());
+                        ui.label(RichText::new(&title).small().color(Color32::GRAY));
+                        ui.label(if moving {
+                            format!("Driving · {:.0} km/h", speed / units::SPEED_SCALE)
+                        } else {
+                            "Waiting for orders".to_string()
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            toggle = ui
+                                .button(if lights {
+                                    "Blue lights off"
+                                } else {
+                                    "Blue lights on"
+                                })
+                                .clicked();
+                            stop = ui.add_enabled(moving, egui::Button::new("Stop")).clicked();
+                            home = ui.button("Send home").clicked();
+                        });
+                    });
+            });
+        if let Some(v) = self.selected_vehicle() {
+            if toggle {
+                v.blue_lights = !v.blue_lights;
+            }
+            if stop {
+                v.stop();
+            }
+        }
+        if home {
+            self.send_home();
         }
     }
 
@@ -1103,6 +1597,19 @@ impl App {
             ));
         }
         ctx.request_repaint();
+    }
+}
+
+fn department_color(name: &str) -> Color32 {
+    let n = name.to_lowercase();
+    if n.contains("fire") || n.contains("brand") {
+        Color32::from_rgb(200, 40, 40)
+    } else if n.contains("police") || n.contains("politie") {
+        Color32::from_rgb(40, 90, 210)
+    } else if n.contains("ambulance") {
+        Color32::from_rgb(220, 180, 30)
+    } else {
+        Color32::from_rgb(90, 130, 90)
     }
 }
 

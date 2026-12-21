@@ -1,0 +1,410 @@
+//! The player's vehicles: driving along paths over the terrain, wheels,
+//! blue lights, and what the renderer needs to draw them.
+
+use std::sync::Arc;
+
+use glam::{Mat4, Vec2, Vec3};
+use oe_assets::nav::NavGrid;
+use oe_assets::{PartKind, VehicleAsset};
+use oe_formats::e4m::Map;
+
+use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring};
+
+/// How fast a unit's "speed" value from unit.xml is in world units per second.
+pub const SPEED_SCALE: f32 = 3.2;
+const ACCELERATION: f32 = 260.0;
+const BRAKING: f32 = 520.0;
+const MAX_STEER: f32 = 0.6;
+
+pub struct Vehicle {
+    pub id: u32,
+    /// Unit name from the order menu, e.g. "RTW".
+    pub unit: String,
+    pub asset: Arc<VehicleAsset>,
+    pub position: Vec2,
+    pub heading: f32,
+    pub speed: f32,
+    pub max_speed: f32,
+    pub steer: f32,
+    pub wheel_spin: f32,
+    pub path: Vec<Vec2>,
+    pub next: usize,
+    pub blue_lights: bool,
+    /// Driving off the map; removed when it gets there.
+    pub leaving: bool,
+    braking: bool,
+    wheelbase: f32,
+    wheel_radius: f32,
+    /// Body transform from the last update.
+    pub transform: Mat4,
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+impl Vehicle {
+    pub fn new(
+        id: u32,
+        unit: &str,
+        asset: Arc<VehicleAsset>,
+        speed: f32,
+        position: Vec2,
+        heading: f32,
+    ) -> Vehicle {
+        let wheels: Vec<&oe_assets::VehiclePart> = asset
+            .parts
+            .iter()
+            .filter(|p| matches!(p.kind, PartKind::Wheel { .. }))
+            .collect();
+        let xs: Vec<f32> = wheels.iter().map(|w| w.local.w_axis.x).collect();
+        let wheelbase = match (
+            xs.iter().cloned().reduce(f32::max),
+            xs.iter().cloned().reduce(f32::min),
+        ) {
+            (Some(a), Some(b)) if a - b > 20.0 => a - b,
+            _ => asset.size.x * 0.6,
+        };
+        let wheel_radius = wheels
+            .first()
+            .map(|w| {
+                let b = w.model.bounds;
+                (b[5] - b[2]).max(b[3] - b[0]) / 2.0
+            })
+            .filter(|r| *r > 2.0)
+            .unwrap_or(15.0);
+        Vehicle {
+            id,
+            unit: unit.to_string(),
+            asset,
+            position,
+            heading,
+            speed: 0.0,
+            max_speed: speed.max(20.0) * SPEED_SCALE,
+            steer: 0.0,
+            wheel_spin: 0.0,
+            path: Vec::new(),
+            next: 0,
+            blue_lights: true,
+            leaving: false,
+            braking: false,
+            wheelbase,
+            wheel_radius,
+            transform: Mat4::IDENTITY,
+        }
+    }
+
+    pub fn destination(&self) -> Option<Vec2> {
+        (self.next < self.path.len()).then(|| *self.path.last().unwrap())
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.next < self.path.len() || self.speed > 1.0
+    }
+
+    /// Plan a route to `to`. Returns false if there is no way there.
+    pub fn drive_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
+        match nav.find_path(self.position, to) {
+            Some(path) if path.len() >= 2 => {
+                self.path = path;
+                self.next = 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.path.clear();
+        self.next = 0;
+    }
+
+    /// Half the length of the body.
+    pub fn half_length(&self) -> f32 {
+        self.asset.size.x * 0.5
+    }
+
+    /// `gap`: free distance to the vehicle in front, if any.
+    pub fn update(&mut self, dt: f32, map: &Map, gap: Option<f32>) {
+        let mut target_speed = 0.0;
+        let mut steer_target = 0.0;
+        while self.next < self.path.len() {
+            let target = self.path[self.next];
+            let to = target - self.position;
+            let dist = to.length();
+            let last = self.next == self.path.len() - 1;
+            let reach = if last {
+                35.0
+            } else {
+                (self.speed * 0.45).max(90.0)
+            };
+            if dist < reach {
+                self.next += 1;
+                continue;
+            }
+            let diff = wrap_angle(to.y.atan2(to.x) - self.heading);
+            steer_target = (diff * 1.6).clamp(-MAX_STEER, MAX_STEER);
+            target_speed = self.max_speed * (1.0 - (diff.abs() / 1.4).min(0.75));
+            // slow down before the end of the route
+            let remaining = dist
+                + self.path[self.next..]
+                    .windows(2)
+                    .map(|w| w[0].distance(w[1]))
+                    .sum::<f32>();
+            target_speed = target_speed.min((2.0 * BRAKING * 0.6 * remaining).sqrt() + 20.0);
+            if let Some(gap) = gap {
+                // keep a safe distance to whoever is in front
+                target_speed =
+                    target_speed.min(((gap - 60.0).max(0.0) * 2.0 * BRAKING * 0.5).sqrt());
+            }
+            break;
+        }
+        if self.next >= self.path.len() {
+            self.path.clear();
+            self.next = 0;
+        }
+        self.braking = target_speed < self.speed - 5.0;
+        if self.speed < target_speed {
+            self.speed = (self.speed + ACCELERATION * dt).min(target_speed);
+        } else {
+            self.speed = (self.speed - BRAKING * dt).max(target_speed);
+        }
+        self.steer += (steer_target - self.steer) * (dt * 5.0).min(1.0);
+        self.heading =
+            wrap_angle(self.heading + self.speed / self.wheelbase * self.steer.tan() * dt);
+        self.position += Vec2::from_angle(self.heading) * self.speed * dt;
+        self.wheel_spin =
+            (self.wheel_spin + self.speed * dt / self.wheel_radius) % std::f32::consts::TAU;
+        self.update_transform(map);
+    }
+
+    /// Place the body on the terrain, tilted to follow the slope.
+    pub fn update_transform(&mut self, map: &Map) {
+        let fwd = Vec2::from_angle(self.heading);
+        let left = fwd.perp();
+        let (l, w) = (self.asset.size.x * 0.4, self.asset.size.y * 0.4);
+        let h = |p: Vec2| map.height_at(p.x, p.y);
+        let p = self.position;
+        let (hf, hb) = (h(p + fwd * l), h(p - fwd * l));
+        let (hl, hr) = (h(p + left * w), h(p - left * w));
+        let pitch = ((hf - hb) / (2.0 * l)).atan();
+        let roll = ((hl - hr) / (2.0 * w)).atan();
+        let z = (hf + hb + hl + hr) / 4.0;
+        self.transform = Mat4::from_translation(Vec3::new(p.x, p.y, z))
+            * Mat4::from_rotation_z(self.heading)
+            * Mat4::from_rotation_y(-pitch)
+            * Mat4::from_rotation_x(roll);
+    }
+
+    pub fn center(&self) -> Vec3 {
+        self.transform.transform_point3(self.asset.center)
+    }
+
+    /// Add the vehicle's models, lights and rings to the frame.
+    pub fn draw(&self, scene: &mut FrameScene, time: f32, selected: bool) {
+        for part in &self.asset.parts {
+            let local = match part.kind {
+                PartKind::Wheel { steering } => {
+                    let t = part.local.w_axis.truncate();
+                    let rot = Mat4::from_mat3(glam::Mat3::from_mat4(part.local));
+                    let steer = if steering { self.steer } else { 0.0 };
+                    Mat4::from_translation(t)
+                        * Mat4::from_rotation_z(steer)
+                        * Mat4::from_rotation_y(self.wheel_spin)
+                        * rot
+                }
+                _ => part.local,
+            };
+            scene.dynamic.push(DynamicModel {
+                model: part.model.clone(),
+                transform: self.transform * local,
+            });
+        }
+        for l in &self.asset.lights {
+            if l.position.length_squared() < 1.0 {
+                continue;
+            }
+            let pos = self.transform.transform_point3(l.position);
+            let c = l.light.color;
+            let rgb = [
+                ((c >> 16) & 255) as f32 / 255.0,
+                ((c >> 8) & 255) as f32 / 255.0,
+                (c & 255) as f32 / 255.0,
+            ];
+            if l.light.is_emergency() {
+                if !self.blue_lights {
+                    continue;
+                }
+                let freq = l.light.flash_frequency.max(0.5);
+                let phase = (time * freq + l.light.flash_offset).fract();
+                if phase > 0.5 {
+                    continue;
+                }
+                let m = rgb[0].max(rgb[1]).max(rgb[2]).max(0.01);
+                let k = 1.3 / m;
+                scene.coronas.push(Corona {
+                    position: pos,
+                    color: [rgb[0] * k, rgb[1] * k, rgb[2] * k],
+                    size: 42.0,
+                });
+            } else if l.light.kind == 3 {
+                scene.coronas.push(Corona {
+                    position: pos,
+                    color: [0.42, 0.40, 0.34],
+                    size: 16.0,
+                });
+            } else if l.light.kind == 1 && self.braking {
+                scene.coronas.push(Corona {
+                    position: pos,
+                    color: [0.9, 0.08, 0.05],
+                    size: 18.0,
+                });
+            }
+        }
+        if selected {
+            let c = self.transform.transform_point3(Vec3::ZERO);
+            scene.rings.push(Ring {
+                center: c,
+                radius: self.asset.size.x * 0.58,
+                color: [0.35, 0.95, 0.45, 1.0],
+            });
+        }
+    }
+}
+
+/// For each vehicle, the free distance to a vehicle in its way.
+pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
+    let ahead = |a: &Vehicle, b: &Vehicle| -> Option<f32> {
+        let d = b.position - a.position;
+        let dist = d.length();
+        if dist < 1.0 {
+            return None;
+        }
+        let fwd = Vec2::from_angle(a.heading);
+        let along = d.dot(fwd);
+        let side = d.perp_dot(fwd).abs();
+        let width = (a.asset.size.y + b.asset.size.y) * 0.5 + 20.0;
+        let look = a.half_length() + b.half_length() + 120.0 + a.speed * 0.8;
+        (along > 0.0 && along < look && side < width)
+            .then(|| along - a.half_length() - b.half_length())
+    };
+    vehicles
+        .iter()
+        .map(|a| {
+            vehicles
+                .iter()
+                .filter(|b| b.id != a.id)
+                .filter_map(|b| {
+                    let gap = ahead(a, b)?;
+                    // two vehicles waiting for each other: the older one goes
+                    if ahead(b, a).is_some() && a.id < b.id {
+                        return None;
+                    }
+                    Some(gap)
+                })
+                .reduce(f32::min)
+        })
+        .collect()
+}
+
+/// Where new units drive onto the map: a road cell close to the edge of the
+/// playable area, as near as possible to `towards`.
+pub fn entry_point(map: &Map, nav: &NavGrid, towards: Vec2) -> Option<(Vec2, f32)> {
+    let inner = map.borders.get(1).or(map.borders.first())?.bounds;
+    let margin = 1400.0;
+    let edge_dist = |p: Vec2| {
+        (p.x - inner[0])
+            .min(inner[3] - p.x)
+            .min(p.y - inner[1])
+            .min(inner[4] - p.y)
+    };
+    let reachable = nav.reachable(towards);
+    let mut best: Option<(f32, Vec2)> = None;
+    for pass in 0..2 {
+        for y in 0..nav.height {
+            for x in 0..nav.width {
+                let c = nav.cost[y * nav.width + x];
+                let ok = reachable[y * nav.width + x] && if pass == 0 { c < 10 } else { true };
+                if !ok {
+                    continue;
+                }
+                let p = nav.center(x, y);
+                let e = edge_dist(p);
+                if !(0.0..margin).contains(&e) {
+                    continue;
+                }
+                let score = p.distance(towards);
+                if best.is_none_or(|b| score < b.0) {
+                    best = Some((score, p));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    let p = best?.1;
+    // face into the map
+    let center = Vec2::new((inner[0] + inner[3]) / 2.0, (inner[1] + inner[4]) / 2.0);
+    let d = center - p;
+    Some((p, d.y.atan2(d.x)))
+}
+
+/// The point where a ray first hits the terrain.
+pub fn pick_ground(map: &Map, origin: Vec3, dir: Vec3) -> Option<Vec3> {
+    if dir.z >= -1e-4 {
+        return None;
+    }
+    let above = |p: Vec3| p.z - map.height_at(p.x, p.y);
+    let step = 40.0;
+    let mut t = 0.0;
+    let mut prev = origin;
+    while t < 80000.0 {
+        t += step;
+        let p = origin + dir * t;
+        if above(p) <= 0.0 {
+            let (mut a, mut b) = (prev, p);
+            for _ in 0..16 {
+                let m = (a + b) * 0.5;
+                if above(m) > 0.0 {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            return Some(b);
+        }
+        prev = p;
+    }
+    None
+}
+
+/// The vehicle under a ray, if any (closest to the camera).
+pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32> {
+    let mut best: Option<(f32, u32)> = None;
+    for v in vehicles {
+        let c = v.center();
+        let r = v.asset.size.x * 0.45;
+        let t = (c - origin).dot(dir);
+        if t < 0.0 {
+            continue;
+        }
+        let d2 = (origin + dir * t).distance_squared(c);
+        if d2 <= r * r && best.is_none_or(|b| t < b.0) {
+            best = Some((t, v.id));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angles_wrap() {
+        assert!((wrap_angle(3.5) - (3.5 - std::f32::consts::TAU)).abs() < 1e-5);
+        assert!((wrap_angle(-0.2) + 0.2).abs() < 1e-6);
+    }
+}

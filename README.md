@@ -13,7 +13,9 @@ from your own copy of the game.
 ## Status
 
 Pre-alpha. You can start **Free Play** or any campaign mission's map, with or
-without a mod, and fly over the world. There is no gameplay yet.
+without a mod, order emergency vehicles (the game's and the mod's), select
+them and send them anywhere on the map. There are no missions, persons or
+fires yet.
 
 | Part | Status |
 |---|---|
@@ -22,11 +24,13 @@ without a mod, and fly over the world. There is no gameplay yet.
 | Maps: terrain, ground texture, water, all objects placed | ✅ |
 | Buildings, vehicles with wheels/doors, trees, props | ✅ |
 | Strategy camera, minimap | ✅ |
+| Sun shadows, sky, mipmapped ground, flashing blue lights | ✅ |
+| Order units (incl. mod units), select, drive with pathfinding | ✅ |
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
 | Persons (skinned models, need `.vmo` animations) | ⏳ |
-| Lights, particles, fire, smoke | ⏳ |
-| Units, selection, driving, pathfinding | ⏳ |
+| Particles, fire, smoke, night lighting | ⏳ |
+| Crews (persons getting out), unit commands, helicopters, boats | ⏳ |
 | Script engine (missions, mod scripts) | ⏳ |
 | `.e4mod` packages | ⏳ |
 
@@ -42,6 +46,11 @@ command-line tool.
 | Tilt | R / F |
 | Zoom | mouse wheel |
 | Jump | click the minimap |
+| Order a unit | click it in the bar at the bottom, then click on the map |
+| Select a vehicle | left-click it |
+| Drive there | right-click on the map |
+| Blue lights on/off | B |
+| Send home | Delete |
 | Menu | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.

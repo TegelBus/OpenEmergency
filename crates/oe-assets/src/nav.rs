@@ -1,0 +1,486 @@
+//! Navigation grid and path finding for vehicles.
+//!
+//! The map is divided into square cells. Buildings, walls, fences, trees,
+//! parked vehicles, water, barricade areas and steep slopes block cells;
+//! road areas are cheaper. Paths are found with A* and then straightened.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use glam::{Mat4, Vec2, Vec3};
+use oe_formats::e4m::Map;
+
+pub const BLOCKED: u8 = 0;
+
+/// Oriented rectangle on the ground.
+#[derive(Debug, Clone, Copy)]
+pub struct Footprint {
+    pub center: Vec2,
+    pub axis_x: Vec2,
+    pub axis_y: Vec2,
+    pub half: Vec2,
+}
+
+impl Footprint {
+    /// Footprint of a model's bounds placed with `transform`.
+    pub fn from_bounds(bounds: [f32; 6], transform: &Mat4) -> Footprint {
+        let c = Vec3::new(
+            (bounds[0] + bounds[3]) / 2.0,
+            (bounds[1] + bounds[4]) / 2.0,
+            bounds[2],
+        );
+        let center = transform.transform_point3(c);
+        let ax = transform.transform_vector3(Vec3::X);
+        let ay = transform.transform_vector3(Vec3::Y);
+        Footprint {
+            center: Vec2::new(center.x, center.y),
+            axis_x: Vec2::new(ax.x, ax.y).normalize_or_zero(),
+            axis_y: Vec2::new(ay.x, ay.y).normalize_or_zero(),
+            half: Vec2::new((bounds[3] - bounds[0]) / 2.0, (bounds[4] - bounds[1]) / 2.0),
+        }
+    }
+
+    fn contains(&self, p: Vec2, margin: f32) -> bool {
+        let d = p - self.center;
+        d.dot(self.axis_x).abs() <= self.half.x + margin
+            && d.dot(self.axis_y).abs() <= self.half.y + margin
+    }
+
+    fn radius(&self) -> f32 {
+        self.half.length()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NavGrid {
+    /// World position of the corner of cell (0, 0) (min x, min y).
+    pub origin: Vec2,
+    pub cell: f32,
+    pub width: usize,
+    pub height: usize,
+    /// Per cell: 0 = blocked, otherwise the cost of entering (10 = normal).
+    pub cost: Vec<u8>,
+}
+
+fn point_in_polygon(p: Vec2, pts: &[[f32; 3]]) -> bool {
+    let mut inside = false;
+    let n = pts.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[j]);
+        if (a[1] > p.y) != (b[1] > p.y) && p.x < (b[0] - a[0]) * (p.y - a[1]) / (b[1] - a[1]) + a[0]
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+#[derive(Copy, Clone, PartialEq)]
+struct Node {
+    f: f32,
+    idx: usize,
+}
+impl Eq for Node {}
+impl Ord for Node {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal)
+    }
+}
+impl PartialOrd for Node {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl NavGrid {
+    /// Build the grid for `map`. `blockers` are footprints of solid objects;
+    /// `clearance` is half the width of the vehicles that will use the grid.
+    pub fn build(map: &Map, blockers: &[Footprint], cell: f32, clearance: f32) -> NavGrid {
+        let b = map.bounds();
+        let origin = Vec2::new(b[0], b[1]);
+        let width = (((b[3] - b[0]) / cell).ceil() as usize).max(1);
+        let height = (((b[4] - b[1]) / cell).ceil() as usize).max(1);
+        let mut cost = vec![10u8; width * height];
+        let center = |x: usize, y: usize| {
+            origin + Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell)
+        };
+
+        // terrain areas
+        for area in &map.areas {
+            if area.points.len() < 3 {
+                continue;
+            }
+            let class = area.class.to_lowercase();
+            let value = if area.is_water() || class.contains("barricade") {
+                BLOCKED
+            } else if class == "road" || class.starts_with("road ") {
+                6
+            } else {
+                continue;
+            };
+            let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+            for p in &area.points {
+                lo = lo.min(Vec2::new(p[0], p[1]));
+                hi = hi.max(Vec2::new(p[0], p[1]));
+            }
+            let (x0, y0) = (
+                ((lo.x - origin.x) / cell).floor().max(0.0) as usize,
+                ((lo.y - origin.y) / cell).floor().max(0.0) as usize,
+            );
+            let (x1, y1) = (
+                (((hi.x - origin.x) / cell).ceil() as usize).min(width),
+                (((hi.y - origin.y) / cell).ceil() as usize).min(height),
+            );
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if point_in_polygon(center(x, y), &area.points) {
+                        let c = &mut cost[y * width + x];
+                        if *c != BLOCKED {
+                            *c = value;
+                        }
+                    }
+                }
+            }
+        }
+
+        // steep terrain (quay walls, cliffs)
+        for y in 0..height {
+            for x in 0..width {
+                let p = center(x, y);
+                let h = |dx: f32, dy: f32| map.height_at(p.x + dx, p.y + dy);
+                let d = cell * 0.5;
+                let slope = ((h(d, 0.0) - h(-d, 0.0))
+                    .abs()
+                    .max((h(0.0, d) - h(0.0, -d)).abs()))
+                    / (2.0 * d);
+                if slope > 0.45 {
+                    cost[y * width + x] = BLOCKED;
+                }
+            }
+        }
+
+        // solid objects, grown by the vehicle clearance
+        for f in blockers {
+            let r = f.radius() + clearance;
+            let (x0, y0) = (
+                ((f.center.x - r - origin.x) / cell).floor().max(0.0) as usize,
+                ((f.center.y - r - origin.y) / cell).floor().max(0.0) as usize,
+            );
+            let (x1, y1) = (
+                (((f.center.x + r - origin.x) / cell).ceil().max(0.0) as usize).min(width),
+                (((f.center.y + r - origin.y) / cell).ceil().max(0.0) as usize).min(height),
+            );
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if f.contains(center(x, y), clearance) {
+                        cost[y * width + x] = BLOCKED;
+                    }
+                }
+            }
+        }
+
+        // keep a margin along the map border
+        for y in 0..height {
+            for x in 0..width {
+                if x == 0 || y == 0 || x == width - 1 || y == height - 1 {
+                    cost[y * width + x] = BLOCKED;
+                }
+            }
+        }
+        NavGrid {
+            origin,
+            cell,
+            width,
+            height,
+            cost,
+        }
+    }
+
+    pub fn cell_of(&self, p: Vec2) -> Option<(usize, usize)> {
+        let q = (p - self.origin) / self.cell;
+        if q.x < 0.0 || q.y < 0.0 {
+            return None;
+        }
+        let (x, y) = (q.x as usize, q.y as usize);
+        (x < self.width && y < self.height).then_some((x, y))
+    }
+
+    pub fn center(&self, x: usize, y: usize) -> Vec2 {
+        self.origin + Vec2::new((x as f32 + 0.5) * self.cell, (y as f32 + 0.5) * self.cell)
+    }
+
+    pub fn is_free(&self, p: Vec2) -> bool {
+        self.cell_of(p)
+            .is_some_and(|(x, y)| self.cost[y * self.width + x] != BLOCKED)
+    }
+
+    /// Nearest free cell centre to `p` (searching outward), if any.
+    pub fn nearest_free(&self, p: Vec2) -> Option<Vec2> {
+        let clamp = |v: f32, max: usize| v.clamp(0.0, max as f32 - 1.0) as usize;
+        let q = (p - self.origin) / self.cell;
+        let (cx, cy) = (clamp(q.x, self.width), clamp(q.y, self.height));
+        for r in 0..(self.width.max(self.height) as i64) {
+            let mut best: Option<(f32, usize, usize)> = None;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let (x, y) = (cx as i64 + dx, cy as i64 + dy);
+                    if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
+                        continue;
+                    }
+                    let (x, y) = (x as usize, y as usize);
+                    if self.cost[y * self.width + x] != BLOCKED {
+                        let d = self.center(x, y).distance_squared(p);
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, x, y));
+                        }
+                    }
+                }
+            }
+            if let Some((_, x, y)) = best {
+                return Some(self.center(x, y));
+            }
+        }
+        None
+    }
+
+    /// Every cell that can be reached from `from` (flood fill).
+    pub fn reachable(&self, from: Vec2) -> Vec<bool> {
+        let mut seen = vec![false; self.width * self.height];
+        let Some(start) = (if self.is_free(from) {
+            Some(from)
+        } else {
+            self.nearest_free(from)
+        }) else {
+            return seen;
+        };
+        let Some((sx, sy)) = self.cell_of(start) else {
+            return seen;
+        };
+        let w = self.width;
+        let mut stack = vec![sy * w + sx];
+        seen[sy * w + sx] = true;
+        while let Some(i) = stack.pop() {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= self.height as i64 {
+                    continue;
+                }
+                let n = ny as usize * w + nx as usize;
+                if !seen[n] && self.cost[n] != BLOCKED {
+                    seen[n] = true;
+                    stack.push(n);
+                }
+            }
+        }
+        seen
+    }
+
+    /// True if a straight line from a to b only crosses free cells.
+    pub fn line_free(&self, a: Vec2, b: Vec2) -> bool {
+        self.line_within(a, b, u8::MAX)
+    }
+
+    /// True if a straight line from a to b only crosses free cells that
+    /// cost at most `max_cost` (so a shortcut doesn't leave the road).
+    pub fn line_within(&self, a: Vec2, b: Vec2, max_cost: u8) -> bool {
+        let steps = ((b - a).length() / (self.cell * 0.4)).ceil().max(1.0) as usize;
+        (0..=steps).all(|i| {
+            self.cell_of(a.lerp(b, i as f32 / steps as f32))
+                .map(|(x, y)| self.cost[y * self.width + x])
+                .is_some_and(|c| c != BLOCKED && c <= max_cost)
+        })
+    }
+
+    /// Shortest path from `from` to `to`, straightened. The end point moves
+    /// to the nearest free spot if `to` is blocked.
+    pub fn find_path(&self, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+        let start = if self.is_free(from) {
+            from
+        } else {
+            self.nearest_free(from)?
+        };
+        let goal = if self.is_free(to) {
+            to
+        } else {
+            self.nearest_free(to)?
+        };
+        let (sx, sy) = self.cell_of(start)?;
+        let (gx, gy) = self.cell_of(goal)?;
+        let (w, h) = (self.width, self.height);
+        let s = sy * w + sx;
+        let g = gy * w + gx;
+
+        let mut dist = vec![f32::INFINITY; w * h];
+        let mut came = vec![usize::MAX; w * h];
+        let mut open = BinaryHeap::new();
+        dist[s] = 0.0;
+        let heur = |i: usize| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let (dx, dy) = ((x - gx as f32).abs(), (y - gy as f32).abs());
+            // octile distance with the cheapest (road) cost
+            6.0 * (dx.max(dy) + 0.414 * dx.min(dy))
+        };
+        open.push(Node { f: heur(s), idx: s });
+        const DIRS: [(i32, i32, f32); 8] = [
+            (1, 0, 1.0),
+            (-1, 0, 1.0),
+            (0, 1, 1.0),
+            (0, -1, 1.0),
+            (1, 1, 1.414),
+            (1, -1, 1.414),
+            (-1, 1, 1.414),
+            (-1, -1, 1.414),
+        ];
+        while let Some(Node { idx, .. }) = open.pop() {
+            if idx == g {
+                break;
+            }
+            let (x, y) = ((idx % w) as i32, (idx / w) as i32);
+            for (dx, dy, len) in DIRS {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let n = ny as usize * w + nx as usize;
+                let c = self.cost[n];
+                if c == BLOCKED {
+                    continue;
+                }
+                // no cutting corners past blocked cells
+                if dx != 0 && dy != 0 {
+                    let a = y as usize * w + nx as usize;
+                    let b = ny as usize * w + x as usize;
+                    if self.cost[a] == BLOCKED || self.cost[b] == BLOCKED {
+                        continue;
+                    }
+                }
+                let nd = dist[idx] + len * c as f32;
+                if nd < dist[n] {
+                    dist[n] = nd;
+                    came[n] = idx;
+                    open.push(Node {
+                        f: nd + heur(n),
+                        idx: n,
+                    });
+                }
+            }
+        }
+        if came[g] == usize::MAX && g != s {
+            return None;
+        }
+        let mut cells = vec![g];
+        let mut cur = g;
+        while cur != s {
+            cur = came[cur];
+            cells.push(cur);
+        }
+        cells.reverse();
+        let mut raw: Vec<Vec2> = cells.iter().map(|&i| self.center(i % w, i / w)).collect();
+        raw[0] = start;
+        *raw.last_mut().unwrap() = goal;
+
+        // string pulling: skip points while the straight line stays free
+        // (and on ground no worse than the path it replaces)
+        let costs: Vec<u8> = cells.iter().map(|&i| self.cost[i]).collect();
+        let mut path = vec![raw[0]];
+        let mut i = 0;
+        while i < raw.len() - 1 {
+            let mut j = raw.len() - 1;
+            while j > i + 1 {
+                let worst = costs[i..=j].iter().copied().max().unwrap_or(u8::MAX);
+                if self.line_within(raw[i], raw[j], worst) {
+                    break;
+                }
+                j -= 1;
+            }
+            path.push(raw[j]);
+            i = j;
+        }
+        Some(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_grid(w: usize, h: usize) -> NavGrid {
+        let mut g = NavGrid {
+            origin: Vec2::ZERO,
+            cell: 100.0,
+            width: w,
+            height: h,
+            cost: vec![10; w * h],
+        };
+        for y in 0..h {
+            for x in 0..w {
+                if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                    g.cost[y * w + x] = BLOCKED;
+                }
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn straight_path_when_open() {
+        let g = open_grid(20, 20);
+        let p = g
+            .find_path(Vec2::new(250.0, 250.0), Vec2::new(1650.0, 1650.0))
+            .unwrap();
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn goes_around_wall() {
+        let mut g = open_grid(20, 20);
+        // wall across x = 10 except a gap near the top
+        for y in 0..17 {
+            g.cost[y * 20 + 10] = BLOCKED;
+        }
+        let p = g
+            .find_path(Vec2::new(250.0, 250.0), Vec2::new(1650.0, 250.0))
+            .unwrap();
+        assert!(p.len() > 2);
+        for w in p.windows(2) {
+            assert!(g.line_free(w[0], w[1]));
+        }
+        assert!(p.iter().any(|q| q.y > 1650.0));
+    }
+
+    #[test]
+    fn flood_fill_stops_at_walls() {
+        let mut g = open_grid(20, 20);
+        for y in 0..20 {
+            g.cost[y * 20 + 10] = BLOCKED;
+        }
+        let r = g.reachable(Vec2::new(250.0, 250.0));
+        assert!(r[5 * 20 + 5]);
+        assert!(!r[5 * 20 + 15]);
+    }
+
+    #[test]
+    fn blocked_goal_moves_to_nearest_free() {
+        let mut g = open_grid(20, 20);
+        g.cost[5 * 20 + 5] = BLOCKED;
+        let p = g
+            .find_path(Vec2::new(250.0, 250.0), Vec2::new(550.0, 550.0))
+            .unwrap();
+        assert!(g.is_free(*p.last().unwrap()));
+    }
+
+    #[test]
+    fn footprint_rotation() {
+        let t = Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let f = Footprint::from_bounds([-200.0, -50.0, 0.0, 200.0, 50.0, 100.0], &t);
+        assert!(f.contains(Vec2::new(1000.0, 190.0), 0.0));
+        assert!(!f.contains(Vec2::new(1190.0, 0.0), 0.0));
+    }
+}

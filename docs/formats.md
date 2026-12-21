@@ -196,6 +196,26 @@ Use `oe api --game <dir> [--mod <name>] --out api.md` to list every function
 the scripts of the game and a mod use. That list is the to-do list for the
 OpenEmergency script engine.
 
+## Units: `Units/Vehicles/<department>/<NNNname>/` ✅
+
+Every unit the player can order has a folder under `Units/Vehicles`, one
+folder per department (`Ambulance`, `Fire Department`, `Police`, `TEC`;
+mods can add their own). The number in front of the folder name sorts the
+order menu. Each folder holds:
+
+* `unit.xml` (UTF-16): `<unit id="...">` with a `<campaign>` and a
+  `<freeplay>` block. Both name the `prototype` (`.e4p`) and give `price`,
+  `speed`, `space`, `loadspace`, `count` and the crew (`personnel`).
+* `big.dds` (128x128 DXT3), `icon_*.dds` (32x64) and `browser_*.dds`:
+  menu pictures (`on`, `ov` = hover, `cl` = clicked, `dis` = disabled).
+
+Vehicles are modelled facing +X; the steering wheels are the ones whose
+`Child` has `VehicleWheel Steering`. Lights in prototypes (`lights/light`):
+`offset "x, y, z"`, `color` (ARGB int), `flashfreq` (flashes/s),
+`flashoffs` (phase), `coronasize`, `lighttype`: 1 = rear/brake light,
+2 = blue light, 3 = headlight, 8/9 = indicators (left/right). Mods put
+light bars on vehicles as `Children` prototypes with their own lights.
+
 ## Specs: `.xml` ✅
 
 Ordinary XML.

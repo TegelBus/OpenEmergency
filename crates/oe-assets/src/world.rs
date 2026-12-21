@@ -10,6 +10,8 @@ use oe_formats::e4p::Prototype;
 use oe_formats::eft::GroundTexture;
 use oe_vfs::Vfs;
 
+use crate::nav::{Footprint, NavGrid};
+
 use crate::{load_model, ModelAsset, Texture, TextureCache};
 
 /// One model placed in the world.
@@ -44,6 +46,10 @@ pub struct WorldAsset {
     pub minimap: Option<Arc<Texture>>,
     /// Water surfaces: interleaved vertices (position, normal, uv) and indices.
     pub water: (Vec<[f32; 8]>, Vec<u32>),
+    /// Where vehicles can drive.
+    pub nav: NavGrid,
+    /// DXT1 mip chains of the ground tiles in use (tile index -> levels).
+    pub ground_mips: HashMap<usize, Vec<Vec<u8>>>,
     pub models: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
     pub stats: WorldStats,
@@ -135,7 +141,14 @@ impl Loader<'_> {
         info
     }
 
-    fn place(&mut self, proto: &str, transform: Mat4, depth: usize, out: &mut Vec<Instance>) {
+    fn place(
+        &mut self,
+        proto: &str,
+        transform: Mat4,
+        depth: usize,
+        out: &mut Vec<Instance>,
+        blockers: &mut Vec<Footprint>,
+    ) {
         if depth > 4 {
             return;
         }
@@ -144,6 +157,9 @@ impl Loader<'_> {
         };
         if let Some(mi) = info.model {
             let asset = &self.models[mi];
+            if depth == 0 && blocks_vehicles(proto, asset.bounds) {
+                blockers.push(Footprint::from_bounds(asset.bounds, &transform));
+            }
             let c = transform.transform_point3(Vec3::from(asset.center()));
             out.push(Instance {
                 model: mi,
@@ -154,7 +170,7 @@ impl Loader<'_> {
             self.stats.invisible += 1;
         }
         for (part, local) in &info.parts {
-            self.place(part, transform * *local, depth + 1, out);
+            self.place(part, transform * *local, depth + 1, out, blockers);
         }
     }
 }
@@ -193,14 +209,37 @@ pub fn load_world(
         stats: WorldStats::default(),
     };
     let mut instances = Vec::new();
+    let mut blockers = Vec::new();
     let total = map.objects.len().max(1);
     for (i, obj) in map.objects.iter().enumerate() {
         if i % 64 == 0 {
-            progress(0.1 + 0.9 * i as f32 / total as f32, "Loading objects");
+            progress(0.1 + 0.75 * i as f32 / total as f32, "Loading objects");
         }
         let t = Mat4::from_translation(Vec3::from(obj.position))
             * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
-        loader.place(&obj.prototype, t, 0, &mut instances);
+        loader.place(&obj.prototype, t, 0, &mut instances, &mut blockers);
+    }
+
+    progress(0.86, "Planning roads");
+    let nav = NavGrid::build(&map, &blockers, 150.0, 130.0);
+
+    progress(0.92, "Preparing ground");
+    let mut ground_mips = HashMap::new();
+    if let Some(g) = &ground {
+        let b = map.bounds();
+        for row in 0..oe_formats::eft::GRID {
+            for col in 0..oe_formats::eft::GRID {
+                let cb = GroundTexture::cell_bounds(col, row);
+                if cb[2] < b[0] || cb[0] > b[3] || cb[3] < b[1] || cb[1] > b[4] {
+                    continue;
+                }
+                if let Some(t) = g.tile_at(col, row) {
+                    ground_mips.entry(t).or_insert_with(|| {
+                        crate::dxt1_mip_chain(g.tile(t), oe_formats::eft::TILE_PIXELS as u32)
+                    });
+                }
+            }
+        }
     }
     progress(1.0, "Done");
 
@@ -221,10 +260,34 @@ pub fn load_world(
         ground,
         minimap,
         water,
+        nav,
+        ground_mips,
         models: loader.models,
         instances,
         stats,
     })
+}
+
+/// Objects vehicles have to drive around.
+fn blocks_vehicles(proto: &str, bounds: [f32; 6]) -> bool {
+    let p = proto.to_lowercase();
+    let solid = [
+        "/houses/",
+        "/openhouses/",
+        "/walls/",
+        "/fences/",
+        "/hedges/",
+        "/trees/",
+        "/industry/",
+        "/construction/",
+        "/vehicles/",
+        "/lanterns/",
+        "/garages/",
+        "/park/",
+    ];
+    let tall = bounds[5] - bounds[2] > 60.0;
+    let big = (bounds[3] - bounds[0]).max(bounds[4] - bounds[1]) > 30.0;
+    solid.iter().any(|s| p.contains(s)) && tall && big
 }
 
 /// Average colour of each DXT1 block is plenty for a minimap.

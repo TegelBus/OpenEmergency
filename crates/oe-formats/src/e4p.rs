@@ -87,6 +87,39 @@ pub struct Part {
     pub position: [f32; 3],
     /// Row-major 3x3 rotation as written in the file.
     pub rotation: [f32; 9],
+    /// Wheels only: this wheel steers.
+    pub steering: bool,
+}
+
+/// A light on an object (`lights/light`): headlights, blue lights, indicators…
+#[derive(Debug, Clone, PartialEq)]
+pub struct Light {
+    /// Position relative to the object.
+    pub offset: [f32; 3],
+    /// ARGB colour.
+    pub color: u32,
+    /// Flashes per second; 0 = steady.
+    pub flash_frequency: f32,
+    /// Phase offset of the flashing (0..1).
+    pub flash_offset: f32,
+    pub corona_size: f32,
+    /// Light type as used by the game (e.g. 2 = blue light, 3 = headlight,
+    /// 1 = rear light, 8/9 = indicators). Not fully mapped yet.
+    pub kind: i32,
+    pub corona: bool,
+}
+
+impl Light {
+    /// Blue / emergency light: flashing and with a blue or red colour.
+    pub fn is_emergency(&self) -> bool {
+        let r = (self.color >> 16) & 0xFF;
+        let g = (self.color >> 8) & 0xFF;
+        let b = self.color & 0xFF;
+        self.flash_frequency > 0.0
+            && (b > r + 40 && b > g || r > g + 80 && r > b + 80)
+            && self.kind != 8
+            && self.kind != 9
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,7 +245,12 @@ impl Prototype {
                         rotation.copy_from_slice(&v);
                     }
                 }
+                let steering = c
+                    .child("VehicleWheel")
+                    .and_then(|w| w.attr_f32("Steering"))
+                    .is_some_and(|v| v != 0.0);
                 out.push(Part {
+                    steering,
                     group: group.to_string(),
                     prototype: file.to_string(),
                     position: [
@@ -225,6 +263,41 @@ impl Prototype {
             }
         }
         out
+    }
+
+    /// Lights defined directly on this prototype (children have their own).
+    pub fn lights(&self) -> Vec<Light> {
+        let Some(group) = self.root.child("lights") else {
+            return Vec::new();
+        };
+        group
+            .children
+            .iter()
+            .filter(|l| l.name.eq_ignore_ascii_case("light"))
+            .map(|l| {
+                let mut offset = [0.0; 3];
+                if let Some(s) = l.attr_str("offset") {
+                    for (o, v) in offset
+                        .iter_mut()
+                        .zip(s.split(',').filter_map(|v| v.trim().parse::<f32>().ok()))
+                    {
+                        *o = v;
+                    }
+                }
+                Light {
+                    offset,
+                    color: match l.attr("color") {
+                        Some(Value::Int(c)) => *c as u32,
+                        _ => 0xFFFF_FFFF,
+                    },
+                    flash_frequency: l.attr_f32("flashfreq").unwrap_or(0.0),
+                    flash_offset: l.attr_f32("flashoffs").unwrap_or(0.0),
+                    corona_size: l.attr_f32("coronasize").unwrap_or(20.0),
+                    kind: l.attr_f32("lighttype").unwrap_or(0.0) as i32,
+                    corona: l.attr_f32("corona").unwrap_or(1.0) != 0.0,
+                }
+            })
+            .collect()
     }
 }
 
@@ -290,6 +363,31 @@ pub(crate) mod tests {
         assert_eq!(parts[0].prototype, "mod:Prototypes/Vehicles/x_wheel.e4p");
         assert_eq!(parts[0].position, [76.5, 0.0, 0.0]);
         assert_eq!(parts[0].rotation[0], -1.0);
+    }
+
+    #[test]
+    fn blue_light_detection() {
+        let blue = Light {
+            offset: [0.0; 3],
+            color: (-16112756i32) as u32, // as in itw.e4p
+            flash_frequency: 2.0,
+            flash_offset: 0.3,
+            corona_size: 70.0,
+            kind: 2,
+            corona: true,
+        };
+        assert!(blue.is_emergency());
+        let indicator = Light {
+            color: (-9556636i32) as u32,
+            kind: 9,
+            ..blue.clone()
+        };
+        assert!(!indicator.is_emergency());
+        let steady = Light {
+            flash_frequency: 0.0,
+            ..blue
+        };
+        assert!(!steady.is_emergency());
     }
 
     #[test]

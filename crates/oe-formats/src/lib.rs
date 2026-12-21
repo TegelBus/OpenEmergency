@@ -8,6 +8,7 @@ pub mod e4p;
 pub mod eft;
 pub mod modinfo;
 pub mod packed;
+pub mod unit;
 pub mod v3o;
 
 pub use packed::{is_packed, pack, unpack, unpack_if_packed};
