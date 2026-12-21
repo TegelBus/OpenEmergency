@@ -2905,8 +2905,8 @@ impl App {
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for g in 0..6 {
-                                let filled = !self.groups[g].is_empty();
+                            for (g, members) in self.groups.iter().enumerate() {
+                                let filled = !members.is_empty();
                                 let text =
                                     RichText::new(format!("{}", g + 1))
                                         .strong()
