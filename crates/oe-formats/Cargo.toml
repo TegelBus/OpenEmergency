@@ -1,0 +1,11 @@
+[package]
+name = "oe-formats"
+description = "Readers for Emergency 3/4 file formats (packed files, V3O models, e4mod.info)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+thiserror.workspace = true

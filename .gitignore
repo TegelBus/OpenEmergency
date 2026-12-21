@@ -1,0 +1,16 @@
+/target
+*.obj
+*.unpacked.*
+*.packed.*
+
+# Never commit files from the original game. OpenEmergency only reads them
+# from a copy that the player owns.
+/Data/
+/Mods/
+*.v3o
+*.V3O
+*.e4m
+*.e4p
+*.eft
+*.e4mod
+*.pscript

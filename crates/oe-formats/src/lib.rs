@@ -1,0 +1,11 @@
+//! Readers for the file formats used by Emergency 3 and Emergency 4.
+//!
+//! Everything here is written from scratch by inspecting files from a legally
+//! owned copy of the game. No original code or assets are included.
+
+pub mod modinfo;
+pub mod packed;
+pub mod v3o;
+
+pub use packed::{is_packed, pack, unpack, unpack_if_packed};
+pub use v3o::Model;

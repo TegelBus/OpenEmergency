@@ -1,0 +1,12 @@
+[package]
+name = "oe-vfs"
+description = "Virtual file system for Emergency 4: base game data with mod folders layered on top"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oe-formats.workspace = true
+walkdir.workspace = true
+thiserror.workspace = true

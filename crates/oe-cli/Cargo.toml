@@ -1,0 +1,18 @@
+[package]
+name = "oe-cli"
+description = "OpenEmergency command-line tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oe"
+path = "src/main.rs"
+
+[dependencies]
+oe-formats.workspace = true
+oe-vfs.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+regex.workspace = true
