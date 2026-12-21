@@ -58,6 +58,18 @@ enum Command {
         #[command(flatten)]
         game: GameArgs,
     },
+    /// Show what is inside a map (.e4m)
+    Map { map: PathBuf },
+    /// Load a whole map with all its objects and report what's missing
+    World {
+        #[command(flatten)]
+        game: GameArgs,
+        /// Map path inside the game, e.g. Maps/freeplay.e4m
+        #[arg(default_value = "Maps/freeplay.e4m")]
+        map: String,
+    },
+    /// Show the tree inside a prototype (.e4p)
+    Proto { prototype: PathBuf },
     /// List the script functions used by the game (and mod) scripts
     Api {
         #[command(flatten)]
@@ -80,6 +92,9 @@ fn main() -> Result<()> {
         Command::Obj { model, output } => cmd_obj(&model, output),
         Command::Scan { game } => cmd_scan(&game),
         Command::Api { game, out } => cmd_api(&game, out),
+        Command::Map { map } => cmd_map(&map),
+        Command::World { game, map } => cmd_world(&game, &map),
+        Command::Proto { prototype } => cmd_proto(&prototype),
     }
 }
 
@@ -262,5 +277,99 @@ fn cmd_api(args: &GameArgs, out: Option<PathBuf>) -> Result<()> {
             println!("  methods:          {}", usage.methods.len());
         }
     }
+    Ok(())
+}
+
+fn cmd_map(path: &Path) -> Result<()> {
+    let map = oe_formats::e4m::Map::parse(&fs::read(path)?)?;
+    let b = map.bounds();
+    println!("{}", path.display());
+    println!("  version:        {:#x} / {}", map.version, map.sub_version);
+    println!("  height map:     {}x{}", map.width, map.height);
+    println!("  ground texture: {}", map.ground_texture);
+    println!(
+        "  size:           {:.0} x {:.0} m",
+        (b[3] - b[0]) / 100.0,
+        (b[4] - b[1]) / 100.0
+    );
+    println!("  prototypes:     {}", map.prototypes.len());
+    println!(
+        "  objects:        {} found, header says {}{}",
+        map.objects.len(),
+        map.object_count,
+        if map.objects.len() as u32 == map.object_count {
+            " (OK)"
+        } else {
+            " (MISMATCH)"
+        }
+    );
+    let mut classes: std::collections::BTreeMap<&str, usize> = Default::default();
+    for a in &map.areas {
+        *classes.entry(a.class.as_str()).or_default() += 1;
+    }
+    println!("  areas:          {} {:?}", map.areas.len(), classes);
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    for o in &map.objects {
+        let k = o.prototype.split('/').nth(1).unwrap_or("?").to_string();
+        *kinds.entry(k).or_default() += 1;
+    }
+    for (k, n) in kinds {
+        println!("    {k:<12} {n}");
+    }
+    Ok(())
+}
+
+fn cmd_proto(path: &Path) -> Result<()> {
+    let p = oe_formats::e4p::Prototype::parse(&fs::read(path)?)?;
+    fn show(n: &oe_formats::e4p::Node, depth: usize) {
+        let pad = "  ".repeat(depth);
+        println!("{pad}[{}]", n.name);
+        for (k, v) in &n.attrs {
+            println!("{pad}  {k} = {v:?}");
+        }
+        for c in &n.children {
+            show(c, depth + 1);
+        }
+    }
+    println!("{}", p.path);
+    show(&p.root, 0);
+    Ok(())
+}
+
+fn cmd_world(args: &GameArgs, map: &str) -> Result<()> {
+    let (vfs, label) = open_vfs(args)?;
+    let start = std::time::Instant::now();
+    let world = oe_assets::load_world(&vfs, map, &|_, _| {}).map_err(anyhow::Error::msg)?;
+    let s = &world.stats;
+    println!(
+        "{map} ({label}) loaded in {:.1}s",
+        start.elapsed().as_secs_f32()
+    );
+    println!("  objects:            {}", s.objects);
+    println!("  drawn instances:    {}", s.instances);
+    println!(
+        "  prototypes:         {} ({} missing)",
+        s.prototypes, s.missing_prototypes
+    );
+    println!(
+        "  models:             {} ({} missing)",
+        s.models, s.missing_models
+    );
+    println!("  skinned (skipped):  {}", s.skinned_skipped);
+    println!("  without model:      {}", s.invisible);
+    println!(
+        "  ground texture:     {}",
+        world
+            .ground
+            .as_ref()
+            .map_or("missing".to_string(), |g| format!(
+                "{}x{} tiles",
+                g.tiles_x, g.tiles_y
+            ))
+    );
+    println!(
+        "  minimap:            {}",
+        if world.minimap.is_some() { "yes" } else { "no" }
+    );
     Ok(())
 }

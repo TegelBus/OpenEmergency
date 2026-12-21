@@ -4,19 +4,25 @@
 mod app;
 mod detect;
 mod renderer;
+mod viewer;
+mod world_renderer;
 
 use std::path::PathBuf;
 
-use app::StartupArgs;
 use eframe::egui;
+use viewer::StartupArgs;
 
-const HELP: &str = "OpenEmergency launcher and model viewer
+const HELP: &str = "OpenEmergency
 
 Usage: OpenEmergency [options]
 
   --game <dir>         Emergency 4 folder (default: auto-detect / last used)
   --mod <name>         activate an installed mod
-  --model <path>       open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
+  --play <map>         start a map right away: freeplay, m01, d02, ...
+  --screen <name>      start on a menu screen: menu, campaign, mods, options
+  --camera x,y,d,yaw,pitch   starting camera (cm, cm, cm, degrees, degrees)
+  --viewer             open the developer model viewer
+  --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
   --screenshot <file>  render one frame to a PNG and exit
   --size <W>x<H>       window size
   --no-textures        start with textures off
@@ -38,7 +44,23 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
         match a.as_str() {
             "--game" => args.game = Some(PathBuf::from(value("--game")?)),
             "--mod" => args.mod_name = Some(value("--mod")?),
-            "--model" => args.model = Some(value("--model")?),
+            "--model" => {
+                args.model = Some(value("--model")?);
+                args.viewer = true;
+            }
+            "--viewer" => args.viewer = true,
+            "--play" => args.start_map = Some(value("--play")?),
+            "--screen" => args.screen = Some(value("--screen")?),
+            "--camera" => {
+                let v: Vec<f32> = value("--camera")?
+                    .split(',')
+                    .filter_map(|s| s.trim().parse().ok())
+                    .collect();
+                let c: [f32; 5] = v
+                    .try_into()
+                    .map_err(|_| "--camera expects x,y,distance,yaw,pitch")?;
+                args.camera = Some(c);
+            }
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--no-textures" => args.no_textures = true,
             "--msaa" => msaa = value("--msaa")?.parse().map_err(|_| "bad --msaa value")?,
@@ -117,7 +139,7 @@ fn main() -> eframe::Result {
             "OpenEmergency"
         },
         options,
-        Box::new(move |cc| Ok(Box::new(app::OpenEmergencyApp::new(cc, args)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
     );
 
     // Some graphics drivers (and virtual machines) offer no anti-aliased

@@ -37,6 +37,36 @@ impl Texture {
     }
 }
 
+impl Texture {
+    /// Halve the size (box filter) until neither side exceeds `max`.
+    pub fn limit_size(self, max: u32) -> Texture {
+        let mut t = self;
+        while (t.width > max || t.height > max) && t.width >= 2 && t.height >= 2 {
+            let (w, h) = (t.width / 2, t.height / 2);
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            let src = |x: u32, y: u32, c: u32| t.rgba[((y * t.width + x) * 4 + c) as usize] as u32;
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..4 {
+                        let sum = src(2 * x, 2 * y, c)
+                            + src(2 * x + 1, 2 * y, c)
+                            + src(2 * x, 2 * y + 1, c)
+                            + src(2 * x + 1, 2 * y + 1, c);
+                        out.push((sum / 4) as u8);
+                    }
+                }
+            }
+            t = Texture {
+                width: w,
+                height: h,
+                rgba: out,
+                has_alpha: t.has_alpha,
+            };
+        }
+        t
+    }
+}
+
 /// Decode a texture file. `name` is only used to pick the format by extension
 /// when the file has no recognizable magic.
 pub fn decode_texture(data: &[u8], name: &str) -> Result<Texture, String> {
@@ -142,6 +172,15 @@ pub fn decode_dds(data: &[u8]) -> Result<Texture, String> {
     }
     Err(format!(
         "unsupported DDS pixel format (flags {pf_flags:#x})"
+    ))
+}
+
+/// Decode raw DXT1 blocks (as used by map ground tiles) to RGBA.
+pub fn decode_dxt1(data: &[u8], width: u32, height: u32) -> Result<Texture, String> {
+    Ok(Texture::new(
+        width,
+        height,
+        decode_bc(data, width, height, Bc::Dxt1)?,
     ))
 }
 
@@ -309,6 +348,14 @@ mod tests {
         let t = decode_dds(&d).unwrap();
         assert!(t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
         assert_eq!(&t.rgba[0..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn limits_size() {
+        let t = Texture::new(8, 4, vec![200; 8 * 4 * 4]).limit_size(2);
+        assert_eq!((t.width, t.height), (2, 1));
+        assert_eq!(t.rgba.len(), 8);
+        assert_eq!(t.rgba[0], 200);
     }
 
     #[test]

@@ -12,26 +12,37 @@ from your own copy of the game.
 
 ## Status
 
-Very early. What works today:
+Pre-alpha. You can start **Free Play** or any campaign mission's map, with or
+without a mod, and fly over the world. There is no gameplay yet.
 
 | Part | Status |
 |---|---|
-| Launcher (finds the game, pick a mod, start original game) | ✅ |
-| 3D model viewer with textures | ✅ |
-| Unpack/pack "locked" files (`.v3o`, `.pscript`) | ✅ |
-| Read `.v3o` models (geometry, materials, bounds) | ✅ |
+| Main menu, mod selection, options, loading screen | ✅ |
+| Finds Steam/GOG install, starts the original game | ✅ |
+| Maps: terrain, ground texture, water, all objects placed | ✅ |
+| Buildings, vehicles with wheels/doors, trees, props | ✅ |
+| Strategy camera, minimap | ✅ |
+| Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
-| Export models to `.obj` (Blender) | ✅ |
-| Virtual file system with mod overlay and `mod:` paths | ✅ |
-| List installed mods (`e4mod.info`) | ✅ |
-| Script API usage report | ✅ |
-| Skeleton structure of persons | 🟡 decoded, rest pose needs `.vmo` |
-| Door/muscle animations | ⏳ |
-| `.eft` textures | ⏳ |
-| `.e4p` prototypes (doors/wheels in place) | ⏳ |
-| `.e4m` maps | ⏳ |
+| Persons (skinned models, need `.vmo` animations) | ⏳ |
+| Lights, particles, fire, smoke | ⏳ |
+| Units, selection, driving, pathfinding | ⏳ |
+| Script engine (missions, mod scripts) | ⏳ |
 | `.e4mod` packages | ⏳ |
-| Game engine / script engine | ⏳ |
+
+Developer tools: a model viewer (Options → Model viewer) and the `oe`
+command-line tool.
+
+## Controls
+
+| | |
+|---|---|
+| Move | W A S D, arrow keys, mouse at the screen edge, or left-drag |
+| Rotate | Q / E, or right-drag |
+| Tilt | R / F |
+| Zoom | mouse wheel |
+| Jump | click the minimap |
+| Menu | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.
 
@@ -54,10 +65,10 @@ cargo test
 
 This builds two programs in `target/release/`:
 
-* `OpenEmergency` (`OpenEmergency.exe`): the launcher and model viewer.
+* `OpenEmergency` (`OpenEmergency.exe`): the game.
 * `oe` (`oe.exe`): command-line tools.
 
-`OpenEmergency --help` lists options such as `--mod`, `--model` and
+`OpenEmergency --help` lists options such as `--mod`, `--play freeplay` and
 `--screenshot` (render one frame to a PNG, used for testing).
 
 ## The `oe` tool
@@ -77,6 +88,9 @@ oe info  path/to/model.v3o               # what's inside a model
 oe obj   path/to/model.v3o               # convert to model.obj for Blender
 oe unpack path/to/model.v3o              # write model.unpacked.v3o (readable text)
 oe unpack --pack path/to/model.v3o       # pack it again
+oe map path/to/freeplay.e4m              # what's inside a map
+oe world --mod egmond                    # load a whole map and report what's missing
+oe proto path/to/itw.e4p                 # print a prototype's tree
 ```
 
 `--mod` accepts the folder name or part of it.
@@ -89,7 +103,7 @@ crates/
   oe-vfs/       game folder + mod overlay, case-insensitive like Windows
   oe-assets/    models + textures ready for rendering (DDS decoder)
   oe-cli/       the `oe` command-line tool
-  openemergency/  the OpenEmergency app (egui + OpenGL)
+  openemergency/  the game (egui + OpenGL): menus, world renderer, model viewer
 docs/
   formats.md    file format notes
 ```

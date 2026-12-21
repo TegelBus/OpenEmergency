@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 oe-formats.workspace = true
 oe-vfs.workspace = true
+oe-assets.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 regex.workspace = true

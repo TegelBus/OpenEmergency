@@ -3,6 +3,9 @@
 //! Everything here is written from scratch by inspecting files from a legally
 //! owned copy of the game. No original code or assets are included.
 
+pub mod e4m;
+pub mod e4p;
+pub mod eft;
 pub mod modinfo;
 pub mod packed;
 pub mod v3o;

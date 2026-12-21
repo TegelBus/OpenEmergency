@@ -1745,6 +1745,7 @@ dependencies = [
 name = "oe-assets"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "image",
  "oe-formats",
  "oe-vfs",
@@ -1757,6 +1758,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "oe-assets",
  "oe-formats",
  "oe-vfs",
  "regex",

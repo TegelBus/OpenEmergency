@@ -2,6 +2,7 @@
 //! triangles grouped per surface, each with its decoded RGBA texture.
 
 pub mod texture;
+pub mod world;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use oe_formats::Model;
 use oe_vfs::Vfs;
 use thiserror::Error;
 
-pub use texture::{decode_texture, Texture};
+pub use texture::{decode_dxt1, decode_texture, Texture};
+pub use world::{load_world, Instance, WorldAsset};
 
 #[derive(Debug, Error)]
 pub enum AssetError {
@@ -74,6 +76,8 @@ impl ModelAsset {
 pub struct TextureCache {
     by_file_name: HashMap<String, Vec<String>>,
     loaded: HashMap<String, Option<Arc<Texture>>>,
+    /// Textures larger than this are scaled down when loaded.
+    pub max_size: u32,
 }
 
 const TEXTURE_EXTENSIONS: [&str; 6] = ["dds", "png", "tga", "bmp", "jpg", "jpeg"];
@@ -98,6 +102,7 @@ impl TextureCache {
         TextureCache {
             by_file_name,
             loaded: HashMap::new(),
+            max_size: 4096,
         }
     }
 
@@ -150,7 +155,7 @@ impl TextureCache {
             .read(path)
             .ok()
             .and_then(|data| decode_texture(&data, path).ok())
-            .map(Arc::new);
+            .map(|t| Arc::new(t.limit_size(self.max_size)));
         self.loaded.insert(path.to_string(), tex.clone());
         tex
     }

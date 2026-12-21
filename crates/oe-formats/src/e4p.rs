@@ -1,0 +1,301 @@
+//! Prototypes (`.e4p`): what an object *is*: its model, parts (wheels,
+//! doors, children), lights, commands and many properties.
+//!
+//! The file is a tree:
+//!
+//! ```text
+//! file  := wstr own_path, u32 version (1), node
+//! node  := u32 kind (1), wstr name, u32 n_children, node * n_children,
+//!          u32 n_attrs, attr * n_attrs
+//! attr  := wstr name, u32 type, value
+//!          type 1 = i32, 2 = f32, 4 = wstr
+//! wstr  := u32 length (UTF-16 code units), UTF-16LE text (no terminator)
+//! ```
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum E4pError {
+    #[error("unexpected end of file at {0:#x}")]
+    Eof(usize),
+    #[error("unknown attribute type {kind} for {name:?} at {offset:#x}")]
+    AttrType {
+        kind: u32,
+        name: String,
+        offset: usize,
+    },
+    #[error("string too long at {0:#x}")]
+    BadString(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Int(i32),
+    Float(f32),
+    Str(String),
+}
+
+impl Value {
+    pub fn as_f32(&self) -> Option<f32> {
+        match self {
+            Value::Int(i) => Some(*i as f32),
+            Value::Float(f) => Some(*f),
+            Value::Str(s) => s.trim().parse().ok(),
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    pub kind: u32,
+    pub name: String,
+    pub children: Vec<Node>,
+    pub attrs: Vec<(String, Value)>,
+}
+
+impl Node {
+    pub fn attr(&self, name: &str) -> Option<&Value> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+    pub fn attr_str(&self, name: &str) -> Option<&str> {
+        self.attr(name)?.as_str()
+    }
+    pub fn attr_f32(&self, name: &str) -> Option<f32> {
+        self.attr(name)?.as_f32()
+    }
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A part attached to an object: wheel, door or generic child.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub group: String,
+    pub prototype: String,
+    pub position: [f32; 3],
+    /// Row-major 3x3 rotation as written in the file.
+    pub rotation: [f32; 9],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prototype {
+    pub path: String,
+    pub version: u32,
+    pub root: Node,
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    o: usize,
+}
+
+impl Reader<'_> {
+    fn u32(&mut self) -> Result<u32, E4pError> {
+        let s = self
+            .b
+            .get(self.o..self.o + 4)
+            .ok_or(E4pError::Eof(self.o))?;
+        self.o += 4;
+        Ok(u32::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn wstr(&mut self) -> Result<String, E4pError> {
+        let n = self.u32()? as usize;
+        if n > 1 << 20 {
+            return Err(E4pError::BadString(self.o));
+        }
+        let s = self
+            .b
+            .get(self.o..self.o + 2 * n)
+            .ok_or(E4pError::Eof(self.o))?;
+        self.o += 2 * n;
+        let units: Vec<u16> = s
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
+    fn node(&mut self, depth: usize) -> Result<Node, E4pError> {
+        let kind = self.u32()?;
+        let name = self.wstr()?;
+        let nc = self.u32()? as usize;
+        if nc > 100_000 || depth > 64 {
+            return Err(E4pError::Eof(self.o));
+        }
+        let mut children = Vec::with_capacity(nc.min(256));
+        for _ in 0..nc {
+            children.push(self.node(depth + 1)?);
+        }
+        let na = self.u32()? as usize;
+        let mut attrs = Vec::with_capacity(na.min(256));
+        for _ in 0..na {
+            let an = self.wstr()?;
+            let offset = self.o;
+            let value = match self.u32()? {
+                1 => Value::Int(self.u32()? as i32),
+                2 => Value::Float(f32::from_bits(self.u32()?)),
+                4 => Value::Str(self.wstr()?),
+                kind => {
+                    return Err(E4pError::AttrType {
+                        kind,
+                        name: an,
+                        offset,
+                    })
+                }
+            };
+            attrs.push((an, value));
+        }
+        Ok(Node {
+            kind,
+            name,
+            children,
+            attrs,
+        })
+    }
+}
+
+impl Prototype {
+    pub fn parse(data: &[u8]) -> Result<Prototype, E4pError> {
+        let mut r = Reader { b: data, o: 0 };
+        let path = r.wstr()?;
+        let version = r.u32()?;
+        let root = r.node(0)?;
+        Ok(Prototype {
+            path,
+            version,
+            root,
+        })
+    }
+
+    /// Model file (`mod:Models/...v3o`), if the prototype has a visible model.
+    pub fn model_name(&self) -> Option<&str> {
+        self.root
+            .attr_str("ModelName")
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Wheels, doors and other attached children.
+    pub fn parts(&self) -> Vec<Part> {
+        let mut out = Vec::new();
+        for group in ["Children", "Wheels", "Doors"] {
+            let Some(g) = self.root.child(group) else {
+                continue;
+            };
+            for c in g
+                .children
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case("Child"))
+            {
+                let Some(file) = c.attr_str("Filename").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut rotation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                if let Some(rot) = c.attr_str("Rotation") {
+                    let v: Vec<f32> = rot
+                        .split_whitespace()
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    if v.len() == 9 {
+                        rotation.copy_from_slice(&v);
+                    }
+                }
+                out.push(Part {
+                    group: group.to_string(),
+                    prototype: file.to_string(),
+                    position: [
+                        c.attr_f32("PosX").unwrap_or(0.0),
+                        c.attr_f32("PosY").unwrap_or(0.0),
+                        c.attr_f32("PosZ").unwrap_or(0.0),
+                    ],
+                    rotation,
+                });
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn wstr(out: &mut Vec<u8>, s: &str) {
+        let u: Vec<u16> = s.encode_utf16().collect();
+        out.extend_from_slice(&(u.len() as u32).to_le_bytes());
+        for c in u {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    fn u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn parses_tree() {
+        let mut b = Vec::new();
+        wstr(&mut b, "mod:Prototypes/Vehicles/x.e4p");
+        u32(&mut b, 1);
+        // root
+        u32(&mut b, 1);
+        wstr(&mut b, "Prototype");
+        u32(&mut b, 1); // one child: Wheels
+        {
+            u32(&mut b, 1);
+            wstr(&mut b, "Wheels");
+            u32(&mut b, 1);
+            {
+                u32(&mut b, 1);
+                wstr(&mut b, "Child");
+                u32(&mut b, 0);
+                u32(&mut b, 3);
+                wstr(&mut b, "Filename");
+                u32(&mut b, 4);
+                wstr(&mut b, "mod:Prototypes/Vehicles/x_wheel.e4p");
+                wstr(&mut b, "PosX");
+                u32(&mut b, 2);
+                b.extend_from_slice(&76.5f32.to_le_bytes());
+                wstr(&mut b, "Rotation");
+                u32(&mut b, 4);
+                wstr(&mut b, "-1 0 0 0 -1 0 0 0 1");
+            }
+            u32(&mut b, 0);
+        }
+        u32(&mut b, 2);
+        wstr(&mut b, "ModelName");
+        u32(&mut b, 4);
+        wstr(&mut b, "mod:Models/Vehicles/x.v3o");
+        wstr(&mut b, "NumPassengers");
+        u32(&mut b, 1);
+        u32(&mut b, 4);
+
+        let p = Prototype::parse(&b).unwrap();
+        assert_eq!(p.path, "mod:Prototypes/Vehicles/x.e4p");
+        assert_eq!(p.model_name(), Some("mod:Models/Vehicles/x.v3o"));
+        assert_eq!(p.root.attr("NumPassengers"), Some(&Value::Int(4)));
+        let parts = p.parts();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].prototype, "mod:Prototypes/Vehicles/x_wheel.e4p");
+        assert_eq!(parts[0].position, [76.5, 0.0, 0.0]);
+        assert_eq!(parts[0].rotation[0], -1.0);
+    }
+
+    #[test]
+    fn truncated_is_error() {
+        let mut b = Vec::new();
+        wstr(&mut b, "x");
+        assert!(Prototype::parse(&b).is_err());
+    }
+}

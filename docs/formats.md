@@ -112,16 +112,65 @@ decoded, persons can't be drawn correctly.
 
 Implemented in `oe-formats::v3o`; `oe obj` exports to Wavefront OBJ.
 
-## Prototypes: `.e4p` 🟡
+## Prototypes: `.e4p` ✅
 
-Binary. Starts with a length-prefixed UTF-16 string holding the prototype's
-own path (`mod:Prototypes/Vehicles/Ambulance/itw_door01.e4p`). The rest
-(model reference, children, lights, commands, physics) is still to be mapped.
+A tree of named nodes with typed attributes (implemented in `oe-formats::e4p`):
 
-## Maps: `.e4m` ❌
+```
+file  := wstr own_path, u32 version (1), node
+node  := u32 kind (1), wstr name, u32 n_children, node*, u32 n_attrs, attr*
+attr  := wstr name, u32 type, value       1 = i32, 2 = f32, 4 = wstr
+wstr  := u32 length, UTF-16LE (no terminator)
+```
 
-Binary, magic `EM3M` (shared with Emergency 3), followed by version-like
-fields. Each map comes with a large `.eft` ground texture and a `.dds` minimap.
+The root node is `Prototype`; its attributes include `Name`, `ModelName`
+(`mod:Models/...v3o`), burned model names, `NumPassengers`, `Material`, …
+Child nodes include `Children`, `Wheels` and `Doors` (each with `Child` nodes:
+`Filename`, `PosX/Y/Z`, `Rotation` as 9 numbers in a string), `lights` (type,
+colour, flash frequency, offset, corona texture), `commands`, `animations`,
+`PhysicsObject`.
+
+## Maps: `.e4m` 🟡
+
+Implemented in `oe-formats::e4m`; `oe map <file>` prints a summary.
+
+```
+"EM3M"  u32 0x103  u32 sub_version (291; 292 adds one u8 here)
+u32 ?   u32 width (513)   u32 height (513)
+u16 heights[width*height]       row 0 = north (+Y)
+astr ground texture             e.g. "mod:Maps/freeplay.eft"   (astr = u32 len + bytes)
+u8
+2 x polygon (outer border, inner camera border)
+u32 object_count   u32 table_count   table_count x wstr0 (prototype paths)
+object records …
+```
+
+* **Height map**: covers x, y in **[-16384, 16384] cm**, 64 cm per cell;
+  `z = h * 0.06 - 1981.1875` (verified on several maps to within ~1 cm,
+  mission 17 still differs).
+* **Polygon**: `u32 0x102, u32 n, n x (f32 x, y, z), u32 flags, f32 bbox[6]`.
+* **Objects**: each record contains `wstr0 prototype`, 4 bytes, `f32 x, y, z`,
+  9 x f32 row-major rotation. The record layout around it varies per object
+  type and isn't decoded yet; the loader finds objects by this pattern and
+  the count matches `object_count` on every map tested.
+* **Areas** (virtual objects): `…, f32 height, astr class, u8 0, polygon`.
+  Classes include `Deep Water`, `Shallow Water`, `Road`, `Rails`,
+  `Barricade`, `Freely accessible`, `No vehicles`, `CameraFloor`, … For
+  water the polygon is the bed and `height` the depth, so the surface is at
+  `z + height`.
+* Coordinates are centimetres, Z up.
+
+## Map ground textures: `.eft` ✅
+
+```
+u32 0   u32 0x101   u32 tiles_x   u32 tiles_y
+u32 table[16 * 16]      data tile per cell of the global 16x16 grid (row 0 = north)
+tiles of 512 x 512 px, DXT1, row-major
+```
+
+The global grid has the same extent as the height map, so each cell is
+2048 x 2048 cm. Smaller maps repeat in the table. Implemented in
+`oe-formats::eft`.
 
 ## Textures: `.dds`, `.png`, `.tga`, `.bmp` ✅
 
@@ -130,10 +179,11 @@ The base game uses DDS (DXT1, DXT3 with alpha for persons). Mods use DDS, PNG
 it lives next to the model. Names are matched case-insensitively. UV (0,0)
 is the **top-left** of the image (DirectX convention).
 
-## Textures: `.eft` 🟡
+## Model textures: `.eft` 🟡
 
-DXT/S3TC data in a custom container. Reverse engineered by the community:
-[LibEFT / EFTXplorer](https://github.com/FuzzyQuils/libeft). Still to be ported.
+Model textures can also be `.eft` (a different layout from map ground
+textures). Reverse engineered by the community:
+[LibEFT / EFTXplorer](https://github.com/FuzzyQuils/libeft). Not ported yet.
 
 ## Scripts: `.script` / `.pscript` 🟡
 

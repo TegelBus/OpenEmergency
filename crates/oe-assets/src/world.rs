@@ -1,0 +1,407 @@
+//! Loads a complete map: terrain, ground texture, minimap and every object
+//! with its model and parts (doors, wheels, children) placed in the world.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::{Mat3, Mat4, Vec3};
+use oe_formats::e4m::Map;
+use oe_formats::e4p::Prototype;
+use oe_formats::eft::GroundTexture;
+use oe_vfs::Vfs;
+
+use crate::{load_model, ModelAsset, Texture, TextureCache};
+
+/// One model placed in the world.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    /// Index into [`WorldAsset::models`].
+    pub model: usize,
+    /// Column-major model-to-world matrix.
+    pub transform: [f32; 16],
+    /// Bounding sphere in world space (centre xyz, radius).
+    pub sphere: [f32; 4],
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WorldStats {
+    pub objects: usize,
+    pub instances: usize,
+    pub prototypes: usize,
+    pub models: usize,
+    pub missing_prototypes: usize,
+    pub missing_models: usize,
+    pub skinned_skipped: usize,
+    pub invisible: usize,
+}
+
+pub struct WorldAsset {
+    pub name: String,
+    pub map: Map,
+    pub ground: Option<GroundTexture>,
+    /// Top-down picture of the map (built from the ground texture), covering
+    /// the outer border's bounding box.
+    pub minimap: Option<Arc<Texture>>,
+    /// Water surfaces: interleaved vertices (position, normal, uv) and indices.
+    pub water: (Vec<[f32; 8]>, Vec<u32>),
+    pub models: Vec<Arc<ModelAsset>>,
+    pub instances: Vec<Instance>,
+    pub stats: WorldStats,
+}
+
+/// Interpret a row-major 3x3 rotation from the game files.
+///
+/// The game stores rotations as row-major matrices whose *rows* are the
+/// object's local axes (DirectX convention, row vectors), so as a column
+/// matrix for `M * v` it is the transpose.
+pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
+    Mat3::from_cols_array(m)
+}
+
+struct ProtoInfo {
+    model: Option<usize>,
+    parts: Vec<(String, Mat4)>,
+}
+
+struct Loader<'a> {
+    vfs: &'a Vfs,
+    textures: TextureCache,
+    protos: HashMap<String, Option<Arc<ProtoInfo>>>,
+    model_index: HashMap<String, Option<usize>>,
+    models: Vec<Arc<ModelAsset>>,
+    stats: WorldStats,
+}
+
+impl Loader<'_> {
+    fn model(&mut self, path: &str) -> Option<usize> {
+        let key = oe_vfs::normalize(path);
+        if let Some(m) = self.model_index.get(&key) {
+            return *m;
+        }
+        let result = match load_model(self.vfs, &mut self.textures, path) {
+            Ok(asset) if asset.skinned => {
+                self.stats.skinned_skipped += 1;
+                None
+            }
+            Ok(asset) => {
+                self.models.push(Arc::new(asset));
+                Some(self.models.len() - 1)
+            }
+            Err(_) => {
+                self.stats.missing_models += 1;
+                None
+            }
+        };
+        self.model_index.insert(key, result);
+        result
+    }
+
+    fn prototype(&mut self, path: &str) -> Option<Arc<ProtoInfo>> {
+        let key = oe_vfs::normalize(path);
+        if let Some(p) = self.protos.get(&key) {
+            return p.clone();
+        }
+        // insert a placeholder first so self-referencing prototypes can't loop
+        self.protos.insert(key.clone(), None);
+        let info = match self
+            .vfs
+            .read(path)
+            .ok()
+            .and_then(|d| Prototype::parse(&d).ok())
+        {
+            Some(proto) => {
+                let model = proto
+                    .model_name()
+                    .map(str::to_string)
+                    .and_then(|m| self.model(&m));
+                let parts = proto
+                    .parts()
+                    .into_iter()
+                    .map(|p| {
+                        let rot = rotation_from_rows(&p.rotation);
+                        let m =
+                            Mat4::from_translation(Vec3::from(p.position)) * Mat4::from_mat3(rot);
+                        (p.prototype, m)
+                    })
+                    .collect();
+                Some(Arc::new(ProtoInfo { model, parts }))
+            }
+            None => {
+                self.stats.missing_prototypes += 1;
+                None
+            }
+        };
+        self.protos.insert(key, info.clone());
+        info
+    }
+
+    fn place(&mut self, proto: &str, transform: Mat4, depth: usize, out: &mut Vec<Instance>) {
+        if depth > 4 {
+            return;
+        }
+        let Some(info) = self.prototype(proto) else {
+            return;
+        };
+        if let Some(mi) = info.model {
+            let asset = &self.models[mi];
+            let c = transform.transform_point3(Vec3::from(asset.center()));
+            out.push(Instance {
+                model: mi,
+                transform: transform.to_cols_array(),
+                sphere: [c.x, c.y, c.z, asset.radius()],
+            });
+        } else if depth == 0 {
+            self.stats.invisible += 1;
+        }
+        for (part, local) in &info.parts {
+            self.place(part, transform * *local, depth + 1, out);
+        }
+    }
+}
+
+/// Load a map through the virtual file system. `progress` gets a value in
+/// 0..=1 and a short description; it is called often, keep it cheap.
+pub fn load_world(
+    vfs: &Vfs,
+    map_path: &str,
+    progress: &dyn Fn(f32, &str),
+) -> Result<WorldAsset, String> {
+    progress(0.0, "Reading map");
+    let data = vfs.read(map_path).map_err(|e| e.to_string())?;
+    let map = Map::parse(&data).map_err(|e| format!("{map_path}: {e}"))?;
+    drop(data);
+
+    progress(0.05, "Reading ground texture");
+    let ground = vfs
+        .read(&map.ground_texture)
+        .ok()
+        .and_then(|d| GroundTexture::parse(d).ok());
+    let minimap = ground
+        .as_ref()
+        .map(|g| Arc::new(build_minimap(&map, g, 320)));
+    let water = water_mesh(&map);
+
+    let mut textures = TextureCache::new(vfs);
+    // A whole map can use hundreds of textures; keep memory in check.
+    textures.max_size = 1024;
+    let mut loader = Loader {
+        vfs,
+        textures,
+        protos: HashMap::new(),
+        model_index: HashMap::new(),
+        models: Vec::new(),
+        stats: WorldStats::default(),
+    };
+    let mut instances = Vec::new();
+    let total = map.objects.len().max(1);
+    for (i, obj) in map.objects.iter().enumerate() {
+        if i % 64 == 0 {
+            progress(0.1 + 0.9 * i as f32 / total as f32, "Loading objects");
+        }
+        let t = Mat4::from_translation(Vec3::from(obj.position))
+            * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
+        loader.place(&obj.prototype, t, 0, &mut instances);
+    }
+    progress(1.0, "Done");
+
+    let mut stats = loader.stats;
+    stats.objects = map.objects.len();
+    stats.instances = instances.len();
+    stats.prototypes = loader.protos.len();
+    stats.models = loader.models.len();
+    let name = oe_vfs::normalize(map_path)
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(".e4m")
+        .to_string();
+    Ok(WorldAsset {
+        name,
+        map,
+        ground,
+        minimap,
+        water,
+        models: loader.models,
+        instances,
+        stats,
+    })
+}
+
+/// Average colour of each DXT1 block is plenty for a minimap.
+fn dxt1_block_color(block: &[u8]) -> [u8; 3] {
+    let c = |lo: u8, hi: u8| {
+        let v = u16::from_le_bytes([lo, hi]) as u32;
+        [
+            ((v >> 11) & 31) * 255 / 31,
+            ((v >> 5) & 63) * 255 / 63,
+            (v & 31) * 255 / 31,
+        ]
+    };
+    let (a, b) = (c(block[0], block[1]), c(block[2], block[3]));
+    [
+        ((a[0] + b[0]) / 2) as u8,
+        ((a[1] + b[1]) / 2) as u8,
+        ((a[2] + b[2]) / 2) as u8,
+    ]
+}
+
+/// Build a top-down minimap from the ground texture, `size` pixels on the
+/// longest side, covering the map's outer border.
+pub fn build_minimap(map: &Map, ground: &GroundTexture, size: u32) -> Texture {
+    use oe_formats::eft::{GRID, TILE_PIXELS};
+    let b = map.bounds();
+    let (w_world, h_world) = ((b[3] - b[0]).max(1.0), (b[4] - b[1]).max(1.0));
+    let (w, h) = if w_world >= h_world {
+        (
+            size,
+            ((size as f32 * h_world / w_world).round() as u32).max(1),
+        )
+    } else {
+        (
+            ((size as f32 * w_world / h_world).round() as u32).max(1),
+            size,
+        )
+    };
+    let half = oe_formats::e4m::WORLD_HALF_SIZE;
+    let cell = 2.0 * half / GRID as f32;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for py in 0..h {
+        for px in 0..w {
+            let x = b[0] + (px as f32 + 0.5) / w as f32 * w_world;
+            let y = b[4] - (py as f32 + 0.5) / h as f32 * h_world;
+            let gx = ((x + half) / cell).clamp(0.0, GRID as f32 - 0.001);
+            let gy = ((half - y) / cell).clamp(0.0, GRID as f32 - 0.001);
+            let color = ground
+                .tile_at(gx as usize, gy as usize)
+                .map(|t| {
+                    let tx = ((gx.fract()) * TILE_PIXELS as f32) as usize / 4;
+                    let ty = ((gy.fract()) * TILE_PIXELS as f32) as usize / 4;
+                    let blocks_per_row = TILE_PIXELS / 4;
+                    let o = (ty * blocks_per_row + tx) * 8;
+                    dxt1_block_color(&ground.tile(t)[o..o + 8])
+                })
+                .unwrap_or([40, 44, 52]);
+            rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    // tint water areas so rivers read clearly on the map
+    Texture {
+        width: w,
+        height: h,
+        rgba,
+        has_alpha: false,
+    }
+}
+
+/// Triangulate a simple polygon (x, y only) by ear clipping.
+pub fn triangulate(points: &[[f32; 3]]) -> Vec<u32> {
+    let n = points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    let mut idx: Vec<usize> = (0..n).collect();
+    if area < 0.0 {
+        idx.reverse();
+    }
+    let cross = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let inside = |p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+        cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
+    };
+    let mut out = Vec::with_capacity((n - 2) * 3);
+    let mut guard = 0;
+    while idx.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (a, b, c) = (points[ia], points[ib], points[ic]);
+            if cross(a, b, c) <= 0.0 {
+                continue; // reflex corner
+            }
+            let blocked = idx
+                .iter()
+                .any(|&j| j != ia && j != ib && j != ic && inside(points[j], a, b, c));
+            if blocked {
+                continue;
+            }
+            out.extend_from_slice(&[ia as u32, ib as u32, ic as u32]);
+            idx.remove(i);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if idx.len() == 3 {
+        out.extend_from_slice(&[idx[0] as u32, idx[1] as u32, idx[2] as u32]);
+    } else if idx.len() > 3 {
+        // degenerate polygon: fan the rest so nothing disappears
+        for k in 1..idx.len() - 1 {
+            out.extend_from_slice(&[idx[0] as u32, idx[k] as u32, idx[k + 1] as u32]);
+        }
+    }
+    out
+}
+
+fn water_mesh(map: &Map) -> (Vec<[f32; 8]>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for area in map.areas.iter().filter(|a| a.is_water()) {
+        let base = vertices.len() as u32;
+        for p in &area.points {
+            let z = p[2] + area.height;
+            vertices.push([p[0], p[1], z, 0.0, 0.0, 1.0, p[0] / 1000.0, p[1] / 1000.0]);
+        }
+        indices.extend(triangulate(&area.points).into_iter().map(|i| i + base));
+    }
+    (vertices, indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangulates_concave_polygon() {
+        // an L shape: 6 corners, 4 triangles, area 3
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let tris = triangulate(&pts);
+        assert_eq!(tris.len(), 12);
+        let area: f32 = tris
+            .chunks(3)
+            .map(|t| {
+                let (a, b, c) = (pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum();
+        assert!((area - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clockwise_input_works() {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        assert_eq!(triangulate(&pts).len(), 6);
+    }
+}
