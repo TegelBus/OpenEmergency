@@ -53,13 +53,13 @@ command-line tool.
 
 | | |
 |---|---|
-| Move | W A S D, arrow keys, mouse at the screen edge, or left-drag |
+| Move | W A S D, arrow keys, mouse at the screen edge, or middle-drag |
 | Rotate | Q / E, or right-drag |
 | Tilt | R / F |
 | Zoom | mouse wheel |
 | Jump | click the minimap |
 | Order a unit | click it in the bar at the bottom, then click on the map |
-| Select a vehicle | left-click it |
+| Select | left-click a unit, or drag a box around several (Shift adds) |
 | Drive there | right-click on the map |
 | Blue lights on/off | B |
 | Send home | Delete |

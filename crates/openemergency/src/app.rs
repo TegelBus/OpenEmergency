@@ -104,6 +104,10 @@ pub struct App {
     command_icons: HashMap<String, Option<egui::TextureHandle>>,
     /// A command waiting for the player to click its target.
     targeting: Option<String>,
+    /// Where a left-drag selection box started (screen position).
+    drag_start: Option<Pos2>,
+    /// More vehicles in the selection (box select), next to `selected`.
+    group: Vec<u32>,
     /// Index into `catalog` of the unit being ordered (waiting for a click).
     placing: Option<usize>,
     next_id: u32,
@@ -190,6 +194,8 @@ impl App {
             warned: Default::default(),
             command_icons: HashMap::new(),
             targeting: None,
+            drag_start: None,
+            group: Vec::new(),
             placing: None,
             next_id: 1,
             sim_time: 0.0,
@@ -880,6 +886,17 @@ impl App {
             }
         }
         self.department = 0;
+        {
+            let mut per: Vec<(String, usize)> = Vec::new();
+            for u in &self.catalog {
+                match per.iter_mut().find(|(d, _)| *d == u.department) {
+                    Some((_, n)) => *n += 1,
+                    None => per.push((u.department.clone(), 1)),
+                }
+            }
+            let list: Vec<String> = per.iter().map(|(d, n)| format!("{d} {n}")).collect();
+            println!("units to order: {}", list.join(", "));
+        }
         self.personnel = personnel_catalog(&vfs);
         for u in &self.personnel {
             if let Some(icon) = &u.icon {
@@ -947,6 +964,16 @@ impl App {
                 for _ in 0..30 {
                     self.simulate(1.0 / 30.0);
                 }
+                if let Some(v) = self.vehicles.last() {
+                    self.camera.target = v.center();
+                }
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+                self.select_in_rect(screen, screen, 1.6, false);
+                println!(
+                    "box over the screen selects {} persons and {} vehicles",
+                    self.selected_persons.len(),
+                    self.selected.iter().count() + self.group.len()
+                );
                 let out: Vec<u32> = self
                     .persons
                     .iter()
@@ -1214,6 +1241,97 @@ impl App {
         Vec::new()
     }
 
+    /// Left-drag: a selection box like in the original. Returns true while
+    /// the box takes the mouse.
+    fn box_select(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        aspect: f32,
+    ) -> bool {
+        if self.placing.is_some() || self.targeting.is_some() {
+            self.drag_start = None;
+            return false;
+        }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.drag_start = ui.input(|i| i.pointer.press_origin());
+        }
+        let Some(start) = self.drag_start else {
+            return false;
+        };
+        let now = ui.input(|i| i.pointer.interact_pos()).unwrap_or(start);
+        let area = Rect::from_two_pos(start, now);
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if area.width() > 4.0 || area.height() > 4.0 {
+                let p = ui.painter();
+                p.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(90, 200, 120, 30));
+                p.rect_stroke(
+                    area,
+                    0.0,
+                    Stroke::new(1.5, Color32::from_rgb(110, 230, 140)),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            return true;
+        }
+        // released: select what is inside
+        self.drag_start = None;
+        if area.width() < 4.0 && area.height() < 4.0 {
+            return false;
+        }
+        let add = ui.input(|i| i.modifiers.shift);
+        self.select_in_rect(area, rect, aspect, add);
+        true
+    }
+
+    /// Select every unit whose middle is inside `area` (screen space).
+    fn select_in_rect(&mut self, area: Rect, rect: Rect, aspect: f32, add: bool) {
+        let vp = self.camera.view_proj(aspect);
+        let on_screen = |w: Vec3| -> Option<Pos2> {
+            let c = vp * w.extend(1.0);
+            if c.w <= 0.0 {
+                return None;
+            }
+            let n = c.truncate() / c.w;
+            Some(Pos2::new(
+                rect.left() + (n.x * 0.5 + 0.5) * rect.width(),
+                rect.top() + (0.5 - n.y * 0.5) * rect.height(),
+            ))
+        };
+        let persons: Vec<u32> = self
+            .persons
+            .iter()
+            .filter(|p| p.in_vehicle.is_none())
+            .filter(|p| on_screen(p.center()).is_some_and(|s| area.contains(s)))
+            .map(|p| p.id)
+            .collect();
+        let vehicles: Vec<u32> = self
+            .vehicles
+            .iter()
+            .filter(|v| !v.leaving)
+            .filter(|v| on_screen(v.center()).is_some_and(|s| area.contains(s)))
+            .map(|v| v.id)
+            .collect();
+        if !add {
+            self.selected_persons.clear();
+            self.selected = None;
+            self.group.clear();
+        }
+        for p in persons {
+            if !self.selected_persons.contains(&p) {
+                self.selected_persons.push(p);
+            }
+        }
+        for v in vehicles {
+            if self.selected.is_none() {
+                self.selected = Some(v);
+            } else if !self.group.contains(&v) && self.selected != Some(v) {
+                self.group.push(v);
+            }
+        }
+    }
+
     /// The person or vehicle under the pointer, nearest first.
     fn pick_actor(&self, origin: Vec3, dir: Vec3) -> Option<u32> {
         let vehicle = units::pick_vehicle(&self.vehicles, origin, dir).and_then(|id| {
@@ -1232,6 +1350,12 @@ impl App {
 
     fn selected_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.selected.into_iter().collect();
+        ids.extend(
+            self.group
+                .iter()
+                .copied()
+                .filter(|v| Some(*v) != self.selected),
+        );
         ids.extend(self.selected_persons.iter().copied());
         ids
     }
@@ -2198,6 +2322,9 @@ impl App {
                 self.unload(id);
             }
         }
+        if self.box_select(ui, response, rect, aspect) {
+            return;
+        }
         let Some(pos) = response.interact_pointer_pos() else {
             return;
         };
@@ -2224,6 +2351,9 @@ impl App {
                 }
             } else {
                 let shift = ui.input(|i| i.modifiers.shift);
+                if !shift {
+                    self.group.clear();
+                }
                 let vehicle = units::pick_vehicle(&self.vehicles, origin, dir).and_then(|id| {
                     let v = self.vehicles.iter().find(|v| v.id == id)?;
                     Some(((v.center() - origin).dot(dir), id))
@@ -2609,8 +2739,10 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let mut stop = false;
+        // under the vehicle panel when both are selected
+        let top = if self.selected.is_some() { 330.0 } else { 86.0 };
         egui::Area::new(ui.scope_id().with("persons"))
-            .fixed_pos(rect.left_top() + Vec2::new(12.0, 86.0))
+            .fixed_pos(rect.left_top() + Vec2::new(12.0, top))
             .show(&ctx, |ui| {
                 egui::Frame::new()
                     .fill(PANEL)
@@ -2696,7 +2828,7 @@ impl App {
         }
         // scroll at the screen edge, like the original
         if let (Some(p), true) = (pointer, focused) {
-            if rect.contains(p) && !response.dragged() {
+            if rect.contains(p) && !response.dragged() && self.drag_start.is_none() {
                 let edge = 6.0;
                 if p.x < rect.left() + edge {
                     mv -= right;
@@ -2725,14 +2857,13 @@ impl App {
         if keys[7] {
             cam.pitch -= 0.8 * dt;
         }
-        if response.dragged_by(egui::PointerButton::Secondary)
-            || response.dragged_by(egui::PointerButton::Middle)
-        {
+        if response.dragged_by(egui::PointerButton::Secondary) {
             let d = response.drag_delta();
             cam.yaw -= d.x * 0.006;
             cam.pitch += d.y * 0.004;
         }
-        if response.dragged_by(egui::PointerButton::Primary) {
+        // left-drag draws the selection box; the middle button moves the map
+        if response.dragged_by(egui::PointerButton::Middle) {
             let d = response.drag_delta();
             let scale = cam.distance * 0.0012;
             cam.target += right * (-d.x * scale) + forward * (d.y * scale);
