@@ -237,7 +237,7 @@ impl App {
         };
         let injured = self.injured_count();
         let clock = {
-            let minutes = (8.0 * 60.0 + self.sim_time / 2.0) as i64;
+            let minutes = (self.street.params.start_time + self.sim_time / 2.0) as i64;
             format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
         };
         let money = format_money(self.hud.money);
@@ -309,7 +309,7 @@ impl App {
                         st.caption = Some("Injured");
                     }
                     "countdown" => {
-                        st.text = Some("100".into());
+                        st.text = Some(self.street.score.to_string());
                         st.caption = Some("Score");
                     }
                     "bmpCountdownBG" => {}

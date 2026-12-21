@@ -89,6 +89,8 @@ pub struct StartupArgs {
     pub extinguish: bool,
     /// (test) run the rescue chain: 1 treat, 2 lift, 3 load, 4 all.
     pub rescue: u8,
+    /// (test) "police", "hose" or "accident".
+    pub scenario: Option<String>,
     /// (test) give this alarm command from whoever has it (mods)
     pub alarm: Option<String>,
     /// start with the original look (no enhanced graphics)

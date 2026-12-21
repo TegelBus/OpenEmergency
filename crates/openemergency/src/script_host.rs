@@ -25,6 +25,21 @@ const SCRIPT_SPEED: f32 = 88.0;
 /// How far a vehicle's water cannon reaches.
 pub const CANNON_RANGE: f32 = 1500.0;
 
+/// Bits of a vehicle prototype's `Flags`. Extinguisher and hose follow from
+/// comparing the game's vehicles; the order of axe, shears, chainsaw and
+/// jump pad is an assumption (rescue vehicles have all four), just like the
+/// order of road block and flash grenade.
+const EQUIPMENT_BITS: [(&str, u32); 8] = [
+    ("OF_HAS_FIRE_EXTINGUISHER", 16),
+    ("OF_HAS_FIREAXE", 17),
+    ("OF_HAS_SHEARS", 18),
+    ("OF_HAS_CHAINSAW", 19),
+    ("OF_HAS_JUMPPAD", 20),
+    ("OF_HAS_ROADBLOCK", 21),
+    ("OF_HAS_FLASHGRENADE", 22),
+    ("OF_HAS_HOSE", 23),
+];
+
 /// `SetMedicalLifeGain(2.5)` and the like: engine steps in a second. An
 /// estimate: it gives treatment times of about ten seconds.
 const STEPS_PER_SECOND: f32 = 20.0;
@@ -293,7 +308,7 @@ impl CommandDef {
             }
         }
         if let Some(flag) = self.setting_int("SetNeedsCarWithFlagSet") {
-            if w.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag) && !w.exists_fire_vehicle() {
+            if !w.exists_vehicle_with(flag) {
                 return false;
             }
         }
@@ -506,6 +521,7 @@ pub struct ScriptWorld<'a> {
     /// Loads person and vehicle assets for `Game::CreatePerson/Vehicle`.
     pub spawner: &'a mut dyn Spawner,
     pub next_id: &'a mut u32,
+    pub hydrants: &'a [(u32, Vec3)],
 }
 
 /// Map areas (virtual objects) get ids from here on.
@@ -562,7 +578,7 @@ impl ScriptWorld<'_> {
         if let Some(i) = self.persons.iter().position(|p| p.id == id) {
             return Ent::Person(i);
         }
-        if self.fires.object(id as i64).is_some() {
+        if self.fires.object(id as i64).is_some() || self.hydrant(id as i64).is_some() {
             return Ent::Object;
         }
         let v = id as i64 - VIRTUAL_ID_BASE;
@@ -646,25 +662,6 @@ impl ScriptWorld<'_> {
         self.consts.patient_places(task_type)
     }
 
-    /// Is this a fire department vehicle (carries extinguishers, hoses)?
-    pub fn is_fire_vehicle(&mut self, i: usize) -> bool {
-        let tt = self.vehicles[i].asset.task_type as i64;
-        let fire_types = [
-            "VT_FIREFIGHTERS_RW",
-            "VT_FIREFIGHTERS_GTF",
-            "VT_FIREFIGHTERS_TLF",
-            "VT_FIREFIGHTERS_DLK",
-            "VT_FIREFIGHTERS_LPF",
-            "VT_FIREFIGHTERS_LF",
-            "VT_FIREFIGHTERS_FLB",
-            "VT_FIREFIGHTERS_DEKONP",
-        ];
-        fire_types.iter().any(|n| self.consts.get(n) == Some(tt)) || {
-            let p = self.vehicles[i].asset.prototype.to_lowercase();
-            p.contains("fire department") || p.contains("brandweer")
-        }
-    }
-
     /// The type of `id` as an `ACTOR_…` bit.
     pub fn actor_type(&mut self, id: i64) -> i64 {
         let t = match self.find(id) {
@@ -703,6 +700,12 @@ impl ScriptWorld<'_> {
         }
         for (name, there) in [
             ("CPE_INJURED_PERSON", self.exists_injured()),
+            (
+                "CPE_CAR_W_ENCLOSED_PERSON",
+                self.persons.iter().any(|p| p.trapped_in.is_some()),
+            ),
+            ("CPE_FREE_HOSE_CONNECTION", !self.hydrants.is_empty()),
+            ("CPE_REPAIRABLE_CAR", false),
             ("CPE_DROWNING_PERSONS", false),
             ("CPE_WOUNDED_SQUAD", false),
         ] {
@@ -713,6 +716,41 @@ impl ScriptWorld<'_> {
         }
         // the rest we can't judge yet: don't hide the command for it
         any || mask & !known != 0
+    }
+
+    /// Where hydrant `id` stands.
+    fn hydrant(&self, id: i64) -> Option<Vec3> {
+        self.hydrants.iter().find(|h| h.0 as i64 == id).map(|h| h.1)
+    }
+
+    /// Whoever `officer` leads along.
+    fn arrested(&self, officer: u32) -> i64 {
+        self.persons
+            .iter()
+            .find(|p| p.arrested_by == Some(officer) && p.in_vehicle.is_none())
+            .map_or(-1, |p| p.id as i64)
+    }
+
+    fn hoses_on(&self, source: i64) -> i64 {
+        self.persons
+            .iter()
+            .filter(|p| p.hose.map(|h| h as i64) == Some(source))
+            .count() as i64
+    }
+
+    /// Does vehicle `i` carry what flag `flag` stands for?
+    fn vehicle_flag(&mut self, i: usize, flag: i64) -> bool {
+        if self.consts.get("OF_PERSON_ENCLOSED") == Some(flag) {
+            let id = self.vehicles[i].id;
+            return self.persons.iter().any(|p| p.trapped_in == Some(id));
+        }
+        let bits = self.vehicles[i].asset.flags;
+        for (name, bit) in EQUIPMENT_BITS {
+            if self.consts.get(name) == Some(flag) {
+                return bits & (1 << bit) != 0;
+            }
+        }
+        false
     }
 
     fn exists_injured(&self) -> bool {
@@ -734,8 +772,8 @@ impl ScriptWorld<'_> {
             .collect()
     }
 
-    pub fn exists_fire_vehicle(&mut self) -> bool {
-        (0..self.vehicles.len()).any(|i| self.is_fire_vehicle(i))
+    pub fn exists_vehicle_with(&mut self, flag: i64) -> bool {
+        (0..self.vehicles.len()).any(|i| self.vehicle_flag(i, flag))
     }
 
     fn position_of(&self, id: i64) -> Option<Vec3> {
@@ -750,7 +788,11 @@ impl ScriptWorld<'_> {
                 }
                 Some(p.transform.w_axis.truncate())
             }
-            Ent::Object => self.fires.object(id).map(|o| o.center),
+            Ent::Object => self
+                .fires
+                .object(id)
+                .map(|o| o.center)
+                .or_else(|| self.hydrant(id)),
             Ent::Virtual(i) => Some(self.area_center(i)),
             Ent::Floor => Some(self.command_pos),
             Ent::None => None,
@@ -1027,10 +1069,7 @@ impl Host for ScriptWorld<'_> {
             }
             ("Game", "ExistsNormalObjectWithFlagSet") => {
                 let flag = args.first().map_or(0, |v| v.as_int());
-                Value::Bool(
-                    self.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag)
-                        && self.exists_fire_vehicle(),
-                )
+                Value::Bool(self.exists_vehicle_with(flag))
             }
             ("Commands", "IsEnterCarPossible") => {
                 // CheckTarget looks at the vehicle itself
@@ -1145,14 +1184,29 @@ impl Host for ScriptWorld<'_> {
                     matches!(ent, Ent::Object) && self.fires.destroyed(id),
                 ))
             }
+            "IsHydrant" => return Ok(Value::Bool(self.hydrant(id).is_some())),
+            "IsHydrantInUse" => return Ok(Value::Bool(self.hoses_on(id) > 0)),
+            // for a person: what the hose is connected to; for a hydrant: itself
+            "GetFirehoseID" => {
+                let hose = match ent {
+                    Ent::Person(i) => self.persons[i].hose.map_or(0, |h| h as i64),
+                    _ if self.hoses_on(id) > 0 => id,
+                    _ => 0,
+                };
+                return Ok(Value::Int(hose));
+            }
+            "GetHydrant" => {
+                let h = match ent {
+                    Ent::Person(i) => self.persons[i].hose.map_or(-1, |h| h as i64),
+                    _ => -1,
+                };
+                return Ok(Value::handle("GameObject", h));
+            }
             "GetParentHouseID" => return Ok(Value::Int(-1)),
             "IsFlagSet" => {
                 let flag = args.first().map_or(0, |v| v.as_int());
                 let set = match ent {
-                    Ent::Vehicle(i) => {
-                        self.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag)
-                            && self.is_fire_vehicle(i)
-                    }
+                    Ent::Vehicle(i) => self.vehicle_flag(i, flag),
                     _ => false,
                 };
                 return Ok(Value::Bool(set));
@@ -1256,6 +1310,19 @@ impl Host for ScriptWorld<'_> {
                 };
                 return Ok(self.push(id, args, a));
             }
+            "PushActionArrest" | "PushActionFistFight" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::Arrest(t)));
+            }
+            "PushActionRelease" => return Ok(self.push(id, args, Action::Release)),
+            "PushActionUseEquipment" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let time = args.get(3).map_or(1.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::UseEquipment(t, time)));
+            }
+            "PushActionMoveWithHose" => return Ok(self.push_move(id, args)),
+            "PushActionCheckFreeConnector" => return Ok(self.push(id, args, Action::Wait(0.0))),
+            "PushActionAskPerson" => return Ok(self.push(id, args, Action::Wait(2.0))),
             "PushActionShowHide" => {
                 let hide = args.get(1).is_none_or(|v| v.truthy());
                 return Ok(self.push(id, args, Action::ShowHide(hide)));
@@ -1376,6 +1443,21 @@ impl ScriptWorld<'_> {
             }
             "GetNumTransported" => Value::Int(self.transported(vid).len() as i64),
             "IsOnGround" | "IsReady" => Value::Bool(true),
+            // a pump has room for four hoses
+            "IsConnectorFree" => Value::Bool(self.hoses_on(vid as i64) < 4),
+            "IsUsingConnector" => {
+                let p = args.first().map_or(-1, |v| v.handle_id());
+                Value::Bool(
+                    self.persons
+                        .iter()
+                        .any(|x| x.id as i64 == p && x.hose == Some(vid)),
+                )
+            }
+            "GetUsedConnectorPosition" => Value::Bool(true),
+            "HasEnclosedPerson" => {
+                Value::Bool(self.persons.iter().any(|p| p.trapped_in == Some(vid)))
+            }
+            "IsCivilCar" => Value::Bool(self.vehicles[i].ambient || self.vehicles[i].wreck),
             "IsLightOn" | "IsSearchlightOn" => Value::Bool(self.vehicles[i].light_on),
             "EnableBlueLights" => {
                 self.vehicles[i].blue_lights = args.first().is_none_or(|v| v.truthy());
@@ -1471,15 +1553,29 @@ impl ScriptWorld<'_> {
         args: &mut [Value],
     ) -> Result<Value, String> {
         Ok(match name {
-            "GetRole" => Value::Int(self.persons[i].asset.role as i64),
+            "GetRole" => Value::Int(self.persons[i].role as i64),
+            "SetRole" => {
+                self.persons[i].role = args.first().map_or(1, |v| v.as_int()) as i32;
+                Value::Void
+            }
+            "GetState" => {
+                let p = &self.persons[i];
+                let normal = !p.is_down() && p.arrested_by.is_none() && p.trapped_in.is_none();
+                let name = if normal {
+                    "PERSONSTATE_NORMAL"
+                } else {
+                    "PERSONSTATE_OTHER"
+                };
+                Value::Int(self.consts.get(name).unwrap_or(0))
+            }
+            "GetArrested" => Value::handle("Person", self.arrested(self.persons[i].id)),
+            "GetArrestedID" => Value::Int(self.arrested(self.persons[i].id)),
+            "IsLinkedWithPerson" => Value::Bool(self.arrested(self.persons[i].id) >= 0),
+            "IsArrested" => Value::Bool(self.persons[i].arrested_by.is_some()),
             "GetGender" => Value::Int(self.persons[i].asset.gender as i64),
             "GetPersonType" => Value::Int(self.person_type(i)),
             "GetEnteredCarID" => Value::Int(self.persons[i].in_vehicle.map_or(-1, |v| v as i64)),
-            "GetEnteredCarTargetID"
-            | "GetEnteredHouseID"
-            | "GetArrestedID"
-            | "GetFirehoseID"
-            | "GetInstallTargetID" => Value::Int(if name == "GetFirehoseID" { 0 } else { -1 }),
+            "GetEnteredCarTargetID" | "GetEnteredHouseID" | "GetInstallTargetID" => Value::Int(-1),
             "IsEquipped" => Value::Bool(self.persons[i].equipment != 0),
             "SetEquipment" => {
                 self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());
@@ -1530,8 +1626,7 @@ impl ScriptWorld<'_> {
                 "Person",
                 self.carried(self.persons[i].id).map_or(-1, |p| p.id as i64),
             ),
-            "IsLinkedWithPerson" | "IsPulling" | "IsInDLKBasket" | "IsArrested" | "IsDrowning"
-            | "IsAiming" => Value::Bool(false),
+            "IsPulling" | "IsInDLKBasket" | "IsDrowning" | "IsAiming" => Value::Bool(false),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(
                 self.persons[i]

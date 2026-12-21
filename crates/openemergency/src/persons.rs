@@ -61,6 +61,24 @@ pub struct Person {
     pub patient: bool,
     /// Hidden by a script (a mod's stretcher shows the patient itself).
     pub hidden: bool,
+    /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 animal.
+    pub role: i32,
+    /// The officer who leads this person along.
+    pub arrested_by: Option<u32>,
+    /// The hydrant or vehicle this person's fire hose is connected to.
+    pub hose: Option<u32>,
+    /// Trapped in this crashed vehicle.
+    pub trapped_in: Option<u32>,
+    /// A passer-by the game moves around.
+    pub ambient: bool,
+    /// Seconds until a passer-by or suspect walks on.
+    pub pause: f32,
+    /// Seconds of work done on the current action.
+    pub work: f32,
+    /// Slower than the crews when below 1.
+    pub pace: f32,
+    /// Points for rescuing or arresting this person.
+    pub score: i64,
     pub script: ScriptState,
 }
 
@@ -148,6 +166,7 @@ impl Person {
         heading: f32,
     ) -> Person {
         let commands = asset.commands.clone();
+        let role = asset.role;
         let mut p = Person {
             id,
             unit: unit.to_string(),
@@ -172,6 +191,15 @@ impl Person {
             carried_by: None,
             patient: false,
             hidden: false,
+            role,
+            arrested_by: None,
+            hose: None,
+            trapped_in: None,
+            ambient: false,
+            pause: 0.0,
+            work: 0.0,
+            pace: 1.0,
+            score: 0,
             script: Default::default(),
             name: unit.to_string(),
             selectable: true,
@@ -231,7 +259,7 @@ impl Person {
     pub fn update(&mut self, dt: f32, map: &Map) -> bool {
         let mut arrived = false;
         let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
-        let mut step = speed * dt;
+        let mut step = speed * self.pace * dt;
         let was_moving = self.is_moving();
         while self.next < self.path.len() && step > 0.0 {
             let target = self.path[self.next];

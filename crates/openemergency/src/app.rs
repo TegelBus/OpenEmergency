@@ -17,6 +17,8 @@ use std::collections::HashMap;
 
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "street.rs"]
+mod street;
 
 use crate::actions::Action;
 use crate::persons::{self, Person, Task};
@@ -109,8 +111,12 @@ pub struct App {
     test_ignite: bool,
     /// (test) run the rescue chain up to this stage.
     test_stage: u8,
+    /// (test) "police", "hose" or "accident".
+    test_scenario: Option<String>,
+    test_look: Option<V2>,
     /// Patients brought to hospital.
     rescued: usize,
+    street: street::Street,
     /// Civilian prototypes of the game and mod, once looked up.
     civilians: Option<Vec<String>>,
     incident_rng: crate::particles::Rng,
@@ -220,7 +226,10 @@ impl App {
             next_incident: 45.0,
             test_ignite: args.ignite,
             test_stage: args.rescue,
+            test_scenario: args.scenario.clone(),
+            test_look: None,
             rescued: 0,
+            street: Default::default(),
             civilians: None,
             incident_rng: crate::particles::Rng::new(
                 std::time::SystemTime::now()
@@ -982,15 +991,19 @@ impl App {
             Some(world) => crate::fire::Fires::new(&vfs, world),
             None => crate::fire::Fires::empty(),
         };
+        self.street = match &self.world {
+            Some(world) => street::Street::new(&vfs, world),
+            None => Default::default(),
+        };
+        self.hud.money = self.street.params.budget;
+        self.next_incident = self.street.params.first_wait;
         println!(
             "{} objects can burn ({} fire points)",
             self.fires.objects.len(),
             self.fires.points.len()
         );
-        self.next_incident = 45.0;
         self.rescued = 0;
         self.civilians = None;
-        self.hud.money = 8_000_000;
         self.hud.menu = None;
         self.hud.layouts = None;
         self.hud.textures.clear();
@@ -1079,6 +1092,9 @@ impl App {
             if self.test_stage > 0 {
                 self.test_rescue_run();
             }
+            if let Some(s) = self.test_scenario.take() {
+                self.test_scenario_run(&s);
+            }
             if std::mem::take(&mut self.test_extinguish) {
                 self.test_firefight();
             }
@@ -1097,6 +1113,10 @@ impl App {
                 }
                 let c = v.center();
                 self.camera.target = c;
+                if let Some(at) = self.test_look {
+                    self.camera.target = Vec3::new(at.x, at.y, self.camera.target.z);
+                    self.camera.distance = 1100.0;
+                }
                 if self.test_stage > 0 {
                     // close to the patient
                     if let Some(p) = self.persons.iter().rev().find(|p| p.is_down()) {
@@ -1371,6 +1391,7 @@ impl App {
                 fires: &mut fires,
                 spawner: &mut spawner,
                 next_id: &mut self.next_id,
+                hydrants: &self.street.hydrants,
                 vehicles: &mut self.vehicles,
                 persons: &mut self.persons,
                 world: &world,
@@ -1533,7 +1554,10 @@ impl App {
             _ => None,
         };
         // persons and vehicles come before the (big) objects behind them
-        unit.or_else(|| self.fires.pick(origin, dir)).map(|x| x.1)
+        // the pick spheres of houses are large: a hydrant wins
+        unit.or_else(|| street::pick_hydrant(&self.street.hydrants, origin, dir))
+            .or_else(|| self.fires.pick(origin, dir))
+            .map(|x| x.1)
     }
 
     fn selected_ids(&self) -> Vec<u32> {
@@ -1754,6 +1778,8 @@ impl App {
             let working = match self.persons[pi].actions.current.clone() {
                 Some(Action::Heal(t)) => self.treat(pi, t),
                 Some(Action::Lift(t)) => self.lift(pi, t),
+                Some(Action::Arrest(t)) => self.arrest(pi, t, dt),
+                Some(Action::UseEquipment(t, time)) => self.use_equipment(pi, t, time),
                 _ => false,
             };
             if working {
@@ -1862,6 +1888,7 @@ impl App {
                     self.persons[pi].equipment = *equip;
                 }
                 Action::ShowHide(hide) => self.persons[pi].hidden = *hide,
+                Action::Release => self.release(pid),
                 Action::PutInCar(vid) => self.load_patient(pid, *vid),
                 Action::UnloadPerson => {
                     let (spot, heading) = (self.persons[pi].position, self.persons[pi].heading);
@@ -1881,6 +1908,7 @@ impl App {
                 }
                 Action::RemoveEquipment => {
                     self.persons[pi].equipment = 0;
+                    self.persons[pi].hose = None;
                 }
                 Action::TurnTo(p) => {
                     let d = *p - self.persons[pi].position;
@@ -2145,6 +2173,8 @@ impl App {
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
         }
+        self.update_street(dt);
+        self.check_hoses();
         self.update_health(dt);
         self.run_actions(dt);
         let mut boarded = Vec::new();
@@ -2185,19 +2215,7 @@ impl App {
             .filter(|v| v.leaving && !v.is_moving())
             .map(|v| v.id)
             .collect();
-        let saved = self
-            .persons
-            .iter()
-            .filter(|p| p.patient && p.in_vehicle.is_some_and(|v| gone.contains(&v)))
-            .count();
-        if saved > 0 {
-            self.rescued += saved;
-            self.toast(if saved == 1 {
-                "The patient is on the way to hospital".to_string()
-            } else {
-                format!("{saved} patients are on the way to hospital")
-            });
-        }
+        self.deliver(&gone);
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
         self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
@@ -2413,13 +2431,15 @@ impl App {
             .iter()
             .filter(|p| p.patient && p.in_vehicle == Some(vehicle))
             .count();
-        let room = self
-            .vehicles
-            .iter()
-            .any(|v| v.id == vehicle && used < v.transports);
+        let room = self.vehicles.iter().any(|v| {
+            v.id == vehicle && used < v.transports.max(v.asset.transports.max(0) as usize)
+        });
         for p in &mut self.persons {
-            if room && p.carried_by == Some(carrier) {
+            let mine = p.carried_by == Some(carrier)
+                || (p.arrested_by == Some(carrier) && p.in_vehicle.is_none());
+            if room && mine {
                 p.carried_by = None;
+                p.stop();
                 p.in_vehicle = Some(vehicle);
                 p.patient = true;
             }
@@ -2450,6 +2470,33 @@ impl App {
         }
     }
 
+    /// What vehicles that left the map took along: patients to hospital,
+    /// suspects to the police station.
+    fn deliver(&mut self, gone: &[u32]) {
+        let (mut saved, mut arrested, mut points) = (0, 0, 0);
+        for p in &self.persons {
+            if !p.patient || !p.in_vehicle.is_some_and(|v| gone.contains(&v)) {
+                continue;
+            }
+            if p.health.injured {
+                saved += 1;
+            } else if p.role == 3 {
+                arrested += 1;
+            }
+            points += p.score;
+        }
+        self.street.score += points;
+        if saved > 0 {
+            self.rescued += saved;
+            self.hud.money += saved as i64 * self.street.params.reward;
+            self.toast("The patient is on the way to hospital");
+        }
+        if arrested > 0 {
+            self.street.arrests += arrested;
+            self.toast("The suspect is on the way to the police station");
+        }
+    }
+
     fn update_health(&mut self, dt: f32) {
         let mut died = false;
         for p in &mut self.persons {
@@ -2461,70 +2508,6 @@ impl App {
         }
         if died {
             self.toast("A casualty has died");
-        }
-    }
-
-    /// Put an injured civilian near `at`, where an ambulance can come close.
-    fn casualty(&mut self, at: V2) -> Option<V2> {
-        let world = self.world.clone()?;
-        if self.civilians.is_none() {
-            let files = self.vfs.as_ref()?.files();
-            self.civilians = Some(
-                files
-                    .into_keys()
-                    .map(|k| k.to_string())
-                    .filter(|k| k.starts_with("prototypes/persons/civil") && k.ends_with(".e4p"))
-                    .collect(),
-            );
-        }
-        let count = self.civilians.as_ref()?.len();
-        if count == 0 {
-            return None;
-        }
-        // some prototypes may not load: try a few
-        let asset = (0..5).find_map(|_| {
-            let i = self.incident_rng.next_u32() as usize % count;
-            let proto = self.civilians.as_ref()?[i].clone();
-            self.person_asset(&proto).filter(|a| a.role == 1)
-        })?;
-        let angle = self.incident_rng.f() * std::f32::consts::TAU;
-        let road = world.nav.nearest_free(at)?;
-        let near = at + (road - at).normalize_or_zero() * (road.distance(at) - 120.0).max(0.0);
-        let spot = world
-            .nav_person
-            .nearest_free(near + V2::from_angle(angle) * 90.0)?;
-        if spot.distance(at) > 3000.0 {
-            return None;
-        }
-        // the crew has to be able to walk there from the road
-        world
-            .nav_person
-            .find_path(world.nav_person.nearest_free(road)?, spot)?;
-        let title = asset.name.clone();
-        let mut p = Person::new(self.next_id, "CIVILIAN", &title, asset, spot, angle);
-        self.next_id += 1;
-        p.selectable = false;
-        p.health.injure(450.0 + 350.0 * self.incident_rng.f());
-        p.place(&world.map);
-        self.persons.push(p);
-        Some(spot)
-    }
-
-    /// Freeplay: somebody is hurt somewhere on the map.
-    fn medical_incident(&mut self) {
-        for _ in 0..6 {
-            let Some(id) = self.fires.random_object(None, 0.0) else {
-                return;
-            };
-            let Some(at) = self.fires.object(id as i64).map(|o| o.center.truncate()) else {
-                return;
-            };
-            if let Some(spot) = self.casualty(at) {
-                println!("casualty at ({:.0}, {:.0})", spot.x, spot.y);
-                self.toast("Casualty reported: send a doctor and an ambulance!");
-                self.incident_marker = Some((spot, self.sim_time));
-                return;
-            }
         }
     }
 
@@ -2652,45 +2635,13 @@ impl App {
         if !self.freeplay {
             return;
         }
-        self.next_incident -= dt;
-        if self.next_incident > 0.0 {
-            return;
-        }
-        // a new fire every few minutes, but not too many at once
-        self.next_incident = 150.0 + (self.sim_time * 7.3).sin().abs() * 120.0;
-        let burning = self
-            .fires
-            .objects
-            .iter()
-            .filter(|o| self.fires.is_burning(o.id() as i64))
-            .count();
-        let waiting = self.injured_count();
-        if self.incident_rng.f() < 0.5 && waiting < 4 {
-            self.medical_incident();
-            return;
-        }
-        if burning >= 3 {
-            return;
-        }
-        if let Some(id) = self.fires.random_object(None, 0.0) {
-            self.fires.ignite(id as i64, false);
-            if let Some(o) = self.fires.object(id as i64) {
-                let o_house = o.house;
-                let what = if o.house { "Building fire" } else { "Fire" };
-                let at = o.center;
-                self.toast(format!("{what} reported!"));
-                self.incident_marker = Some((V2::new(at.x, at.y), self.sim_time));
-                // someone may have been hurt in there
-                if o_house && self.incident_rng.f() < 0.5 {
-                    let _ = self.casualty(V2::new(at.x, at.y));
-                }
-            }
-        }
+        self.street_events(dt);
     }
 
     fn frame_scene(&self) -> FrameScene {
         let mut scene = FrameScene::default();
         self.fires.draw(&mut scene.particles);
+        scene.hoses = self.hose_lines();
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }

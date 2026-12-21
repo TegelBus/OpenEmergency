@@ -40,6 +40,12 @@ pub enum Action {
     UnloadPerson,
     /// Bring the carried person into this vehicle, staying outside.
     PutInCar(u32),
+    /// Catch this person and take them along.
+    Arrest(u32),
+    /// Let the arrested person go.
+    Release,
+    /// Use what the person carries on a target: (target, seconds).
+    UseEquipment(i64, f32),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -113,6 +119,9 @@ impl ActionList {
             Some(Action::Lift(_)) => "EActionLift",
             Some(Action::UnloadPerson) => "EActionUnloadPerson",
             Some(Action::PutInCar(_)) => "EActionPutInCar",
+            Some(Action::Arrest(_)) => "EActionArrest",
+            Some(Action::Release) => "EActionRelease",
+            Some(Action::UseEquipment(..)) => "EActionUseEquipment",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

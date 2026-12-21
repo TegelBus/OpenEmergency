@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod detect;
+mod events;
 mod fire;
 mod hud;
 mod particles;
@@ -34,6 +35,7 @@ Usage: OpenEmergency [options]
   --unload             (test) then let the crews get out
   --ignite             (test) set something near the camera on fire
   --rescue N           (test) a casualty: 1 treat, 2 lift, 3 load, 4 drive home
+  --scenario NAME      (test) police, hose or accident with the ordered units
   --extinguish         (test) then fight that fire with the ordered units
   --alarm CMD          (test) give a mod's alarm command (to the camera spot)
   --classic            start with the original look (no enhanced graphics)
@@ -87,6 +89,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--sim" => args.sim_seconds = value("--sim")?.parse().map_err(|_| "bad --sim value")?,
             "--unload" => args.unload = true,
             "--ignite" => args.ignite = true,
+            "--scenario" => args.scenario = Some(value("--scenario")?),
             "--extinguish" => args.extinguish = true,
             "--rescue" => {
                 args.rescue = value("--rescue")?

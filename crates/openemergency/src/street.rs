@@ -1,0 +1,921 @@
+//! What goes on in the street during free play: passers-by, traffic, and the
+//! events the player has to deal with. (Part of `App`.)
+
+use super::*;
+use crate::events::Kind;
+
+/// Passers-by and cars around at the same time.
+const WALKERS: usize = 14;
+const CARS: usize = 7;
+/// A crew notices a suspect, and the other way round, from this far.
+const SIGHT: f32 = 700.0;
+/// How far a fire hose reaches.
+pub const HOSE_LENGTH: f32 = 4500.0;
+
+#[derive(Default)]
+pub struct Street {
+    pub params: crate::events::Params,
+    /// Can be walked to from the road.
+    reachable: Vec<bool>,
+    gates: Vec<V2>,
+    /// Civilian car prototypes, once looked up.
+    cars: Vec<String>,
+    next_car: f32,
+    next_walker: f32,
+    /// Id and position of every hydrant of the map.
+    pub hydrants: Vec<(u32, Vec3)>,
+    /// Points earned.
+    pub score: i64,
+    pub arrests: usize,
+    /// Objects on fire through an event: (id, points).
+    fires: Vec<(u32, i64)>,
+}
+
+impl Street {
+    pub fn new(vfs: &Vfs, world: &WorldAsset) -> Street {
+        let gates = units::road_gates(&world.map, &world.nav);
+        // the largest area that can be walked to from a road: some gates
+        // lie in a corner that is fenced off
+        let mut reachable: Vec<bool> = Vec::new();
+        let mut most = 0;
+        for g in &gates {
+            let Some(from) = world.nav_person.nearest_free(*g) else {
+                continue;
+            };
+            let known = world
+                .nav_person
+                .cell_of(from)
+                .map(|(x, y)| y * world.nav_person.width + x);
+            if known.is_some_and(|i| reachable.get(i) == Some(&true)) {
+                continue;
+            }
+            let area = world.nav_person.reachable(from);
+            let size = area.iter().filter(|r| **r).count();
+            if size > most {
+                (most, reachable) = (size, area);
+            }
+        }
+        // for a look at the traffic without the game's car files
+        let cars = match std::env::var("OE_CIVIL_CAR") {
+            Ok(p) => vec![p],
+            Err(_) => vfs
+                .files()
+                .into_keys()
+                .map(|k| k.to_string())
+                .filter(|k| {
+                    k.starts_with("prototypes/vehicles/civil - cars/")
+                        && k.ends_with(".e4p")
+                        && !["door", "wheel", "wreck", "driver", "hood", "trunk"]
+                            .iter()
+                            .any(|w| k.contains(w))
+                })
+                .collect(),
+        };
+        let hydrants = world
+            .map
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.prototype
+                    .to_lowercase()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.contains("hydrant"))
+            })
+            .map(|(i, o)| {
+                (
+                    crate::fire::OBJECT_ID_BASE + i as u32,
+                    Vec3::from(o.position),
+                )
+            })
+            .collect();
+        Street {
+            params: crate::events::Params::load(vfs),
+            reachable,
+            gates,
+            cars,
+            hydrants,
+            next_walker: 1.0,
+            next_car: 2.0,
+            ..Street::default()
+        }
+    }
+
+    fn can_walk(&self, world: &WorldAsset, p: V2) -> bool {
+        world
+            .nav_person
+            .cell_of(p)
+            .is_some_and(|(x, y)| self.reachable.get(y * world.nav_person.width + x) == Some(&true))
+    }
+}
+
+/// The road cell closest to `at`, within 25 m.
+fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
+    let nav = &world.nav;
+    let (cx, cy) = nav.cell_of(at)?;
+    let reach = 16;
+    let mut best: Option<(f32, V2)> = None;
+    for y in cy.saturating_sub(reach)..(cy + reach + 1).min(nav.height) {
+        for x in cx.saturating_sub(reach)..(cx + reach + 1).min(nav.width) {
+            let p = nav.center(x, y);
+            let d = p.distance(at);
+            if nav.cost[y * nav.width + x] < 10 && best.is_none_or(|b| d < b.0) {
+                best = Some((d, p));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The hydrant a ray points at.
+pub fn pick_hydrant(hydrants: &[(u32, Vec3)], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
+    hydrants
+        .iter()
+        .filter_map(|(id, p)| {
+            let to = *p + Vec3::Z * 30.0 - origin;
+            let t = to.dot(dir);
+            (t > 0.0 && to.length_squared() - t * t < 60.0 * 60.0).then_some((t, *id))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+impl App {
+    fn random(&mut self) -> f32 {
+        self.incident_rng.f()
+    }
+
+    /// A spot within `radius` of `at` that can be walked to from the road.
+    fn walkable_near(&mut self, at: V2, radius: f32) -> Option<V2> {
+        let world = self.world.clone()?;
+        for _ in 0..12 {
+            let a = self.random() * std::f32::consts::TAU;
+            let r = radius * self.random().sqrt();
+            let p = at + V2::from_angle(a) * r;
+            if self.street.can_walk(&world, p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A new civilian from the game's (or mod's) files, standing at `at`.
+    fn new_civilian(&mut self, at: V2) -> Option<u32> {
+        let world = self.world.clone()?;
+        if self.civilians.is_none() {
+            let files = self.vfs.as_ref()?.files();
+            self.civilians = Some(
+                files
+                    .into_keys()
+                    .map(|k| k.to_string())
+                    .filter(|k| k.starts_with("prototypes/persons/civil") && k.ends_with(".e4p"))
+                    .collect(),
+            );
+        }
+        // some prototypes may not load: try a few
+        let asset = (0..5).find_map(|_| {
+            let r = self.incident_rng.next_u32() as usize;
+            let list = self.civilians.as_ref()?;
+            let proto = list.get(r % list.len().max(1))?.clone();
+            self.person_asset(&proto).filter(|a| a.role == 1)
+        })?;
+        let title = asset.name.clone();
+        let heading = self.random() * std::f32::consts::TAU;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut p = Person::new(id, "CIVILIAN", &title, asset, at, heading);
+        p.selectable = false;
+        p.place(&world.map);
+        self.persons.push(p);
+        Some(id)
+    }
+
+    fn person_mut(&mut self, id: u32) -> Option<&mut Person> {
+        self.persons.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Somewhere on the map near a building or a tree, reachable on foot.
+    fn random_place(&mut self) -> Option<V2> {
+        for _ in 0..8 {
+            let id = self.fires.random_object(None, 0.0)?;
+            let at = self.fires.object(id as i64)?.center.truncate();
+            if let Some(p) = self.walkable_near(at, 900.0) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A passer-by, or somebody new when there is none.
+    fn somebody(&mut self) -> Option<u32> {
+        let walkers: Vec<u32> = self
+            .persons
+            .iter()
+            .filter(|p| p.ambient && p.on_foot() && !p.is_down())
+            .map(|p| p.id)
+            .collect();
+        if walkers.is_empty() {
+            let at = self.random_place()?;
+            return self.new_civilian(at);
+        }
+        let i = self.incident_rng.next_u32() as usize % walkers.len();
+        Some(walkers[i])
+    }
+
+    /// Put an injured civilian near `at`.
+    pub(super) fn casualty(&mut self, at: V2) -> Option<V2> {
+        let spot = self.walkable_near(at, 700.0)?;
+        let id = self.new_civilian(spot)?;
+        let life = 450.0 + 350.0 * self.random();
+        self.person_mut(id)?.health.injure(life);
+        Some(spot)
+    }
+
+    /// How much is going on, in the game's own measure.
+    fn pressure(&self) -> f32 {
+        let p = &self.street.params;
+        let mut sum = self.injured_count() as f32 * p.injured;
+        sum += self
+            .persons
+            .iter()
+            .filter(|x| x.role == 3 && x.arrested_by.is_none() && x.in_vehicle.is_none())
+            .count() as f32
+            * p.gangster;
+        for o in &self.fires.objects {
+            if self.fires.is_burning(o.id() as i64) {
+                sum += if o.house {
+                    p.burning_house
+                } else {
+                    p.burning_object
+                };
+            }
+        }
+        sum
+    }
+
+    /// Free play: time for the next event?
+    pub(super) fn street_events(&mut self, dt: f32) {
+        self.next_incident -= dt;
+        if self.next_incident > 0.0 {
+            return;
+        }
+        let (gap, pick) = (self.random(), self.random());
+        self.next_incident = self.street.params.next_gap(gap);
+        let Some(event) = self.street.params.choose(pick).cloned() else {
+            return;
+        };
+        if self.pressure() + event.worth > self.street.params.limit {
+            return;
+        }
+        if let Some(at) = self.start_event(event.kind, event.score) {
+            println!("event: {} at ({:.0}, {:.0})", event.title, at.x, at.y);
+            self.toast(format!("{}!", event.title));
+            self.incident_marker = Some((at, self.sim_time));
+        }
+    }
+
+    pub(super) fn start_event(&mut self, kind: Kind, score: i64) -> Option<V2> {
+        match kind {
+            Kind::Medical => {
+                let id = self.somebody()?;
+                let life = 450.0 + 350.0 * self.random();
+                let p = self.person_mut(id)?;
+                p.stop();
+                p.ambient = false;
+                p.health.injure(life);
+                p.score = score;
+                Some(p.position)
+            }
+            Kind::Fire => {
+                let id = self.fires.random_object(None, 0.0)?;
+                self.fires.ignite(id as i64, false);
+                self.street.fires.push((id, score));
+                let (at, house) = {
+                    let o = self.fires.object(id as i64)?;
+                    (o.center.truncate(), o.house)
+                };
+                // someone may have been hurt in there
+                if house && self.random() < 0.4 {
+                    self.casualty(at);
+                }
+                Some(at)
+            }
+            Kind::Suspect => {
+                let id = self.somebody()?;
+                let p = self.person_mut(id)?;
+                p.ambient = false;
+                p.role = 3;
+                p.pace = 0.7;
+                p.pause = 0.0;
+                p.score = score;
+                Some(p.position)
+            }
+            Kind::CarAccident => self.car_accident(score),
+        }
+    }
+
+    /// A crashed car on the road with its driver trapped inside.
+    fn car_accident(&mut self, score: i64) -> Option<V2> {
+        let world = self.world.clone()?;
+        let asset = self.civil_car()?;
+        let spot = (0..12).find_map(|_| {
+            let at = self.random_place()?;
+            let road = nearest_road(&world, at)?;
+            let busy = self
+                .vehicles
+                .iter()
+                .any(|v| v.position.distance(road) < 700.0);
+            (!busy && self.walkable_near(road, 300.0).is_some()).then_some(road)
+        })?;
+        let heading = self.random() * std::f32::consts::TAU;
+        let vid = self.next_id;
+        self.next_id += 1;
+        let title = asset.name.clone();
+        let mut v = Vehicle::new(vid, &title, asset, 50.0, spot, heading);
+        v.selectable = false;
+        v.wreck = true;
+        v.blue_lights = false;
+        v.update_transform(&world.map);
+        self.vehicles.push(v);
+        let driver = self.new_civilian(spot)?;
+        let life = 600.0 + 300.0 * self.random();
+        let p = self.person_mut(driver)?;
+        p.health.injure(life);
+        p.trapped_in = Some(vid);
+        p.hidden = true;
+        p.score = score;
+        if self.random() < 0.5 {
+            self.casualty(spot);
+        }
+        Some(spot)
+    }
+
+    fn civil_car(&mut self) -> Option<Arc<VehicleAsset>> {
+        (0..5).find_map(|_| {
+            let r = self.incident_rng.next_u32() as usize;
+            let proto = self
+                .street
+                .cars
+                .get(r % self.street.cars.len().max(1))?
+                .clone();
+            self.vehicle_asset(&proto).ok()
+        })
+    }
+
+    /// Everybody and everything that moves without the player.
+    pub(super) fn update_street(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        if self.freeplay {
+            self.keep_street_busy(dt, &world);
+        }
+        self.settle_fires();
+        self.lead_arrested(&world);
+        let crews: Vec<V2> = self
+            .persons
+            .iter()
+            .filter(|p| p.role == 2 && p.on_foot())
+            .map(|p| p.position)
+            .collect();
+        for i in 0..self.persons.len() {
+            let p = &self.persons[i];
+            let suspect = p.role == 3 && p.name == "CIVILIAN";
+            let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none();
+            if !(p.ambient || suspect) || !free || p.is_moving() || !p.actions.is_idle() {
+                continue;
+            }
+            self.persons[i].pause -= dt;
+            if self.persons[i].pause > 0.0 {
+                continue;
+            }
+            let at = self.persons[i].position;
+            let pause = 1.0 + 7.0 * self.random();
+            // a suspect who sees the police makes off
+            let threat = crews
+                .iter()
+                .copied()
+                .filter(|c| c.distance(at) < SIGHT)
+                .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)));
+            let to = match threat {
+                Some(c) if suspect => {
+                    let away = (at - c).normalize_or_zero();
+                    self.walkable_near(at + away * 1100.0, 500.0)
+                }
+                _ => self.walkable_near(at, 1700.0),
+            };
+            let p = &mut self.persons[i];
+            p.pause = if suspect { 0.5 } else { pause };
+            if let Some(to) = to {
+                p.walk_to(&world.nav_person, to);
+                p.running = suspect && threat.is_some();
+            }
+        }
+        self.clear_wrecks(dt);
+    }
+
+    fn keep_street_busy(&mut self, dt: f32, world: &WorldAsset) {
+        self.street.next_walker -= dt;
+        if self.street.next_walker <= 0.0 {
+            self.street.next_walker = 2.0;
+            if self.persons.iter().filter(|p| p.ambient).count() < WALKERS {
+                if let Some(at) = self.random_place() {
+                    if let Some(id) = self.new_civilian(at) {
+                        if let Some(p) = self.person_mut(id) {
+                            p.ambient = true;
+                        }
+                    }
+                }
+            }
+        }
+        // cars that are stuck behind something for too long turn off
+        for v in self.vehicles.iter_mut().filter(|v| v.ambient) {
+            v.waiting = if v.speed < 5.0 { v.waiting + dt } else { 0.0 };
+            if v.waiting > 60.0 {
+                v.stop();
+            }
+        }
+        self.street.next_car -= dt;
+        if self.street.next_car > 0.0 || self.street.gates.len() < 2 || self.street.cars.is_empty()
+        {
+            return;
+        }
+        self.street.next_car = 4.0 + 6.0 * self.random();
+        if self.vehicles.iter().filter(|v| v.ambient).count() >= CARS {
+            return;
+        }
+        let n = self.street.gates.len();
+        let from = self.incident_rng.next_u32() as usize % n;
+        let to = (from + 1 + self.incident_rng.next_u32() as usize % (n - 1)) % n;
+        let (from, to) = (self.street.gates[from], self.street.gates[to]);
+        if self
+            .vehicles
+            .iter()
+            .any(|v| v.position.distance(from) < 700.0)
+        {
+            return;
+        }
+        let Some(asset) = self.civil_car() else {
+            return;
+        };
+        let title = asset.name.clone();
+        let mut v = Vehicle::new(self.next_id, &title, asset, 55.0, from, 0.0);
+        self.next_id += 1;
+        v.ambient = true;
+        v.selectable = false;
+        v.blue_lights = false;
+        v.leaving = true;
+        if !v.drive_to(&world.nav, to) || v.path.len() < 2 {
+            return;
+        }
+        let d = v.path[(v.next + 1).min(v.path.len() - 1)] - from;
+        v.heading = d.y.atan2(d.x);
+        v.update_transform(&world.map);
+        self.vehicles.push(v);
+    }
+
+    /// Points for event fires that are out before the house was lost.
+    fn settle_fires(&mut self) {
+        let fires = std::mem::take(&mut self.street.fires);
+        for (id, score) in fires {
+            if self.fires.is_burning(id as i64) {
+                self.street.fires.push((id, score));
+            } else if self.fires.unharmed(id as i64) {
+                self.street.score += score;
+                self.toast("Fire out!");
+            }
+        }
+    }
+
+    /// Arrested persons walk along with their officer.
+    fn lead_arrested(&mut self, world: &WorldAsset) {
+        for i in 0..self.persons.len() {
+            let Some(officer) = self.persons[i].arrested_by else {
+                continue;
+            };
+            if self.persons[i].in_vehicle.is_some() {
+                continue;
+            }
+            let lead = self
+                .persons
+                .iter()
+                .find(|o| o.id == officer && o.on_foot())
+                .map(|o| (o.position, V2::from_angle(o.heading), o.running));
+            let p = &mut self.persons[i];
+            let Some((at, ahead, running)) = lead else {
+                p.arrested_by = None;
+                continue;
+            };
+            let dist = p.position.distance(at);
+            let behind = p.path.last().is_none_or(|e| e.distance(at) > 130.0);
+            if dist > 90.0 && behind {
+                p.walk_to(&world.nav_person, at - ahead * 55.0);
+                p.running = running || dist > 350.0;
+            }
+        }
+    }
+
+    /// Wrecks are towed once nobody is left in them.
+    fn clear_wrecks(&mut self, dt: f32) {
+        let mut gone = Vec::new();
+        for v in self.vehicles.iter_mut().filter(|v| v.wreck) {
+            if self.persons.iter().any(|p| p.trapped_in == Some(v.id)) {
+                continue;
+            }
+            v.waiting += dt;
+            if v.waiting > 90.0 {
+                gone.push(v.id);
+            }
+        }
+        self.vehicles.retain(|v| !gone.contains(&v.id));
+        // nobody stays trapped in a car that is not there any more
+        for p in &mut self.persons {
+            if let Some(car) = p.trapped_in {
+                if !self.vehicles.iter().any(|v| v.id == car) {
+                    p.trapped_in = None;
+                    p.hidden = false;
+                }
+            }
+        }
+    }
+
+    /// An officer after `target`; false when it is over.
+    pub(super) fn arrest(&mut self, pi: usize, target: u32, dt: f32) -> bool {
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let (pid, me) = (self.persons[pi].id, self.persons[pi].position);
+        let there = self
+            .persons
+            .iter()
+            .find(|p| p.id == target && p.on_foot() && !p.is_down() && p.arrested_by.is_none())
+            .map(|p| p.position);
+        let busy = self.persons.iter().any(|p| p.arrested_by == Some(pid));
+        let give_up = self.persons[pi].actions.elapsed > 60.0;
+        let (Some(at), false) = (there, busy || give_up) else {
+            let p = &mut self.persons[pi];
+            p.busy_anim = None;
+            p.work = 0.0;
+            p.stop();
+            return false;
+        };
+        if at.distance(me) > 110.0 {
+            let p = &mut self.persons[pi];
+            p.work = 0.0;
+            p.busy_anim = None;
+            if p.path.last().is_none_or(|e| e.distance(at) > 90.0) {
+                if !p.walk_to(&world.nav_person, at) {
+                    return false;
+                }
+                p.running = true;
+            }
+            return true;
+        }
+        if let Some(t) = self.person_mut(target) {
+            t.stop();
+            t.pause = 2.0;
+        }
+        let p = &mut self.persons[pi];
+        p.stop();
+        p.heading = (at - me).y.atan2((at - me).x);
+        p.busy_anim = Some("arrest");
+        p.work += dt;
+        if p.work < 1.5 {
+            return true;
+        }
+        p.busy_anim = None;
+        p.work = 0.0;
+        if let Some(t) = self.person_mut(target) {
+            t.arrested_by = Some(pid);
+            t.ambient = false;
+            t.pace = 1.0;
+        }
+        false
+    }
+
+    pub(super) fn release(&mut self, officer: u32) {
+        for p in &mut self.persons {
+            if p.arrested_by == Some(officer) && p.in_vehicle.is_none() {
+                p.arrested_by = None;
+                if p.role == 3 {
+                    p.pace = 0.7;
+                } else {
+                    p.ambient = true;
+                }
+            }
+        }
+    }
+
+    /// Work with the equipment in hand; false when done.
+    pub(super) fn use_equipment(&mut self, pi: usize, target: i64, time: f32) -> bool {
+        let equip = self.persons[pi].equipment;
+        let is = |app: &mut App, name: &str| {
+            app.consts.as_mut().and_then(|c| c.get(name)) == Some(equip)
+        };
+        if is(self, "EQUIP_FIREHOSE") {
+            let p = &mut self.persons[pi];
+            // once connects, again disconnects
+            p.hose = match p.hose {
+                None if target > 0 => Some(target as u32),
+                _ => None,
+            };
+            return false;
+        }
+        let shears = is(self, "EQUIP_SHEARS");
+        let p = &mut self.persons[pi];
+        if p.actions.elapsed < time {
+            p.busy_anim = Some(if shears { "usescissors" } else { "useaxe" });
+            return true;
+        }
+        p.busy_anim = None;
+        if shears {
+            self.free_trapped(target as u32);
+        }
+        false
+    }
+
+    /// The door is off: the driver lies next to the car.
+    fn free_trapped(&mut self, vehicle: u32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(v) = self.vehicles.iter().find(|v| v.id == vehicle) else {
+            return;
+        };
+        let spots: Vec<(V2, f32)> = (0..4).map(|n| self.exit_spot(v, n, &world)).collect();
+        let mut n = 0;
+        for p in &mut self.persons {
+            if p.trapped_in == Some(vehicle) {
+                p.trapped_in = None;
+                p.hidden = false;
+                (p.position, p.heading) = spots[n % 4];
+                p.place(&world.map);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.toast("The driver is free: now a doctor!");
+        }
+    }
+
+    /// The hoses in use, as lines on the ground.
+    pub(super) fn hose_lines(&self) -> Vec<Vec<Vec3>> {
+        let Some(world) = &self.world else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for p in self.persons.iter().filter(|p| p.on_foot()) {
+            let Some(from) = p.hose.and_then(|h| self.hose_source(h)) else {
+                continue;
+            };
+            let to = p.position;
+            let n = ((from.distance(to) / 60.0).ceil() as usize).clamp(2, 80);
+            let side = (to - from).perp().normalize_or_zero();
+            out.push(
+                (0..=n)
+                    .map(|i| {
+                        let k = i as f32 / n as f32;
+                        // a little slack
+                        let sway = (k * std::f32::consts::TAU * 1.5).sin()
+                            * 45.0
+                            * (k * std::f32::consts::PI).sin();
+                        let q = from.lerp(to, k) + side * sway;
+                        Vec3::new(q.x, q.y, world.map.height_at(q.x, q.y))
+                    })
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    pub(super) fn hose_source(&self, id: u32) -> Option<V2> {
+        self.street
+            .hydrants
+            .iter()
+            .find(|h| h.0 == id)
+            .map(|h| h.1.truncate())
+            .or_else(|| {
+                self.vehicles
+                    .iter()
+                    .find(|v| v.id == id)
+                    .map(|v| v.position)
+            })
+    }
+
+    /// Hoses only reach so far, and come off when the pump drives away.
+    pub(super) fn check_hoses(&mut self) {
+        for i in 0..self.persons.len() {
+            let Some(h) = self.persons[i].hose else {
+                continue;
+            };
+            let source = self.hose_source(h);
+            let p = &mut self.persons[i];
+            let Some(at) = source.filter(|_| p.equipment != 0) else {
+                p.hose = None;
+                continue;
+            };
+            if p.position.distance(at) > HOSE_LENGTH && p.is_moving() {
+                let end = p.path.last().copied().unwrap_or(p.position);
+                // walking back is fine
+                if end.distance(at) > p.position.distance(at) {
+                    p.stop();
+                }
+            }
+        }
+    }
+
+    /// (test) whole chains the way a player does them.
+    pub(super) fn test_scenario_run(&mut self, name: &str) {
+        let step = |app: &mut App, secs: f32| {
+            for _ in 0..(secs * 30.0) as usize {
+                app.simulate(1.0 / 30.0);
+            }
+        };
+        let vehicles: Vec<u32> = self
+            .vehicles
+            .iter()
+            .filter(|v| v.selectable)
+            .map(|v| v.id)
+            .collect();
+        let Some(&vid) = vehicles.last() else {
+            println!("order something first (--spawn)");
+            return;
+        };
+        for v in vehicles {
+            self.unload(v);
+        }
+        step(self, 3.0);
+        let at = self
+            .vehicles
+            .iter()
+            .find(|v| v.id == vid)
+            .map_or(V2::ZERO, |v| v.position);
+        let crew: Vec<u32> = self
+            .persons
+            .iter()
+            .filter(|p| p.on_foot() && p.selectable && p.role == 2)
+            .filter(|p| p.position.distance(at) < 1500.0)
+            .map(|p| p.id)
+            .collect();
+        self.selected = None;
+        self.selected_persons = crew.clone();
+        let commands: Vec<String> = self.available_commands().into_iter().map(|c| c.0).collect();
+        println!("{} on foot: {}", crew.len(), commands.join(" "));
+        let flat = |p: V2| Vec3::new(p.x, p.y, 0.0);
+        match name {
+            "police" => {
+                let Some(id) = self
+                    .walkable_near(at, 900.0)
+                    .and_then(|p| self.new_civilian(p))
+                else {
+                    println!("no suspect");
+                    return;
+                };
+                let p = self.person_mut(id).expect("just made");
+                p.role = 3;
+                p.pace = 0.7;
+                p.score = 750;
+                step(self, 2.0);
+                let ok = self.run_command("Arrest", Some(id as i64), Vec3::ZERO);
+                println!("Arrest -> {ok}");
+                let mut t = 0;
+                while t < 40
+                    && self
+                        .persons
+                        .iter()
+                        .any(|p| p.id == id && p.arrested_by.is_none())
+                {
+                    step(self, 1.0);
+                    t += 1;
+                }
+                let report = |app: &App, what: &str| match app.persons.iter().find(|p| p.id == id) {
+                    Some(p) => println!(
+                        "{what}: arrested {}, in car {}",
+                        p.arrested_by.is_some(),
+                        p.patient
+                    ),
+                    None => println!("{what}: gone, {} arrests", app.street.arrests),
+                };
+                report(self, &format!("after {t}s"));
+                self.test_look = self.persons.iter().find(|p| p.id == id).map(|p| p.position);
+                let commands: Vec<String> =
+                    self.available_commands().into_iter().map(|c| c.0).collect();
+                println!("now: {}", commands.join(" "));
+                let ok = self.run_command("PutInCar", Some(vid as i64), Vec3::ZERO);
+                println!("PutInCar -> {ok}");
+                step(self, 4.0);
+                self.test_look = self.persons.iter().find(|p| p.id == id).map(|p| p.position);
+                if std::env::var("OE_STOP").is_ok() {
+                    return;
+                }
+                step(self, 16.0);
+                report(self, "loaded");
+                self.selected = Some(vid);
+                self.selected_persons.clear();
+                println!("GoHome -> {}", self.run_command("GoHome", None, Vec3::ZERO));
+                step(self, 90.0);
+                report(self, "home");
+            }
+            "hose" => {
+                let Some(&(hid, hpos)) = self.street.hydrants.iter().min_by(|a, b| {
+                    let d = |h: &(u32, Vec3)| h.1.truncate().distance(at);
+                    d(a).total_cmp(&d(b))
+                }) else {
+                    println!("no hydrants");
+                    return;
+                };
+                println!("hydrant {:.0} away", hpos.truncate().distance(at));
+                let fire = self
+                    .fires
+                    .objects
+                    .iter()
+                    .min_by(|a, b| {
+                        let d = |c: Vec3| c.distance(hpos);
+                        d(a.center).total_cmp(&d(b.center))
+                    })
+                    .map(|o| (o.id(), o.center));
+                let Some((fid, fpos)) = fire else { return };
+                self.fires.ignite(fid as i64, false);
+                for (cmd, target, pos, wait) in [
+                    ("GetFirehose", vid as i64, flat(at), 8.0),
+                    ("AttachFireHose", hid as i64, hpos, 40.0),
+                    ("Extinguish", fid as i64, fpos, 25.0),
+                ] {
+                    let ok = self.run_command(cmd, Some(target), pos);
+                    println!("{cmd} -> {ok}");
+                    step(self, wait);
+                    println!(
+                        "  carrying {}, connected {}, fire burning {}",
+                        self.persons.iter().filter(|p| p.equipment != 0).count(),
+                        self.persons.iter().filter(|p| p.hose.is_some()).count(),
+                        self.fires.is_burning(fid as i64)
+                    );
+                }
+                self.test_look = self
+                    .persons
+                    .iter()
+                    .find(|p| p.hose.is_some())
+                    .map(|p| p.position);
+                if std::env::var("OE_STOP").is_ok() {
+                    return;
+                }
+                println!(
+                    "RemoveFirehose -> {}",
+                    self.run_command("RemoveFirehose", None, Vec3::ZERO)
+                );
+                if std::env::var("OE_STOP").is_err() {
+                    step(self, 30.0);
+                }
+                println!(
+                    "  connected {}",
+                    self.persons.iter().filter(|p| p.hose.is_some()).count()
+                );
+            }
+            "accident" => {
+                let Some(spot) = self.start_event(Kind::CarAccident, 2000) else {
+                    println!("no accident possible");
+                    return;
+                };
+                let car = self.vehicles.iter().rev().find(|v| v.wreck).map(|v| v.id);
+                let Some(car) = car else { return };
+                // bring everybody there
+                let place = self.walkable_near(spot, 500.0).unwrap_or(spot);
+                for p in &mut self.persons {
+                    if crew.contains(&p.id) {
+                        p.position = place;
+                    }
+                }
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                    v.position = place;
+                }
+                for (cmd, target, wait) in [("GetShears", vid, 8.0), ("UseShears", car, 18.0)] {
+                    let ok = self.run_command(cmd, Some(target as i64), Vec3::ZERO);
+                    println!("{cmd} -> {ok}");
+                    if !ok && cmd == "GetShears" {
+                        // this vehicle has none: hand them out
+                        let shears = self.consts.as_mut().and_then(|c| c.get("EQUIP_SHEARS"));
+                        for p in &mut self.persons {
+                            if crew.contains(&p.id) {
+                                p.equipment = shears.unwrap_or(0);
+                            }
+                        }
+                    }
+                    step(self, wait);
+                    println!(
+                        "  trapped {}, injured outside {}",
+                        self.persons
+                            .iter()
+                            .filter(|p| p.trapped_in.is_some())
+                            .count(),
+                        self.persons
+                            .iter()
+                            .filter(|p| p.on_foot() && p.health.injured)
+                            .count()
+                    );
+                }
+                self.test_look = Some(spot);
+            }
+            other => println!("unknown scenario {other}"),
+        }
+    }
+}

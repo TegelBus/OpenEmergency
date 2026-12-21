@@ -353,6 +353,12 @@ impl Fires {
             .is_some_and(|o| o.points.iter().all(|&p| self.points[p].burned_out))
     }
 
+    /// Nothing of it burned out: somebody was in time.
+    pub fn unharmed(&self, id: i64) -> bool {
+        self.object(id)
+            .is_some_and(|o| o.points.iter().all(|&p| !self.points[p].burned_out))
+    }
+
     pub fn any_burning(&self) -> bool {
         self.points.iter().any(|p| p.active())
     }

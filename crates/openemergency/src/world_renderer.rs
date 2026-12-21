@@ -115,6 +115,8 @@ pub struct FrameScene {
     pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
     pub rings: Vec<Ring>,
+    /// Fire hoses: points on the ground.
+    pub hoses: Vec<Vec<Vec3>>,
     pub particles: Vec<ParticleBatch>,
 }
 
@@ -292,6 +294,12 @@ void main() {
     } else {
       gl_FragColor = vec4(mix(c, u_fog_color, f * f), t.a * a);
     }
+    return;
+  }
+  if (u_use_tex == 7) {
+    // a hose lying on the ground: lighter in the middle
+    float s = 1.0 - pow(abs(v_uv.x * 2.0 - 1.0), 2.0) * 0.7;
+    gl_FragColor = vec4(lin(v_normal) * s, 1.0);
     return;
   }
   if (u_use_tex == 4) {
@@ -1138,6 +1146,34 @@ impl WorldRenderer {
                 gl.uniform_4_f32(loc("u_color").as_ref(), 0.15, 0.28, 0.33, 0.84);
                 gl.bind_vertex_array(Some(w.vao));
                 gl.draw_elements(glow::TRIANGLES, w.count, glow::UNSIGNED_INT, 0);
+            }
+
+            // fire hoses
+            if !scene.hoses.is_empty() {
+                let mut q = (Vec::new(), Vec::new());
+                for hose in &scene.hoses {
+                    for w in hose.windows(2) {
+                        let side = (w[1] - w[0]).cross(Vec3::Z).normalize_or_zero() * 5.0;
+                        let up = Vec3::Z * 5.0;
+                        quad(
+                            &mut q,
+                            [
+                                w[0] - side + up,
+                                w[0] + side + up,
+                                w[1] + side + up,
+                                w[1] - side + up,
+                            ],
+                            [0.85, 0.8, 0.65],
+                            UV_QUAD,
+                        );
+                    }
+                }
+                if update_mesh(gl, &mut self.scratch, &q.0, &q.1).is_some() {
+                    gl.uniform_1_i32(u_use_tex.as_ref(), 7);
+                    gl.disable(glow::CULL_FACE);
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    gl.draw_elements(glow::TRIANGLES, q.1.len() as i32, glow::UNSIGNED_INT, 0);
+                }
             }
 
             // selection rings, lying on the ground

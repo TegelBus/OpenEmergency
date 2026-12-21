@@ -48,6 +48,10 @@ pub struct VehicleAsset {
     pub commands: Vec<String>,
     /// `TaskType`: the vehicle type scripts compare with `VT_…`.
     pub task_type: i32,
+    /// `OF_…` bits of the prototype (which equipment is on board).
+    pub flags: i32,
+    /// Patients or prisoners that fit in, when the prototype says so.
+    pub transports: i32,
 }
 
 impl VehicleAsset {
@@ -143,6 +147,8 @@ pub fn load_vehicle(
         prototype: prototype.to_string(),
         commands: proto.commands(),
         task_type: proto.int("TaskType").unwrap_or(0),
+        flags: proto.int("Flags").unwrap_or(0),
+        transports: proto.int("NumTransports").unwrap_or(0),
         name,
         parts: b.parts,
         lights: b.lights,

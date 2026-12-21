@@ -14,6 +14,28 @@ use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring};
 pub const SPEED_SCALE: f32 = 8.0;
 const ACCELERATION: f32 = 420.0;
 const BRAKING: f32 = 800.0;
+/// Points where roads leave the playable area, for the other traffic.
+pub fn road_gates(map: &Map, nav: &NavGrid) -> Vec<Vec2> {
+    let Some(inner) = map.borders.get(1).or(map.borders.first()).map(|b| b.bounds) else {
+        return Vec::new();
+    };
+    let mut gates: Vec<Vec2> = Vec::new();
+    for y in 0..nav.height {
+        for x in 0..nav.width {
+            let p = nav.center(x, y);
+            let e = (p.x - inner[0])
+                .min(inner[3] - p.x)
+                .min(p.y - inner[1])
+                .min(inner[4] - p.y);
+            let road = nav.cost[y * nav.width + x] < 10;
+            if road && (0.0..450.0).contains(&e) && gates.iter().all(|g| g.distance(p) > 900.0) {
+                gates.push(p);
+            }
+        }
+    }
+    gates
+}
+
 const MAX_STEER: f32 = 0.6;
 
 pub struct Vehicle {
@@ -43,6 +65,12 @@ pub struct Vehicle {
     /// Places for patients (`loadspace` in unit.xml).
     pub transports: usize,
     pub script: crate::persons::ScriptState,
+    /// Other traffic, moved by the game.
+    pub ambient: bool,
+    /// Crashed: does not drive any more.
+    pub wreck: bool,
+    /// Seconds spent waiting (traffic) or cleared (wreck).
+    pub waiting: f32,
     pub actions: crate::actions::ActionList,
     /// Commands from the prototype, changed by scripts.
     pub commands: Vec<String>,
@@ -112,6 +140,9 @@ impl Vehicle {
             capacity: 0,
             transports: 0,
             script: Default::default(),
+            ambient: false,
+            wreck: false,
+            waiting: 0.0,
             actions: Default::default(),
             commands: Vec::new(),
             light_on: false,
@@ -330,7 +361,8 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
         .map(|a| {
             vehicles
                 .iter()
-                .filter(|b| b.id != a.id)
+                // crews on a call find their way through the traffic
+                .filter(|b| b.id != a.id && (a.ambient || !b.ambient))
                 .filter_map(|b| {
                     let gap = ahead(a, b)?;
                     // two vehicles waiting for each other: the older one goes
