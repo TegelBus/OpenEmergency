@@ -1,0 +1,668 @@
+//! Fire: the fire points (`FireChild`) of houses and objects, how they heat
+//! up, catch fire, spread, burn out and get put out. Numbers come from the
+//! game's `Specs/materials.xml`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::{Mat3, Mat4, Vec3};
+use oe_assets::WorldAsset;
+use oe_formats::e4p::{Node, Prototype};
+use oe_formats::emitter::{parse_materials, Material};
+use oe_vfs::Vfs;
+
+use crate::particles::{Effects, Emitter, Rng};
+use crate::world_renderer::ParticleBatch;
+
+/// Map objects get ids from here on (units count up from 1).
+pub const OBJECT_ID_BASE: u32 = 1_000_000;
+
+/// How long a burned-out or put-out fire keeps smoking.
+const SMOKE_TIME: f32 = 25.0;
+
+#[derive(Clone, Debug)]
+pub struct FireFx {
+    pub effect: String,
+    pub local: Vec3,
+    /// Turn around the vertical axis, so flames face out of a wall.
+    pub rotation: Mat3,
+}
+
+pub struct FirePoint {
+    /// Map object index.
+    pub object: usize,
+    pub world: Vec3,
+    pub inner: f32,
+    pub outer: f32,
+    pub material: Material,
+    pub small: Vec<FireFx>,
+    pub large: Vec<FireFx>,
+    /// Heat taken in; catches fire at `material.combustion`.
+    pub heat: f32,
+    /// 0..1, how fierce the fire is.
+    pub temp: f32,
+    pub burning: bool,
+    /// Seconds burned (weighted by `temp`).
+    pub burned: f32,
+    pub burned_out: bool,
+    emitters: Vec<Emitter>,
+    large_on: bool,
+    smoke_left: f32,
+}
+
+impl FirePoint {
+    pub fn active(&self) -> bool {
+        self.burning && !self.burned_out
+    }
+}
+
+/// A map object that can burn.
+pub struct FireObject {
+    pub index: usize,
+    pub prototype: String,
+    pub center: Vec3,
+    pub radius: f32,
+    pub house: bool,
+    pub points: Vec<usize>,
+}
+
+impl FireObject {
+    pub fn id(&self) -> u32 {
+        OBJECT_ID_BASE + self.index as u32
+    }
+}
+
+pub struct Fires {
+    pub points: Vec<FirePoint>,
+    pub objects: Vec<FireObject>,
+    by_index: HashMap<usize, usize>,
+    materials: HashMap<String, Material>,
+    pub effects: Effects,
+    rng: Rng,
+    /// Water/foam from units that are putting out a fire, by unit id.
+    sprays: HashMap<u32, Emitter>,
+    /// Effects that run on their own (explosions).
+    loose: Vec<Emitter>,
+    tick: f32,
+}
+
+fn fire_children(node: &Node, out: &mut Vec<Node>) {
+    let Some(children) = node.child("Children") else {
+        return;
+    };
+    for c in &children.children {
+        if c.name.eq_ignore_ascii_case("FireChild") {
+            out.push(c.clone());
+        }
+    }
+}
+
+fn v3(n: &Node, x: &str, y: &str, z: &str) -> Vec3 {
+    Vec3::new(
+        n.attr_f32(x).unwrap_or(0.0),
+        n.attr_f32(y).unwrap_or(0.0),
+        n.attr_f32(z).unwrap_or(0.0),
+    )
+}
+
+fn effects_of(node: &Node, kind: &str) -> Vec<FireFx> {
+    node.children
+        .iter()
+        .filter(|c| c.name.eq_ignore_ascii_case(kind))
+        .filter_map(|c| {
+            Some(FireFx {
+                effect: c.attr_str("Effect")?.to_string(),
+                local: v3(c, "PosX", "PosY", "PosZ"),
+                rotation: Mat3::from_rotation_z(c.attr_f32("RotX").unwrap_or(0.0).to_radians()),
+            })
+        })
+        .collect()
+}
+
+/// The part of a prototype the fire system needs.
+struct ProtoFire {
+    material: Option<String>,
+    children: Vec<Node>,
+    parts: Vec<(String, Mat4)>,
+    vehicle: bool,
+}
+
+impl Fires {
+    /// No map loaded: nothing can burn.
+    pub fn empty() -> Fires {
+        Fires {
+            points: Vec::new(),
+            objects: Vec::new(),
+            by_index: HashMap::new(),
+            materials: HashMap::new(),
+            effects: Effects::default(),
+            rng: Rng::new(1),
+            sprays: HashMap::new(),
+            loose: Vec::new(),
+            tick: 0.0,
+        }
+    }
+
+    pub fn new(vfs: &Vfs, world: &WorldAsset) -> Fires {
+        let materials = vfs
+            .read("Specs/materials.xml")
+            .map(|d| parse_materials(&d))
+            .unwrap_or_default();
+        let mut fires = Fires {
+            points: Vec::new(),
+            objects: Vec::new(),
+            by_index: HashMap::new(),
+            materials,
+            effects: Effects::default(),
+            rng: Rng::new(0xF12E_u64 ^ world.map.objects.len() as u64),
+            sprays: HashMap::new(),
+            loose: Vec::new(),
+            tick: 0.0,
+        };
+        if fires.materials.is_empty() {
+            return fires;
+        }
+        let mut cache: HashMap<String, Option<Arc<ProtoFire>>> = HashMap::new();
+        let mut load = |path: &str| -> Option<Arc<ProtoFire>> {
+            let key = oe_vfs::normalize(path);
+            if let Some(p) = cache.get(&key) {
+                return p.clone();
+            }
+            let p = vfs
+                .read(path)
+                .ok()
+                .and_then(|d| Prototype::parse(&d).ok())
+                .map(|p| {
+                    let mut children = Vec::new();
+                    fire_children(&p.root, &mut children);
+                    let parts = p
+                        .parts()
+                        .into_iter()
+                        .map(|part| {
+                            let rot =
+                                oe_assets::world::rotation_from_rows(&part.rotation).transpose();
+                            (
+                                part.prototype,
+                                Mat4::from_translation(Vec3::from(part.position))
+                                    * Mat4::from_mat3(rot),
+                            )
+                        })
+                        .collect();
+                    Arc::new(ProtoFire {
+                        material: p.root.attr_str("Material").map(str::to_lowercase),
+                        children,
+                        parts,
+                        vehicle: path.to_lowercase().contains("vehicles/"),
+                    })
+                });
+            cache.insert(key, p.clone());
+            p
+        };
+        for (index, obj) in world.map.objects.iter().enumerate() {
+            let transform = Mat4::from_translation(Vec3::from(obj.position))
+                * Mat4::from_mat3(oe_assets::world::rotation_from_rows(&obj.rotation));
+            let Some(proto) = load(&obj.prototype) else {
+                continue;
+            };
+            let mut found: Vec<(Node, Mat4)> = proto
+                .children
+                .iter()
+                .map(|c| (c.clone(), transform))
+                .collect();
+            for (part, local) in &proto.parts {
+                if let Some(pp) = load(part) {
+                    for c in &pp.children {
+                        found.push((c.clone(), transform * *local));
+                    }
+                }
+            }
+            let lower = obj.prototype.to_lowercase();
+            let house = lower.contains("houses/");
+            let mut points = Vec::new();
+            for (node, t) in found {
+                let Some(material) = node
+                    .attr_str("Material")
+                    .and_then(|m| fires.materials.get(&m.to_lowercase()))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let local = v3(&node, "PosX", "PosY", "PosZ");
+                let small = effects_of(&node, "SmallFire")
+                    .into_iter()
+                    .map(|mut f| {
+                        f.local = t.transform_point3(f.local);
+                        f.rotation = Mat3::from_mat4(t) * f.rotation;
+                        f
+                    })
+                    .collect();
+                let large = effects_of(&node, "LargeFire")
+                    .into_iter()
+                    .map(|mut f| {
+                        f.local = t.transform_point3(f.local);
+                        f.rotation = Mat3::from_mat4(t) * f.rotation;
+                        f
+                    })
+                    .collect();
+                points.push(FirePoint {
+                    object: index,
+                    world: t.transform_point3(local),
+                    inner: node.attr_f32("InnerRadius").unwrap_or(150.0),
+                    outer: node.attr_f32("OuterRadius").unwrap_or(400.0),
+                    material,
+                    small,
+                    large,
+                    heat: 0.0,
+                    temp: 0.0,
+                    burning: false,
+                    burned: 0.0,
+                    burned_out: false,
+                    emitters: Vec::new(),
+                    large_on: false,
+                    smoke_left: 0.0,
+                });
+            }
+            // a vehicle without fire points burns as a whole
+            if points.is_empty() && proto.vehicle {
+                if let Some(material) = proto
+                    .material
+                    .as_ref()
+                    .and_then(|m| fires.materials.get(m))
+                    .cloned()
+                {
+                    let c = transform.transform_point3(Vec3::new(0.0, 0.0, 60.0));
+                    let fx = FireFx {
+                        effect: "carburns01".into(),
+                        local: c,
+                        rotation: Mat3::from_mat4(transform),
+                    };
+                    points.push(FirePoint {
+                        object: index,
+                        world: c,
+                        inner: 200.0,
+                        outer: 500.0,
+                        material,
+                        small: vec![fx.clone()],
+                        large: vec![fx],
+                        heat: 0.0,
+                        temp: 0.0,
+                        burning: false,
+                        burned: 0.0,
+                        burned_out: false,
+                        emitters: Vec::new(),
+                        large_on: false,
+                        smoke_left: 0.0,
+                    });
+                }
+            }
+            if points.is_empty() {
+                continue;
+            }
+            let first = fires.points.len();
+            fires.points.extend(points);
+            let ids: Vec<usize> = (first..fires.points.len()).collect();
+            let center = ids
+                .iter()
+                .map(|&i| fires.points[i].world)
+                .fold(Vec3::ZERO, |a, b| a + b)
+                / ids.len() as f32;
+            let radius = ids
+                .iter()
+                .map(|&i| {
+                    let p = &fires.points[i];
+                    p.world.distance(center) + p.inner * 0.5
+                })
+                .fold(150.0f32, f32::max);
+            fires.by_index.insert(index, fires.objects.len());
+            fires.objects.push(FireObject {
+                index,
+                prototype: obj.prototype.clone(),
+                center,
+                radius,
+                house,
+                points: ids,
+            });
+        }
+        fires
+    }
+
+    pub fn object(&self, id: i64) -> Option<&FireObject> {
+        if id < OBJECT_ID_BASE as i64 {
+            return None;
+        }
+        let index = (id - OBJECT_ID_BASE as i64) as usize;
+        self.by_index.get(&index).map(|&i| &self.objects[i])
+    }
+
+    pub fn is_burning(&self, id: i64) -> bool {
+        self.object(id)
+            .is_some_and(|o| o.points.iter().any(|&p| self.points[p].active()))
+    }
+
+    pub fn active_points(&self, id: i64) -> usize {
+        self.object(id).map_or(0, |o| {
+            o.points
+                .iter()
+                .filter(|&&p| self.points[p].active())
+                .count()
+        })
+    }
+
+    pub fn destroyed(&self, id: i64) -> bool {
+        self.object(id)
+            .is_some_and(|o| o.points.iter().all(|&p| self.points[p].burned_out))
+    }
+
+    pub fn any_burning(&self) -> bool {
+        self.points.iter().any(|p| p.active())
+    }
+
+    /// The burning point of `id` nearest to `from`.
+    pub fn nearest_fire(&self, id: i64, from: Vec3) -> Option<Vec3> {
+        let o = self.object(id)?;
+        o.points
+            .iter()
+            .map(|&p| &self.points[p])
+            .filter(|p| p.active())
+            .min_by(|a, b| {
+                a.world
+                    .distance_squared(from)
+                    .total_cmp(&b.world.distance_squared(from))
+            })
+            .map(|p| p.world)
+    }
+
+    /// The burnable object under a ray, nearest first.
+    pub fn pick(&self, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
+        let mut best: Option<(f32, u32)> = None;
+        for o in &self.objects {
+            let to = o.center - origin;
+            let t = to.dot(dir);
+            if t <= 0.0 {
+                continue;
+            }
+            let d2 = to.length_squared() - t * t;
+            if d2 <= o.radius * o.radius && best.is_none_or(|b| t < b.0) {
+                best = Some((t, o.id()));
+            }
+        }
+        best
+    }
+
+    /// Set the object on fire (its first point, or all with `all`).
+    pub fn ignite(&mut self, id: i64, all: bool) -> bool {
+        let Some(o) = self.object(id) else {
+            return false;
+        };
+        let pts = o.points.clone();
+        let mut any = false;
+        for (n, p) in pts.into_iter().enumerate() {
+            if n > 0 && !all {
+                break;
+            }
+            let p = &mut self.points[p];
+            if p.burned_out {
+                continue;
+            }
+            p.burning = true;
+            p.heat = p.material.combustion;
+            p.temp = p.temp.max(0.15);
+            any = true;
+        }
+        any
+    }
+
+    /// Pick something that can burn, for a freeplay event.
+    pub fn random_object(&mut self, near: Option<Vec3>, max_dist: f32) -> Option<u32> {
+        let candidates: Vec<u32> = self
+            .objects
+            .iter()
+            .filter(|o| {
+                !o.points.iter().any(|&p| {
+                    let p = &self.points[p];
+                    p.burning || p.burned_out
+                })
+            })
+            .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
+            .map(|o| o.id())
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(candidates[self.rng.next_u32() as usize % candidates.len()])
+    }
+
+    /// Put water on `id`: `energy` per second as the game's scripts give it,
+    /// from `from`, reaching `range`. Returns false when there is nothing
+    /// left to put out within reach.
+    pub fn extinguish(&mut self, id: i64, from: Vec3, range: f32, energy: f32, dt: f32) -> bool {
+        let Some(o) = self.object(id) else {
+            return false;
+        };
+        let target = o
+            .points
+            .iter()
+            .copied()
+            .filter(|&p| self.points[p].active())
+            .min_by(|&a, &b| {
+                self.points[a]
+                    .world
+                    .distance_squared(from)
+                    .total_cmp(&self.points[b].world.distance_squared(from))
+            });
+        let Some(pi) = target else {
+            return false;
+        };
+        let p = &mut self.points[pi];
+        if p.world.truncate().distance(from.truncate()) > range + p.inner * 0.5 {
+            return false;
+        }
+        let cooling = p.material.cooling.max(5.0);
+        // water also soaks what's around the point a little
+        p.temp -= energy / cooling * dt;
+        if p.temp <= 0.0 {
+            p.temp = 0.0;
+            p.burning = false;
+            p.heat = p.material.combustion * 0.3;
+            p.smoke_left = SMOKE_TIME;
+            for e in &mut p.emitters {
+                e.stopping = true;
+            }
+        }
+        true
+    }
+
+    /// Show water/foam coming from a unit at `from` towards `to`.
+    pub fn spray(&mut self, vfs: &Vfs, unit: u32, from: Vec3, to: Vec3, effect: &str) {
+        let dir = (to - from).normalize_or_zero();
+        // effects point along +Z
+        let rot = Mat3::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, dir));
+        match self.sprays.get_mut(&unit) {
+            Some(e) => {
+                e.position = from;
+                e.rotation = rot;
+                e.stopping = false;
+            }
+            None => {
+                if let Some(def) = self.effects.get(vfs, effect) {
+                    self.sprays.insert(unit, Emitter::new(def, from, rot));
+                }
+            }
+        }
+    }
+
+    pub fn stop_spray(&mut self, unit: u32) {
+        if let Some(e) = self.sprays.get_mut(&unit) {
+            e.stopping = true;
+        }
+    }
+
+    pub fn effect(&mut self, vfs: &Vfs, name: &str, at: Vec3) {
+        if let Some(def) = self.effects.get(vfs, name) {
+            let mut e = Emitter::new(def, at, Mat3::IDENTITY);
+            e.stopping = false;
+            self.loose.push(e);
+        }
+    }
+
+    pub fn update(&mut self, vfs: &Vfs, dt: f32) {
+        self.tick += dt;
+        // heat goes from burning points to the ones around them
+        if self.tick >= 0.5 {
+            let step = self.tick;
+            self.tick = 0.0;
+            let sources: Vec<(Vec3, f32, f32, f32, usize)> = self
+                .points
+                .iter()
+                .filter(|p| p.active())
+                .map(|p| (p.world, p.outer, p.material.force, p.temp, p.object))
+                .collect();
+            for p in &mut self.points {
+                if p.burning || p.burned_out {
+                    continue;
+                }
+                let mut gain = 0.0;
+                for &(w, outer, force, temp, object) in &sources {
+                    let reach = outer + p.inner * 0.5;
+                    let d = w.distance(p.world);
+                    if d >= reach {
+                        continue;
+                    }
+                    let near = 1.0 - d / reach;
+                    // inside one object fire moves on faster
+                    let same = if object == p.object { 3.0 } else { 1.0 };
+                    gain += force.min(60.0) * 60.0 * temp * near * same;
+                }
+                let resist = 1.0 / (1.0 + p.material.heat_resistance / 100.0);
+                p.heat += gain * resist * step;
+                p.heat = (p.heat - p.material.combustion * 0.01 * step).max(0.0);
+                if p.heat >= p.material.combustion {
+                    p.burning = true;
+                    p.temp = p.temp.max(0.1);
+                }
+            }
+        }
+        let mut explosions = Vec::new();
+        for (i, p) in self.points.iter_mut().enumerate() {
+            if p.active() {
+                p.temp = (p.temp + dt / p.material.charge_time.max(5.0)).min(1.0);
+                p.burned += dt * p.temp;
+                let lasts = if p.material.explode {
+                    // cars burn a while and then go up
+                    90.0
+                } else {
+                    p.material.burn_time.max(30.0)
+                };
+                if p.burned >= lasts {
+                    p.burned_out = true;
+                    p.burning = false;
+                    p.smoke_left = SMOKE_TIME * 2.0;
+                    for e in &mut p.emitters {
+                        e.stopping = true;
+                    }
+                    if p.material.explode {
+                        explosions.push(i);
+                    }
+                }
+            }
+            // flames
+            if p.active() && p.emitters.iter().all(|e| e.stopping) {
+                p.emitters.clear();
+                p.large_on = false;
+                for fx in &p.small {
+                    if let Some(def) = self.effects.get(vfs, &fx.effect) {
+                        p.emitters.push(Emitter::new(def, fx.local, fx.rotation));
+                    }
+                }
+                if p.emitters.is_empty() {
+                    // no effect of its own: a generic one
+                    if let Some(def) = self.effects.get(vfs, "burningobject01a") {
+                        p.emitters.push(Emitter::new(def, p.world, Mat3::IDENTITY));
+                    }
+                }
+            }
+            if p.active() && !p.large_on && p.temp > 0.55 {
+                p.large_on = true;
+                for fx in &p.large {
+                    if let Some(def) = self.effects.get(vfs, &fx.effect) {
+                        p.emitters.push(Emitter::new(def, fx.local, fx.rotation));
+                    }
+                }
+            }
+            if p.active() {
+                for e in &mut p.emitters {
+                    e.intensity = 0.35 + p.temp * 0.65;
+                }
+            }
+            // after the fire: smoke for a while
+            if !p.active() && p.smoke_left > 0.0 {
+                let before = p.smoke_left;
+                p.smoke_left -= dt;
+                if before == SMOKE_TIME || before == SMOKE_TIME * 2.0 {
+                    if let Some(def) = self.effects.get(vfs, "smokingobj01") {
+                        let mut e = Emitter::new(def, p.world, Mat3::IDENTITY);
+                        e.intensity = 0.8;
+                        p.emitters.push(e);
+                    }
+                }
+                if p.smoke_left <= 0.0 {
+                    for e in &mut p.emitters {
+                        e.stopping = true;
+                    }
+                }
+            }
+            for e in &mut p.emitters {
+                e.update(dt, &mut self.rng);
+            }
+            p.emitters.retain(|e| !e.finished());
+        }
+        for i in explosions {
+            let (at, radius, force) = {
+                let p = &self.points[i];
+                (
+                    p.world,
+                    p.material.force_radius.max(100.0),
+                    p.material.force,
+                )
+            };
+            self.effect(vfs, "explosioncar01", at);
+            for q in &mut self.points {
+                if q.burned_out || q.burning {
+                    continue;
+                }
+                if q.world.distance(at) < radius {
+                    q.heat += force * 50.0;
+                    if q.heat >= q.material.combustion {
+                        q.burning = true;
+                        q.temp = 0.3;
+                    }
+                }
+            }
+        }
+        for e in self.sprays.values_mut().chain(self.loose.iter_mut()) {
+            e.update(dt, &mut self.rng);
+        }
+        for e in &mut self.loose {
+            // one-shot effects: stop making particles after a moment
+            if e.intensity > 0.0 {
+                e.intensity -= dt * 0.8;
+                if e.intensity <= 0.0 {
+                    e.stopping = true;
+                }
+            }
+        }
+        self.sprays.retain(|_, e| !e.finished());
+        self.loose.retain(|e| !e.finished());
+    }
+
+    pub fn draw(&self, out: &mut Vec<ParticleBatch>) {
+        for p in &self.points {
+            for e in &p.emitters {
+                e.draw(out);
+            }
+        }
+        for e in self.sprays.values().chain(self.loose.iter()) {
+            e.draw(out);
+        }
+    }
+}

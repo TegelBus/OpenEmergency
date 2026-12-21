@@ -82,6 +82,24 @@ pub struct Corona {
     pub size: f32,
 }
 
+/// One particle: a camera-facing textured quad.
+#[derive(Clone, Copy)]
+pub struct Sprite {
+    pub position: Vec3,
+    pub size: f32,
+    pub rotation: f32,
+    pub color: [f32; 4],
+}
+
+/// Particles that share a texture and a blend mode.
+#[derive(Clone)]
+pub struct ParticleBatch {
+    pub texture: Arc<oe_assets::Texture>,
+    /// Added to the picture (fire, sparks) instead of blended (smoke).
+    pub additive: bool,
+    pub sprites: Vec<Sprite>,
+}
+
 /// A flat ring on the ground (selection, destination).
 #[derive(Clone, Copy)]
 pub struct Ring {
@@ -97,6 +115,7 @@ pub struct FrameScene {
     pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
     pub rings: Vec<Ring>,
+    pub particles: Vec<ParticleBatch>,
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +165,8 @@ pub struct WorldRenderer {
     dynamic: HashMap<usize, (Arc<ModelAsset>, Vec<GpuSurface>)>,
     /// per-frame quads (sky, rings, coronas)
     scratch: Option<Mesh>,
+    /// keeps particle textures alive while their GPU copy is cached
+    particle_textures: Vec<Arc<oe_assets::Texture>>,
     shadow: Option<ShadowMap>,
     shadow_tried: bool,
     post: Option<crate::post::PostFx>,
@@ -255,6 +276,22 @@ void main() {
     float r = length(v_uv * 2.0 - 1.0);
     float a = exp(-r * r * 6.0) * 0.85 + exp(-r * r * 45.0);
     gl_FragColor = vec4(lin(v_normal) * a * u_glow, 1.0);
+    return;
+  }
+  if (u_use_tex == 6) {
+    // particle: the alpha rides in the whole part of u (u = corner + 2 * a255)
+    float k = floor(v_uv.x * 0.5);
+    vec2 uv = vec2(v_uv.x - 2.0 * k, v_uv.y);
+    float a = k / 255.0;
+    vec4 t = texture2D(u_tex, uv);
+    vec3 c = lin(v_normal) * lin(t.rgb);
+    float d = distance(v_world, u_eye);
+    float f = clamp((d - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);
+    if (u_color.r > 0.5) {
+      gl_FragColor = vec4(c * t.a * a * u_color.g * (1.0 - f * f), 1.0);
+    } else {
+      gl_FragColor = vec4(mix(c, u_fog_color, f * f), t.a * a);
+    }
     return;
   }
   if (u_use_tex == 4) {
@@ -656,6 +693,7 @@ impl WorldRenderer {
             textures: HashMap::new(),
             dynamic: HashMap::new(),
             scratch: None,
+            particle_textures: Vec::new(),
             shadow: None,
             shadow_tried: false,
             post: None,
@@ -689,6 +727,7 @@ impl WorldRenderer {
                 delete_mesh(gl, &s.mesh);
             }
         }
+        self.particle_textures.clear();
         for (_, t) in self.textures.drain() {
             gl.delete_texture(t);
         }
@@ -1125,6 +1164,70 @@ impl WorldRenderer {
                     }
                     gl.enable(glow::DEPTH_TEST);
                 }
+            }
+
+            // particles: smoke blended back to front, then fire added on top
+            if !scene.particles.is_empty() {
+                let view = Mat4::look_at_rh(eye, camera.target, Vec3::Z);
+                let right = view.row(0).truncate();
+                let up = view.row(1).truncate();
+                let mut order: Vec<&ParticleBatch> = scene.particles.iter().collect();
+                order.sort_by_key(|b| b.additive);
+                gl.uniform_1_i32(u_use_tex.as_ref(), 6);
+                gl.active_texture(glow::TEXTURE0);
+                for batch in order {
+                    let key = Arc::as_ptr(&batch.texture) as usize;
+                    let tex = match self.textures.get(&key) {
+                        Some(t) => Some(*t),
+                        None => {
+                            let t = upload_rgba(gl, &batch.texture, glow::CLAMP_TO_EDGE, None);
+                            if let Some(t) = t {
+                                self.textures.insert(key, t);
+                                self.particle_textures.push(batch.texture.clone());
+                            }
+                            t
+                        }
+                    };
+                    let Some(tex) = tex else { continue };
+                    let mut sprites: Vec<&Sprite> = batch.sprites.iter().collect();
+                    if !batch.additive {
+                        sprites.sort_by(|a, b| {
+                            let da = (a.position - eye).length_squared();
+                            let db = (b.position - eye).length_squared();
+                            db.total_cmp(&da)
+                        });
+                    }
+                    let mut q = (Vec::new(), Vec::new());
+                    for sp in sprites {
+                        let (sn, cs) = sp.rotation.sin_cos();
+                        let h = sp.size * 0.5;
+                        let r = (right * cs + up * sn) * h;
+                        let u = (up * cs - right * sn) * h;
+                        let a = (sp.color[3].clamp(0.0, 1.0) * 255.0).round() * 2.0;
+                        let p = sp.position;
+                        quad(
+                            &mut q,
+                            [p - r - u, p + r - u, p + r + u, p - r + u],
+                            [sp.color[0], sp.color[1], sp.color[2]],
+                            [[a, 1.0], [a + 1.0, 1.0], [a + 1.0, 0.0], [a, 0.0]],
+                        );
+                    }
+                    let Some(count) = update_mesh(gl, &mut self.scratch, &q.0, &q.1) else {
+                        continue;
+                    };
+                    if batch.additive {
+                        gl.blend_func(glow::ONE, glow::ONE);
+                        let glow_k = if enhanced { 1.6 } else { 1.0 };
+                        gl.uniform_4_f32(loc("u_color").as_ref(), 1.0, glow_k, 0.0, 0.0);
+                    } else {
+                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                        gl.uniform_4_f32(loc("u_color").as_ref(), 0.0, 0.0, 0.0, 0.0);
+                    }
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+                }
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             }
 
             // glowing lights: camera-facing quads, added on top

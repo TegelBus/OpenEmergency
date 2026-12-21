@@ -124,6 +124,12 @@ impl Vehicle {
 
     /// Plan a route to `to`. Returns false if there is no way there.
     pub fn drive_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
+        // a spot off the road: drive to the nearest place a vehicle can be
+        let to = if nav.is_free(to) {
+            to
+        } else {
+            nav.nearest_free(to).unwrap_or(to)
+        };
         match nav.find_path(self.position, to) {
             Some(path) if path.len() >= 2 => {
                 self.path = path;

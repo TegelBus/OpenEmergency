@@ -247,6 +247,34 @@ OpenEmergency script engine.
 - A game function we don't have yet logs one line ("… is not supported yet")
   and returns a harmless default (false, 0, an invalid object).
 
+## Fire ✅
+
+- `Specs/materials.xml` (UTF-16): `<material name combustion maxtemp burntime
+  chargetime cooling heatres force forceradius explode>`.
+- Houses and objects list `[FireChild]` nodes under `[Children]` (also in
+  child prototypes): `PosX/Y/Z`, `InnerRadius`, `OuterRadius`, `Material`,
+  and `[SmallFire]` / `[LargeFire]` children with an `Effect` name, a
+  position and `RotX` (a turn around the vertical axis, so flames face out
+  of the wall). A vehicle without fire children burns as a whole
+  (`carburns01`), with the root's `Material`.
+- Our model of it: a point takes in heat from burning points within their
+  `OuterRadius` (scaled by `force`, three times faster inside one object) and
+  catches fire at `combustion`. It reaches full strength over `chargetime`
+  and is burned out after `burntime` (materials with `explode` go up after a
+  while and set the surroundings alight). Water lowers the fire by
+  `energy / cooling` per second; `energy` is what the scripts pass to
+  `PushActionExtinguish` (extinguisher 12.5, hose 20, TLF 25, …).
+
+## Effects: `Emitters/*.xml` ✅
+
+UTF-16 XML: `<effect>` with `<layer>`s. Per layer: `birthrate` (per second),
+`maxparticles`, `radius` and `center` (spawn box), `speed start end
+variation` (absolute), `direction x y z vx vy vz` (vx… = random spread),
+`gravity`, `rotation`, `size start end`, `lifetime time variation`,
+`blending mode` (0 added, 1 blended), `TexName`, `delay`, and curves over the
+particle's life: `colorRed/Green/Blue/Alpha`, `newsize`, `newspeed`
+(`numValues`, `scale`, `v0`…).
+
 ## Units: `Units/Vehicles/<department>/<NNNname>/` ✅
 
 Every unit the player can order has a folder under `Units/Vehicles`, one

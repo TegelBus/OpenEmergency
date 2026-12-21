@@ -24,6 +24,12 @@ pub enum Action {
     ExecuteCommand(String, i64, i64),
     /// Remove the unit.
     DeleteOwner,
+    /// Take equipment (`EQUIP_…`) out of a vehicle.
+    GetEquipment(u32, i64),
+    /// Put the equipment away.
+    RemoveEquipment,
+    /// Put water on a burning object: (target, energy per second).
+    Extinguish(i64, f32),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -89,6 +95,9 @@ impl ActionList {
             Some(Action::LightOn(_)) => "EActionLightOn",
             Some(Action::ExecuteCommand(..)) => "EActionExecuteCommand",
             Some(Action::DeleteOwner) => "EActionDeleteOwner",
+            Some(Action::GetEquipment(..)) => "EActionGetEquipment",
+            Some(Action::RemoveEquipment) => "EActionRemoveEquipment",
+            Some(Action::Extinguish(..)) => "EActionExtinguish",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

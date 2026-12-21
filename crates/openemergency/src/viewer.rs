@@ -83,6 +83,10 @@ pub struct StartupArgs {
     pub sim_seconds: f32,
     /// (test) let the crews get out after `sim_seconds`
     pub unload: bool,
+    /// (test) set something on fire near the camera
+    pub ignite: bool,
+    /// (test) then fight the fire with what was ordered
+    pub extinguish: bool,
     /// start with the original look (no enhanced graphics)
     pub classic: bool,
 }

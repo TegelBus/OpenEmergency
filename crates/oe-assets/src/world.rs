@@ -33,6 +33,8 @@ pub struct WorldStats {
     pub models: usize,
     pub missing_prototypes: usize,
     pub missing_models: usize,
+    /// Paths of the prototypes and models that could not be read.
+    pub missing: Vec<String>,
     pub skinned_skipped: usize,
     pub invisible: usize,
 }
@@ -97,6 +99,7 @@ impl Loader<'_> {
             }
             Err(_) => {
                 self.stats.missing_models += 1;
+                self.stats.missing.push(path.to_string());
                 None
             }
         };
@@ -138,6 +141,7 @@ impl Loader<'_> {
             }
             None => {
                 self.stats.missing_prototypes += 1;
+                self.stats.missing.push(path.to_string());
                 None
             }
         };

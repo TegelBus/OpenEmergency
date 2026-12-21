@@ -46,6 +46,10 @@ pub struct Person {
     pub actions: crate::actions::ActionList,
     /// Commands from the prototype, changed by scripts.
     pub commands: Vec<String>,
+    /// `EQUIP_…` value of what the person carries (0: nothing).
+    pub equipment: i64,
+    /// Animation while standing and working (extinguishing, treating…).
+    pub busy_anim: Option<&'static str>,
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -81,6 +85,8 @@ impl Person {
             in_vehicle: None,
             actions: Default::default(),
             commands: Vec::new(),
+            equipment: 0,
+            busy_anim: None,
         };
         p.commands = commands;
         p
@@ -148,12 +154,17 @@ impl Person {
             }
         }
         let moving = self.is_moving();
-        let anim: &'static str = if !moving {
-            "idle"
-        } else if self.running {
-            "run"
-        } else {
-            "walk"
+        let equipped = self.equipment != 0;
+        let anim: &'static str = match (moving, self.running, equipped) {
+            (false, _, _) => match self.busy_anim {
+                Some(a) => a,
+                None if equipped => "idleequipped",
+                None => "idle",
+            },
+            (true, true, true) => "runequipped",
+            (true, true, false) => "run",
+            (true, false, true) => "walkequipped",
+            (true, false, false) => "walk",
         };
         if anim != self.anim {
             self.anim = anim;
@@ -177,7 +188,10 @@ impl Person {
     }
 
     pub fn draw(&self, scene: &mut FrameScene, selected: bool) {
-        let anim = self.asset.animation(self.anim);
+        let anim = self.asset.animation(self.anim).or_else(|| {
+            self.asset
+                .animation(if self.moving { "walk" } else { "idle" })
+        });
         let pose = self.asset.pose(anim, self.anim_time, true);
         scene.skinned.push(SkinnedModel {
             model: self.asset.model.clone(),

@@ -18,7 +18,9 @@ them anywhere on the map, let their crews get out and walk around (with the
 game's own animations) and get back in. What units can do comes from the
 game's own command scripts (and a mod's, which replace them), run by our own
 script engine — so a mod's changed commands work as the mod meant them.
-There are no missions or fires yet.
+In Free Play buildings, cars and trees now catch fire: the fire spreads,
+burns out or gets put out by fire engines and firefighters with
+extinguishers, with the game's own flame and smoke effects.
 
 | Part | Status |
 |---|---|
@@ -33,10 +35,14 @@ There are no missions or fires yet.
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
 | Persons: skinned models, `.vmo` animations, crews get out/in | ✅ |
-| Particles, fire, smoke, night and weather | ⏳ |
+| Particles (`Emitters/*.xml`): fire, smoke, water jets | ✅ |
+| Fire: fire points, materials, spreading, burning out, explosions, extinguishing | ✅ |
+| Freeplay fires reported every few minutes, shown on the minimap | ✅ |
+| Injured persons, treatment, other freeplay events, night and weather | ⏳ |
 | Script engine: reads every base and mod `.script` (EM4's C++ dialect) | ✅ |
 | Command scripts drive the units: command bar, right-click default, EmptyCar, EnterCar, MoveTo, … | ✅ |
-| Commands that need fire, injured persons, equipment, hoses, … | ⏳ |
+| Equipment (extinguisher) and extinguishing commands | ✅ |
+| Hoses, hydrants, injured persons, arrests, … | ⏳ |
 | Mission and freeplay scripts, helicopters, boats | ⏳ |
 | `.e4mod` packages | ⏳ |
 
@@ -61,6 +67,7 @@ command-line tool.
 | Default command | right-click (on the map, a vehicle or a person; the game's scripts decide) |
 | Crew out | U (vehicle selected) |
 | Select more persons | Shift + click |
+| Jump to the last incident | Space |
 | Menu / cancel | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.

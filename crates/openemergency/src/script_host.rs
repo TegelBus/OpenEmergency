@@ -19,6 +19,9 @@ use crate::actions::{Action, Push};
 use crate::persons::Person;
 use crate::units::Vehicle;
 
+/// How far a vehicle's water cannon reaches.
+pub const CANNON_RANGE: f32 = 1500.0;
+
 /// Id used for "the ground where the player clicked".
 pub const FLOOR_ID: i64 = 0;
 
@@ -239,6 +242,49 @@ impl CommandDef {
     pub fn self_execute(&self, consts: &mut Constants) -> bool {
         self.flag("SetRestrictions", consts, "RESTRICT_SELFEXECUTE")
     }
+
+    fn setting_int(&self, name: &str) -> Option<i64> {
+        self.instance
+            .setting(name)
+            .and_then(|a| a.first())
+            .map(|v| v.as_int())
+    }
+
+    /// The checks the engine itself makes before a command is offered:
+    /// who may use it, with which equipment, and whether there is anything
+    /// in the world to use it on.
+    pub fn engine_allows(&self, caller: i64, w: &mut ScriptWorld) -> bool {
+        if let Some(mask) = self.setting_int("SetPossibleCallers") {
+            if mask != 0 && w.actor_type(caller) & mask == 0 {
+                return false;
+            }
+        }
+        if let Some(mask) = self.setting_int("SetPossibleEquipment") {
+            let is_person = w.actor_type(caller) == w.consts.get("ACTOR_PERSON").unwrap_or(-1);
+            if mask != 0 && is_person && w.equipment_of(caller) & mask == 0 {
+                return false;
+            }
+        }
+        if let Some(mask) = self.setting_int("SetPossibleExists") {
+            if mask != 0 && !w.exists(mask) {
+                return false;
+            }
+        }
+        if let Some(flag) = self.setting_int("SetNeedsCarWithFlagSet") {
+            if w.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag) && !w.exists_fire_vehicle() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `SetValidTargets`: may this kind of object be the target?
+    pub fn engine_target(&self, target: i64, w: &mut ScriptWorld) -> bool {
+        match self.setting_int("SetValidTargets") {
+            Some(mask) if mask != 0 => w.actor_type(target) & mask != 0,
+            _ => true,
+        }
+    }
 }
 
 /// All command scripts of the game and the active mod.
@@ -412,11 +458,14 @@ pub struct ScriptWorld<'a> {
     pub warned: &'a mut HashSet<String>,
     pub selected: &'a [i64],
     pub time: f32,
+    pub fires: &'a mut crate::fire::Fires,
 }
 
 enum Ent {
     Vehicle(usize),
     Person(usize),
+    /// A map object that can burn (houses, cars, trees…).
+    Object,
     Floor,
     None,
 }
@@ -455,7 +504,72 @@ impl ScriptWorld<'_> {
         if let Some(i) = self.persons.iter().position(|p| p.id == id) {
             return Ent::Person(i);
         }
+        if self.fires.object(id as i64).is_some() {
+            return Ent::Object;
+        }
         Ent::None
+    }
+
+    /// Is this a fire department vehicle (carries extinguishers, hoses)?
+    pub fn is_fire_vehicle(&mut self, i: usize) -> bool {
+        let tt = self.vehicles[i].asset.task_type as i64;
+        let fire_types = [
+            "VT_FIREFIGHTERS_RW",
+            "VT_FIREFIGHTERS_GTF",
+            "VT_FIREFIGHTERS_TLF",
+            "VT_FIREFIGHTERS_DLK",
+            "VT_FIREFIGHTERS_LPF",
+            "VT_FIREFIGHTERS_LF",
+            "VT_FIREFIGHTERS_FLB",
+            "VT_FIREFIGHTERS_DEKONP",
+        ];
+        fire_types.iter().any(|n| self.consts.get(n) == Some(tt)) || {
+            let p = self.vehicles[i].asset.prototype.to_lowercase();
+            p.contains("fire department") || p.contains("brandweer")
+        }
+    }
+
+    /// The type of `id` as an `ACTOR_…` bit.
+    pub fn actor_type(&mut self, id: i64) -> i64 {
+        let t = match self.find(id) {
+            Ent::Vehicle(_) => "ACTOR_VEHICLE",
+            Ent::Person(_) => "ACTOR_PERSON",
+            Ent::Object => {
+                if self.fires.object(id).is_some_and(|o| o.house) {
+                    "ACTOR_HOUSE"
+                } else {
+                    "ACTOR_OBJECT"
+                }
+            }
+            Ent::Floor => "ACTOR_FLOOR",
+            Ent::None => "ACTOR_OBJECT",
+        };
+        self.consts.get(t).unwrap_or(0)
+    }
+
+    pub fn equipment_of(&self, id: i64) -> i64 {
+        match self.find(id) {
+            Ent::Person(i) => self.persons[i].equipment,
+            _ => 0,
+        }
+    }
+
+    /// For `SetPossibleExists(CPE_…)`: does the world hold such a thing?
+    pub fn exists(&mut self, mask: i64) -> bool {
+        let mut known = 0;
+        let mut any = false;
+        if let Some(b) = self.consts.get("CPE_EXTINGUISHABLE_OBJECTS") {
+            known |= b;
+            if mask & b != 0 && self.fires.any_burning() {
+                any = true;
+            }
+        }
+        // the rest we can't judge yet: don't hide the command for it
+        any || mask & !known != 0
+    }
+
+    pub fn exists_fire_vehicle(&mut self) -> bool {
+        (0..self.vehicles.len()).any(|i| self.is_fire_vehicle(i))
     }
 
     fn position_of(&self, id: i64) -> Option<Vec3> {
@@ -470,6 +584,7 @@ impl ScriptWorld<'_> {
                 }
                 Some(p.transform.w_axis.truncate())
             }
+            Ent::Object => self.fires.object(id).map(|o| o.center),
             Ent::Floor => Some(self.command_pos),
             Ent::None => None,
         }
@@ -668,8 +783,14 @@ impl Host for ScriptWorld<'_> {
                 });
                 Value::Bool(ok)
             }
-            ("Game", "ExistsExtinguishableObject") | ("Game", "ExistsInjuredPerson") => {
-                Value::Bool(false)
+            ("Game", "ExistsExtinguishableObject") => Value::Bool(self.fires.any_burning()),
+            ("Game", "ExistsInjuredPerson") => Value::Bool(false),
+            ("Game", "ExistsNormalObjectWithFlagSet") => {
+                let flag = args.first().map_or(0, |v| v.as_int());
+                Value::Bool(
+                    self.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag)
+                        && self.exists_fire_vehicle(),
+                )
             }
             ("Commands", "CheckMoveConditions") => {
                 let target = args.get(1).map_or(FLOOR_ID, |v| v.handle_id());
@@ -727,17 +848,80 @@ impl Host for ScriptWorld<'_> {
         match name {
             "IsValid" => return Ok(Value::Bool(!matches!(ent, Ent::None))),
             "GetID" => return Ok(Value::Int(id)),
-            "GetType" | "GetObjectType" => {
+            "GetType" => return Ok(Value::Int(self.actor_type(id))),
+            "GetObjectType" => {
                 let t = match ent {
-                    Ent::Vehicle(_) => "ACTOR_VEHICLE",
-                    Ent::Person(_) => "ACTOR_PERSON",
-                    Ent::Floor => "ACTOR_FLOOR",
-                    Ent::None => "ACTOR_OBJECT",
+                    Ent::Vehicle(_) => "TYPE_VEHICLE",
+                    Ent::Person(_) => "TYPE_PERSON",
+                    _ => "TYPE_OBJECT",
                 };
                 return Ok(Value::Int(self.consts.get(t).unwrap_or(0)));
             }
-            "GetPosition" | "GetTargetPoint" => {
-                return Ok(vec3_value(self.position_of(id).unwrap_or(Vec3::ZERO)))
+            "GetPosition" => return Ok(vec3_value(self.position_of(id).unwrap_or(Vec3::ZERO))),
+            "GetTargetPoint" => {
+                let from = args
+                    .first()
+                    .and_then(|c| self.position_of(c.handle_id()))
+                    .unwrap_or(Vec3::ZERO);
+                let p = match ent {
+                    Ent::Object => self
+                        .fires
+                        .nearest_fire(id, from)
+                        .or_else(|| self.position_of(id)),
+                    Ent::Vehicle(i) => {
+                        // the equipment comes out at the back
+                        let v = &self.vehicles[i];
+                        Some(v.transform.transform_point3(Vec3::new(
+                            v.asset.center.x - v.asset.size.x * 0.5 - 45.0,
+                            0.0,
+                            0.0,
+                        )))
+                    }
+                    _ => self.position_of(id),
+                };
+                return Ok(vec3_value(p.unwrap_or(Vec3::ZERO)));
+            }
+            "IsBurning" | "IsBurningOutside" => {
+                return Ok(Value::Bool(
+                    matches!(ent, Ent::Object) && self.fires.is_burning(id),
+                ))
+            }
+            "IsBurningInside" => return Ok(Value::Bool(false)),
+            "GetNumActiveFireChilds" => {
+                return Ok(Value::Int(if matches!(ent, Ent::Object) {
+                    self.fires.active_points(id) as i64
+                } else {
+                    0
+                }))
+            }
+            "IsDestroyed" => {
+                return Ok(Value::Bool(
+                    matches!(ent, Ent::Object) && self.fires.destroyed(id),
+                ))
+            }
+            "GetParentHouseID" => return Ok(Value::Int(-1)),
+            "IsFlagSet" => {
+                let flag = args.first().map_or(0, |v| v.as_int());
+                let set = match ent {
+                    Ent::Vehicle(i) => {
+                        self.consts.get("OF_HAS_FIRE_EXTINGUISHER") == Some(flag)
+                            && self.is_fire_vehicle(i)
+                    }
+                    _ => false,
+                };
+                return Ok(Value::Bool(set));
+            }
+            "GetEquipment" => return Ok(Value::Int(self.equipment_of(id))),
+            "PushActionGetEquipment" => {
+                let from = args.get(1).map_or(-1, |v| v.handle_id());
+                let equip = args.get(2).map_or(0, |v| v.as_int());
+                return Ok(self.push(id, args, Action::GetEquipment(from.max(0) as u32, equip)));
+            }
+            "PushActionRemoveEquipment" => return Ok(self.push(id, args, Action::RemoveEquipment)),
+            "PushActionExtinguish" | "PushActionCannonExtinguish" => {
+                let target = args.get(1).map_or(-1, |v| v.handle_id());
+                let energy = args.get(2).map_or(10.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::Extinguish(target, energy)));
             }
             "HasCommand" | "IsCommandEnabled" => {
                 let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
@@ -859,8 +1043,9 @@ impl Host for ScriptWorld<'_> {
                 };
                 return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
             }
-            "IsDestroyed" | "IsBurning" | "IsDead" | "IsInjured" | "IsContaminated"
-            | "IsHidden" => return Ok(Value::Bool(false)),
+            "IsDead" | "IsInjured" | "IsContaminated" | "IsHidden" => {
+                return Ok(Value::Bool(false))
+            }
             "GetPlayerMP" => return Ok(Value::Int(0)),
             "GetUserData" => return Ok(Value::Int(0)),
             _ => {}
@@ -926,6 +1111,15 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "IsMoving" => Value::Bool(self.vehicles[i].is_moving()),
+            "CheckExtinguishDistance" => {
+                let t = args.first().map_or(-1, |v| v.handle_id());
+                let from = self.vehicles[i].transform.w_axis.truncate();
+                let ok = self
+                    .fires
+                    .nearest_fire(t, from)
+                    .is_some_and(|p| p.truncate().distance(from.truncate()) < CANNON_RANGE);
+                Value::Bool(ok)
+            }
             "GetEnergy" | "GetMaxEnergy" => Value::Float(100.0),
             "AddPassenger" => {
                 let p = args.first().map_or(-1, |v| v.handle_id());
@@ -968,11 +1162,14 @@ impl ScriptWorld<'_> {
             | "GetArrestedID"
             | "GetFirehoseID"
             | "GetInstallTargetID" => Value::Int(if name == "GetFirehoseID" { 0 } else { -1 }),
-            "GetEquipment" => Value::Int(self.consts.get("EQUIP_NONE").unwrap_or(0)),
-            "IsEquipped" | "IsCarryingPerson" | "IsLinkedWithPerson" | "IsPulling"
-            | "IsCarryingAnything" | "IsInDLKBasket" | "IsArrested" | "IsDrowning" | "IsAiming" => {
-                Value::Bool(false)
+            "IsEquipped" => Value::Bool(self.persons[i].equipment != 0),
+            "SetEquipment" => {
+                self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());
+                Value::Void
             }
+            "CanUseDLKCannon" | "CheckDLKExtinguishDistance" => Value::Bool(false),
+            "IsCarryingPerson" | "IsLinkedWithPerson" | "IsPulling" | "IsCarryingAnything"
+            | "IsInDLKBasket" | "IsArrested" | "IsDrowning" | "IsAiming" => Value::Bool(false),
             "IsParamedicTeam" => Value::Bool(
                 self.persons[i]
                     .asset

@@ -4,6 +4,8 @@
 mod actions;
 mod app;
 mod detect;
+mod fire;
+mod particles;
 mod persons;
 mod post;
 mod renderer;
@@ -29,6 +31,8 @@ Usage: OpenEmergency [options]
   --spawn a,b,...      (test) order these units after loading, e.g. RTW,STW
   --sim <seconds>      (test) let this much game time pass before the first frame
   --unload             (test) then let the crews get out
+  --ignite             (test) set something near the camera on fire
+  --extinguish         (test) then fight that fire with the ordered units
   --classic            start with the original look (no enhanced graphics)
   --viewer             open the developer model viewer
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
@@ -79,6 +83,8 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             }
             "--sim" => args.sim_seconds = value("--sim")?.parse().map_err(|_| "bad --sim value")?,
             "--unload" => args.unload = true,
+            "--ignite" => args.ignite = true,
+            "--extinguish" => args.extinguish = true,
             "--classic" => args.classic = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--no-textures" => args.no_textures = true,

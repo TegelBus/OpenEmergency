@@ -6,6 +6,7 @@
 pub mod e4m;
 pub mod e4p;
 pub mod eft;
+pub mod emitter;
 pub mod modinfo;
 pub mod packed;
 pub mod unit;

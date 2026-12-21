@@ -514,6 +514,11 @@ fn cmd_world(args: &GameArgs, map: &str) -> Result<()> {
         s.models, s.missing_models
     );
     println!("  skinned (skipped):  {}", s.skinned_skipped);
+    if std::env::var_os("OE_LIST_MISSING").is_some() {
+        for m in &s.missing {
+            println!("  missing: {m}");
+        }
+    }
     println!("  without model:      {}", s.invisible);
     println!(
         "  ground texture:     {}",

@@ -95,6 +95,11 @@ pub struct App {
     test_unload: bool,
     commands: Option<Commands>,
     consts: Option<Constants>,
+    fires: crate::fire::Fires,
+    /// Seconds until the next freeplay incident.
+    next_incident: f32,
+    test_ignite: bool,
+    test_extinguish: bool,
     warned: std::collections::HashSet<String>,
     command_icons: HashMap<String, Option<egui::TextureHandle>>,
     /// A command waiting for the player to click its target.
@@ -105,6 +110,10 @@ pub struct App {
     sim_time: f32,
     /// Where the last order went, and how long ago.
     order_marker: Option<(Vec3, f32)>,
+    /// Free play: incidents happen on their own.
+    freeplay: bool,
+    /// Where the last incident was reported, and when.
+    incident_marker: Option<(V2, f32)>,
     toast: Option<(String, f32)>,
     test_spawn: Vec<String>,
     test_sim: f32,
@@ -174,6 +183,10 @@ impl App {
             test_unload: args.unload,
             commands: None,
             consts: None,
+            fires: crate::fire::Fires::empty(),
+            next_incident: 45.0,
+            test_ignite: args.ignite,
+            test_extinguish: args.extinguish,
             warned: Default::default(),
             command_icons: HashMap::new(),
             targeting: None,
@@ -181,6 +194,8 @@ impl App {
             next_id: 1,
             sim_time: 0.0,
             order_marker: None,
+            freeplay: false,
+            incident_marker: None,
             toast: None,
             test_spawn: args.spawn.clone(),
             test_sim: args.sim_seconds,
@@ -359,6 +374,8 @@ impl App {
             self.message = Some((format!("This game or mod has no {map_path}"), WARN));
             return;
         }
+        self.freeplay = map_path.to_lowercase().contains("freeplay");
+        self.incident_marker = None;
         let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
         let (tx, rx) = channel();
         let path = map_path.to_string();
@@ -889,6 +906,16 @@ impl App {
         );
         self.commands = Some(commands);
         self.consts = Some(consts);
+        self.fires = match &self.world {
+            Some(world) => crate::fire::Fires::new(&vfs, world),
+            None => crate::fire::Fires::empty(),
+        };
+        println!(
+            "{} objects can burn ({} fire points)",
+            self.fires.objects.len(),
+            self.fires.points.len()
+        );
+        self.next_incident = 45.0;
         self.command_icons.clear();
         self.targeting = None;
 
@@ -953,6 +980,9 @@ impl App {
                 for _ in 0..40 {
                     self.simulate(1.0 / 30.0);
                 }
+            }
+            if std::mem::take(&mut self.test_extinguish) {
+                self.test_firefight();
             }
             // look at the last ordered unit
             if let Some(v) = self.vehicles.last() {
@@ -1130,8 +1160,10 @@ impl App {
         if let Some(v) = self.selected {
             selected.push(v as i64);
         }
+        let mut fires = std::mem::replace(&mut self.fires, crate::fire::Fires::empty());
         let r = {
             let mut sw = ScriptWorld {
+                fires: &mut fires,
                 vehicles: &mut self.vehicles,
                 persons: &mut self.persons,
                 world: &world,
@@ -1144,6 +1176,7 @@ impl App {
             };
             f(&mut commands, &mut sw)
         };
+        self.fires = fires;
         self.commands = Some(commands);
         self.consts = Some(consts);
         self.handle_requests(requests, command_pos, 0);
@@ -1188,11 +1221,13 @@ impl App {
             Some(((v.center() - origin).dot(dir), id))
         });
         let person = persons::pick_person(&self.persons, origin, dir);
-        match (person, vehicle) {
-            (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => Some(p.1),
-            (_, Some(v)) => Some(v.1),
+        let unit = match (person, vehicle) {
+            (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => Some(p),
+            (_, Some(v)) => Some(v),
             _ => None,
-        }
+        };
+        // persons and vehicles come before the (big) objects behind them
+        unit.or_else(|| self.fires.pick(origin, dir)).map(|x| x.1)
     }
 
     fn selected_ids(&self) -> Vec<u32> {
@@ -1216,7 +1251,10 @@ impl App {
             let target = target.unwrap_or(caller);
             let ok = self
                 .with_scripts(command_pos, |c, w| {
-                    if !c.check_possible(command, caller, w) {
+                    let engine = c
+                        .get(command)
+                        .is_some_and(|d| d.engine_allows(caller, w) && d.engine_target(target, w));
+                    if !engine || !c.check_possible(command, caller, w) {
                         return false;
                     }
                     if !c.check_target(command, caller, target, 0, w) {
@@ -1250,7 +1288,13 @@ impl App {
                         if self_exec && target != caller {
                             continue;
                         }
-                        if c.check_target(name, caller, target, 0, w) {
+                        let engine = c.get(name).is_some_and(|d| {
+                            d.engine_allows(caller, w) && d.engine_target(target, w)
+                        });
+                        if engine
+                            && c.check_possible(name, caller, w)
+                            && c.check_target(name, caller, target, 0, w)
+                        {
                             c.push_actions(name, caller, target, 0, w);
                             return true;
                         }
@@ -1278,6 +1322,24 @@ impl App {
                 v.leaving = false;
             }
             v.actions.elapsed += dt;
+            if let Some(Action::Extinguish(target, energy)) = v.actions.current.clone() {
+                let vid = v.id;
+                let from = v.transform.transform_point3(Vec3::new(0.0, 0.0, 260.0));
+                let going = !v.is_moving()
+                    && self
+                        .fires
+                        .extinguish(target, from, script_host::CANNON_RANGE, energy, dt);
+                if going {
+                    if let (Some(vfs), Some(to)) =
+                        (self.vfs.clone(), self.fires.nearest_fire(target, from))
+                    {
+                        self.fires.spray(&vfs, vid, from, to, "waterjet01");
+                    }
+                    continue;
+                }
+                self.fires.stop_spray(vid);
+            }
+            let v = &mut self.vehicles[vi];
             let finished = match &v.actions.current {
                 None => true,
                 Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => !v.is_moving(),
@@ -1298,6 +1360,7 @@ impl App {
                     v.drive_to(&world.nav, *p);
                 }
                 Action::MoveToObject(t) => {
+                    let me = self.vehicles[vi].transform.w_axis.truncate();
                     let pos = self
                         .persons
                         .iter()
@@ -1308,6 +1371,13 @@ impl App {
                                 .iter()
                                 .find(|x| x.id == *t)
                                 .map(|x| x.position)
+                        })
+                        .or_else(|| {
+                            // a fire: close enough for the cannon
+                            let f = self.fires.nearest_fire(*t as i64, me)?;
+                            let d = (me - f).truncate();
+                            let keep = script_host::CANNON_RANGE * 0.6;
+                            Some(f.truncate() + d.normalize_or_zero() * keep.min(d.length()))
                         });
                     if let Some(p) = pos {
                         self.vehicles[vi].drive_to(&world.nav, p);
@@ -1338,6 +1408,36 @@ impl App {
                 self.persons[pi].stop();
             }
             self.persons[pi].actions.elapsed += dt;
+            if let Some(Action::Extinguish(target, energy)) =
+                self.persons[pi].actions.current.clone()
+            {
+                let p = &self.persons[pi];
+                let pid = p.id;
+                let hands =
+                    p.transform
+                        .transform_point3(Vec3::new(30.0, 0.0, p.asset.height * 0.55));
+                let reach = if energy >= 20.0 { 900.0 } else { 520.0 };
+                let going =
+                    !p.is_moving() && self.fires.extinguish(target, hands, reach, energy, dt);
+                if going {
+                    if let Some(to) = self.fires.nearest_fire(target, hands) {
+                        let d = to - hands;
+                        let p = &mut self.persons[pi];
+                        p.heading = d.y.atan2(d.x);
+                        p.busy_anim = Some(if energy >= 20.0 {
+                            "usehose"
+                        } else {
+                            "useextinguis"
+                        });
+                        if let Some(vfs) = self.vfs.clone() {
+                            self.fires.spray(&vfs, pid, hands, to, "waterjet01");
+                        }
+                    }
+                    continue;
+                }
+                self.fires.stop_spray(pid);
+                self.persons[pi].busy_anim = None;
+            }
             let finished = match &self.persons[pi].actions.current {
                 None => true,
                 Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => {
@@ -1389,7 +1489,15 @@ impl App {
                 }
                 Action::MoveToObject(t) => {
                     let me = self.persons[pi].position;
-                    let spot = if let Some(v) = self.vehicles.iter().find(|v| v.id == *t) {
+                    let fire = self
+                        .fires
+                        .nearest_fire(*t as i64, Vec3::new(me.x, me.y, 0.0));
+                    let spot = if let Some(f) = fire {
+                        // stand back from the flames, within reach
+                        let d = me - f.truncate();
+                        let keep = 300.0f32;
+                        Some(f.truncate() + d.normalize_or_zero() * keep.min(d.length()))
+                    } else if let Some(v) = self.vehicles.iter().find(|v| v.id == *t) {
                         // the side of the vehicle nearest to us
                         let a = v.transform.transform_point3(Vec3::new(
                             v.asset.center.x,
@@ -1431,6 +1539,12 @@ impl App {
                             self.selected_persons.retain(|x| *x != pid);
                         }
                     }
+                }
+                Action::GetEquipment(_, equip) => {
+                    self.persons[pi].equipment = *equip;
+                }
+                Action::RemoveEquipment => {
+                    self.persons[pi].equipment = 0;
                 }
                 Action::TurnTo(p) => {
                     let d = *p - self.persons[pi].position;
@@ -1690,6 +1804,10 @@ impl App {
             return;
         };
         self.sim_time += dt;
+        if let Some(vfs) = self.vfs.clone() {
+            self.fires.update(&vfs, dt);
+        }
+        self.incidents(dt);
         let gaps = units::gaps(&self.vehicles);
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             v.update(dt, &world.map, gap);
@@ -1759,8 +1877,131 @@ impl App {
         }
     }
 
+    /// (test) send everything ordered at the nearest fire, the game's way:
+    /// vehicles get the right-click command, crews fetch extinguishers.
+    fn test_firefight(&mut self) {
+        let step = |app: &mut App, secs: f32| {
+            for _ in 0..(secs * 30.0) as usize {
+                app.simulate(1.0 / 30.0);
+            }
+        };
+        let Some(target) = self
+            .fires
+            .objects
+            .iter()
+            .find(|o| self.fires.is_burning(o.id() as i64))
+            .map(|o| (o.id() as i64, o.center))
+        else {
+            println!("nothing is burning");
+            return;
+        };
+        let report = |app: &App, what: &str| {
+            let o = app.fires.object(target.0).unwrap();
+            let temps: Vec<String> = o
+                .points
+                .iter()
+                .map(|&p| {
+                    let p = &app.fires.points[p];
+                    format!("{:.2}{}", p.temp, if p.active() { "*" } else { "" })
+                })
+                .collect();
+            println!("{what}: fire points {}", temps.join(" "));
+        };
+        report(self, "before");
+        let vehicles: Vec<u32> = self.vehicles.iter().map(|v| v.id).collect();
+        for &v in &vehicles {
+            self.selected = Some(v);
+            self.selected_persons.clear();
+            let ok = self.default_command(target.0, target.1);
+            println!("vehicle {v}: right-click on the fire -> {ok}");
+        }
+        self.selected = None;
+        // crews out, fetch extinguishers, put it out
+        for &v in &vehicles {
+            self.unload(v);
+        }
+        step(self, 3.0);
+        let fire_vehicle = vehicles.first().copied();
+        let crew: Vec<u32> = self
+            .persons
+            .iter()
+            .filter(|p| p.in_vehicle.is_none())
+            .map(|p| p.id)
+            .collect();
+        if let Some(fv) = fire_vehicle {
+            self.selected_persons = crew.clone();
+            let ok = self.run_command("GetExtinguisher", Some(fv as i64), Vec3::ZERO);
+            println!("crew: GetExtinguisher -> {ok}");
+            step(self, 8.0);
+            let equipped = self.persons.iter().filter(|p| p.equipment != 0).count();
+            println!("{equipped} persons carry something");
+            let ok = self.run_command("Extinguish", Some(target.0), target.1);
+            println!("crew: Extinguish -> {ok}");
+        }
+        for i in 1..=4 {
+            step(self, 10.0);
+            report(self, &format!("after {}s", i * 10));
+        }
+        self.selected_persons.clear();
+    }
+
+    /// Freeplay: now and then something catches fire somewhere.
+    fn incidents(&mut self, dt: f32) {
+        if std::mem::take(&mut self.test_ignite) {
+            let near = Vec3::new(self.camera.target.x, self.camera.target.y, 0.0);
+            let nearest = self
+                .fires
+                .objects
+                .iter()
+                .min_by(|a, b| {
+                    a.center
+                        .truncate()
+                        .distance(near.truncate())
+                        .total_cmp(&b.center.truncate().distance(near.truncate()))
+                })
+                .map(|o| o.id());
+            if let Some(id) = nearest {
+                self.fires.ignite(id as i64, false);
+                if let Some(o) = self.fires.object(id as i64) {
+                    println!(
+                        "set {} on fire at ({:.0}, {:.0})",
+                        o.prototype, o.center.x, o.center.y
+                    );
+                }
+            }
+        }
+        if !self.freeplay {
+            return;
+        }
+        self.next_incident -= dt;
+        if self.next_incident > 0.0 {
+            return;
+        }
+        // a new fire every few minutes, but not too many at once
+        self.next_incident = 150.0 + (self.sim_time * 7.3).sin().abs() * 120.0;
+        let burning = self
+            .fires
+            .objects
+            .iter()
+            .filter(|o| self.fires.is_burning(o.id() as i64))
+            .count();
+        if burning >= 3 {
+            return;
+        }
+        if let Some(id) = self.fires.random_object(None, 0.0) {
+            self.fires.ignite(id as i64, false);
+            if let Some(o) = self.fires.object(id as i64) {
+                let what = if o.house { "Building fire" } else { "Fire" };
+                let at = o.center;
+                self.toast(format!("{what} reported!"));
+                self.incident_marker = Some((V2::new(at.x, at.y), self.sim_time));
+            }
+        }
+    }
+
     fn frame_scene(&self) -> FrameScene {
         let mut scene = FrameScene::default();
+        self.fires.draw(&mut scene.particles);
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
@@ -1944,6 +2185,13 @@ impl App {
         }
         if ui.input(|i| i.key_pressed(Key::Delete)) {
             self.send_home();
+        }
+        if ui.input(|i| i.key_pressed(Key::Space)) {
+            // to the last reported incident
+            if let Some((p, _)) = self.incident_marker {
+                self.camera.target.x = p.x;
+                self.camera.target.y = p.y;
+            }
         }
         if ui.input(|i| i.key_pressed(Key::U)) {
             if let Some(id) = self.selected_vehicle_id() {
@@ -2257,7 +2505,10 @@ impl App {
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&name))
                     && self
-                        .with_scripts(Vec3::ZERO, |c, w| c.check_possible(&name, caller, w))
+                        .with_scripts(Vec3::ZERO, |c, w| {
+                            c.get(&name).is_some_and(|d| d.engine_allows(caller, w))
+                                && c.check_possible(&name, caller, w)
+                        })
                         .unwrap_or(false)
             });
             if possible {
@@ -2556,6 +2807,22 @@ impl App {
             Stroke::new(1.5, Color32::WHITE),
         ));
         painter.circle_filled(c, 3.5, ACCENT);
+        // own units, and every fire (blinking)
+        for v in &self.vehicles {
+            painter.circle_filled(
+                to_map(v.position.x, v.position.y),
+                2.5,
+                Color32::from_rgb(90, 160, 255),
+            );
+        }
+        let blink = (self.sim_time * 3.0).sin() > -0.3;
+        for o in &self.fires.objects {
+            if blink && self.fires.is_burning(o.id() as i64) {
+                let p = to_map(o.center.x, o.center.y);
+                painter.circle_filled(p, 4.5, Color32::from_rgb(255, 70, 30));
+                painter.circle_stroke(p, 6.5, Stroke::new(1.0, Color32::from_rgb(255, 200, 80)));
+            }
+        }
 
         let resp = ui.interact(
             map_rect,
