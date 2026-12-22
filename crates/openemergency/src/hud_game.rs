@@ -519,9 +519,9 @@ impl App {
             .textures
             .get(ui.ctx(), vfs, "UI/Game/infobar/icon_civil_on.dds")
             .map(|t| t.0);
-        if let Some(v) = vehicle.filter(|v| v.energy < units::MAX_ENERGY) {
+        if let Some(v) = vehicle.filter(|v| v.energy < crate::units::MAX_ENERGY) {
             name = format!("{name}: damaged, {:.0}%", v.energy);
-            life = Some(v.energy / units::MAX_ENERGY);
+            life = Some(v.energy / crate::units::MAX_ENERGY);
         }
         let has_sel = vehicle.is_some() || person.is_some();
         let icon_content = self.icon_content.clone();
