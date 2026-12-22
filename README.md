@@ -83,6 +83,7 @@ command-line tool.
 | Rotate | Q / E, or right-drag |
 | Tilt | R / F |
 | Zoom | mouse wheel |
+| All orders for a target (equipment from a vehicle, …) | hold the right mouse button on it |
 | Quick save / quick load | F5 / F9 |
 | Jump | click the minimap |
 | Order a unit | click it in the bar at the bottom, then click on the map |

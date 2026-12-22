@@ -25,6 +25,8 @@ mod save;
 mod street;
 #[path = "tactics.rs"]
 mod tactics;
+#[path = "target_menu.rs"]
+mod target_menu;
 
 use crate::actions::Action;
 use crate::persons::{self, Person, Task};
@@ -125,6 +127,10 @@ pub struct App {
     rescued: usize,
     street: street::Street,
     objectives: Vec<(String, bool)>,
+    /// The order menu at the mouse, and the press that may open it.
+    target_menu: Option<target_menu::TargetMenu>,
+    menu_press: Option<(Pos2, f64)>,
+    menu_opened: bool,
     map_path: String,
     map_title: String,
     /// Continue this saved game once its map is loaded.
@@ -251,6 +257,9 @@ impl App {
             rescued: 0,
             street: Default::default(),
             objectives: Vec::new(),
+            target_menu: None,
+            menu_press: None,
+            menu_opened: false,
             map_path: String::new(),
             map_title: String::new(),
             pending_save: None,
@@ -1074,6 +1083,7 @@ impl App {
         self.start_mission(&vfs);
         self.command_icons.clear();
         self.targeting = None;
+        self.target_menu = None;
 
         // test runs: order units right away and let time pass
         let wanted = std::mem::take(&mut self.test_spawn);
@@ -2959,7 +2969,9 @@ impl App {
         };
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            if self.placing.is_some() {
+            if self.target_menu.is_some() {
+                self.target_menu = None;
+            } else if self.placing.is_some() {
                 self.placing = None;
             } else if self.targeting.is_some() {
                 self.targeting = None;
@@ -3062,6 +3074,7 @@ impl App {
             self.command_bar(ui, rect);
             self.group_bar(ui, rect);
         }
+        self.draw_target_menu(ui, rect);
         self.help_window(ui, rect);
         self.objectives_list(ui, rect);
 
@@ -3073,7 +3086,7 @@ impl App {
         } else if let Some(cmd) = &self.targeting {
             format!("{cmd}: click the target · right-click or Esc: cancel")
         } else if !self.selected_persons.is_empty() {
-            "Right-click: walk there · right-click a vehicle: get in · Shift+click: add to selection"
+            "Right-click: walk there or get in · hold right on a vehicle: equipment and other orders · Shift+click: add to selection"
                 .to_string()
         } else if self.selected.is_some() {
             "Right-click: drive there · U: crew out · B: blue lights · Del: send home".to_string()
@@ -3133,6 +3146,9 @@ impl App {
         let over_hud = ui
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|p| self.hud_covers(rect, p));
+        if self.hold_for_menu(ui, rect, aspect, world, over_hud) {
+            return;
+        }
         if over_hud && (response.clicked() || response.secondary_clicked()) {
             return;
         }

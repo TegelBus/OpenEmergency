@@ -1326,6 +1326,14 @@ impl App {
                 println!("PickUp -> {ok}, road blocks: {}", up(self));
             }
             "save" => self.test_save_run(),
+            "menu" => {
+                // everybody walks up to the vehicle; a real mouse does the rest
+                self.camera.target = Vec3::new(at.x, at.y, self.camera.target.z);
+                self.camera.distance = 1500.0;
+                let list = self.commands_for(vid as i64, flat(at));
+                let list: Vec<String> = list.into_iter().map(|c| c.0).collect();
+                println!("on the vehicle: {}", list.join(" "));
+            }
             "tactics" => {
                 for p in self.persons.iter_mut().filter(|p| crew.contains(&p.id)) {
                     for c in [
