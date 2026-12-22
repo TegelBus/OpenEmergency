@@ -169,3 +169,19 @@ worked out by inspecting game files for interoperability. Do not commit or
 share original game files or assets in this repository.
 
 Licensed under the [GNU GPL v3 or later](LICENSE).
+
+## On a Mac
+
+Every build has an `OpenEmergency-macos` artifact (Apple silicon and Intel). The
+app is not notarised, so the first time macOS blocks it: allow it under System
+Settings → Privacy & Security → Open Anyway.
+
+You still need your own copy of the game. The Steam client does not install
+Windows games on a Mac, but Valve's SteamCMD does (`brew install --cask
+steamcmd`):
+
+```
+steamcmd +@sSteamCmdForcePlatformType windows +force_install_dir ~/EM4 +login YOUR_STEAM_NAME +app_update 757210 validate +quit
+```
+
+OpenEmergency looks in `~/EM4` by itself.

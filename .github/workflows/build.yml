@@ -61,3 +61,41 @@ jobs:
         with:
           name: OpenEmergency-linux
           path: dist/
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build for Apple silicon and Intel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p openemergency --target aarch64-apple-darwin
+          cargo build --release -p openemergency --target x86_64-apple-darwin
+      - name: Make the app
+        run: |
+          app=OpenEmergency.app/Contents
+          mkdir -p $app/MacOS dist
+          lipo -create -output $app/MacOS/OpenEmergency \
+            target/aarch64-apple-darwin/release/OpenEmergency \
+            target/x86_64-apple-darwin/release/OpenEmergency
+          cp packaging/macos/Info.plist $app/Info.plist
+          codesign --force --deep --sign - OpenEmergency.app
+          codesign --verify --verbose OpenEmergency.app
+          # a zip keeps the executable bit, which artifacts lose
+          ditto -c -k --keepParent OpenEmergency.app dist/OpenEmergency-mac.zip
+          cp README.md LICENSE dist/
+      - name: Does it start?
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          OpenEmergency.app/Contents/MacOS/OpenEmergency --size 1280x800 --screenshot dist/menu.png
+          file dist/menu.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenEmergency-macos
+          path: dist/

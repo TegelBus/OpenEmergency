@@ -49,6 +49,15 @@ pub fn find_game() -> Option<PathBuf> {
         let home = PathBuf::from(home);
         steam_roots.push(home.join(".steam/steam"));
         steam_roots.push(home.join(".local/share/Steam"));
+        // macOS
+        steam_roots.push(home.join("Library/Application Support/Steam"));
+        // a copy fetched with SteamCMD, as the README describes
+        for dir in ["EM4", "Downloads/EM4"] {
+            let p = home.join(dir);
+            if is_game_dir(&p) {
+                return Some(p);
+            }
+        }
     }
     for root in steam_roots.iter().filter(|r| r.is_dir()) {
         for lib in steam_libraries(root) {
