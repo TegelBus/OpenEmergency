@@ -1913,6 +1913,7 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionUnloadPerson" => return Ok(self.push(id, args, Action::UnloadPerson)),
             n if n.starts_with("PushAction") => {
+                self.unknown.insert(n.to_string());
                 self.warn(n.to_string());
                 return Ok(self.push(id, args, Action::Unsupported(n.to_string())));
             }
