@@ -19,6 +19,8 @@ use std::collections::HashMap;
 mod audit;
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "save.rs"]
+mod save;
 #[path = "street.rs"]
 mod street;
 #[path = "tactics.rs"]
@@ -39,6 +41,7 @@ const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 26, 225);
 pub enum Screen {
     Menu,
     Campaign,
+    Saves,
     Mods,
     Options,
     Loading,
@@ -122,6 +125,10 @@ pub struct App {
     rescued: usize,
     street: street::Street,
     objectives: Vec<(String, bool)>,
+    map_path: String,
+    map_title: String,
+    /// Continue this saved game once its map is loaded.
+    pending_save: Option<Box<save::Save>>,
     script_events: Vec<tactics::ScriptEvent>,
     ctrl: bool,
     audio: crate::audio::Audio,
@@ -244,6 +251,9 @@ impl App {
             rescued: 0,
             street: Default::default(),
             objectives: Vec::new(),
+            map_path: String::new(),
+            map_title: String::new(),
+            pending_save: None,
             script_events: Vec::new(),
             ctrl: false,
             audio: crate::audio::Audio::new(),
@@ -322,6 +332,8 @@ impl App {
 
         if args.viewer {
             app.open_viewer(args.clone());
+        } else if let Some(name) = &args.load {
+            app.load_game(&cc.egui_ctx, name);
         } else if let Some(map) = &args.start_map {
             let path = if map.eq_ignore_ascii_case("freeplay") {
                 "Maps/freeplay.e4m".to_string()
@@ -334,6 +346,7 @@ impl App {
         } else if let Some(screen) = &args.screen {
             app.screen = match screen.as_str() {
                 "campaign" => Screen::Campaign,
+                "saves" => Screen::Saves,
                 "mods" => Screen::Mods,
                 "options" => Screen::Options,
                 _ => Screen::Menu,
@@ -464,6 +477,9 @@ impl App {
             self.message = Some((format!("This game or mod has no {map_path}"), WARN));
             return;
         }
+        self.map_path = map_path.to_string();
+        self.map_title = title.to_string();
+        self.pending_save = None;
         self.freeplay = map_path.to_lowercase().contains("freeplay");
         self.incident_marker = None;
         let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
@@ -531,6 +547,9 @@ impl App {
                 self.paused = false;
                 self.screen = Screen::InGame;
                 self.start_session(ctx);
+                if let Some(save) = self.pending_save.take() {
+                    self.restore(*save);
+                }
             }
             Err(e) => {
                 self.message = Some((format!("Could not load the map: {e}"), WARN));
@@ -616,6 +635,10 @@ impl App {
 
                     if Self::big_button(ui, "Free Play", has_game).clicked() {
                         self.start_loading(&ctx, "Maps/freeplay.e4m", "Free Play");
+                    }
+                    ui.add_space(8.0);
+                    if Self::big_button(ui, "Load game", has_game).clicked() {
+                        self.screen = Screen::Saves;
                     }
                     ui.add_space(8.0);
                     if Self::big_button(ui, "Campaign", has_game).clicked() {
@@ -3128,6 +3151,13 @@ impl App {
                 self.camera.target.y = p.y;
             }
         }
+        if ui.input(|i| i.key_pressed(Key::F5)) {
+            self.quick_save();
+        }
+        if ui.input(|i| i.key_pressed(Key::F9)) {
+            let ctx = ui.ctx().clone();
+            self.quick_load(&ctx);
+        }
         if ui.input(|i| i.key_pressed(Key::U)) {
             if let Some(id) = self.selected_vehicle_id() {
                 self.unload(id);
@@ -3952,6 +3982,11 @@ impl App {
                                 self.paused = false;
                             }
                             ui.add_space(6.0);
+                            if Self::big_button(ui, "Save game", true).clicked() {
+                                self.save_new();
+                                self.paused = false;
+                            }
+                            ui.add_space(6.0);
                             if Self::big_button(ui, "Main menu", true).clicked() {
                                 self.paused = false;
                                 self.screen = Screen::Menu;
@@ -4057,6 +4092,7 @@ impl eframe::App for App {
             .show(ui, |ui| match self.screen {
                 Screen::Menu => self.menu_screen(ui),
                 Screen::Campaign => self.campaign_screen(ui),
+                Screen::Saves => self.saves_screen(ui),
                 Screen::Mods => self.mods_screen(ui),
                 Screen::Options => self.options_screen(ui),
                 Screen::Loading => self.loading_screen(ui),

@@ -51,7 +51,7 @@ pub struct Street {
     pub score: i64,
     pub arrests: usize,
     /// Objects on fire through an event: (id, points).
-    fires: Vec<(u32, i64)>,
+    pub fires: Vec<(u32, i64)>,
 }
 
 impl Street {
@@ -1325,6 +1325,7 @@ impl App {
                 step(self, 15.0);
                 println!("PickUp -> {ok}, road blocks: {}", up(self));
             }
+            "save" => self.test_save_run(),
             "tactics" => {
                 for p in self.persons.iter_mut().filter(|p| crew.contains(&p.id)) {
                     for c in [

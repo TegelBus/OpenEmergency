@@ -30,6 +30,18 @@ pub struct FireFx {
     pub rotation: Mat3,
 }
 
+/// A fire point in a saved game.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SavedPoint {
+    index: usize,
+    heat: f32,
+    wet: f32,
+    temp: f32,
+    burning: bool,
+    burned: f32,
+    burned_out: bool,
+}
+
 pub struct FirePoint {
     /// Map object index.
     pub object: usize,
@@ -375,6 +387,43 @@ impl Fires {
             }
         }
         hot
+    }
+
+    /// Every fire point that is not as it was at the start.
+    pub fn save(&self) -> Vec<SavedPoint> {
+        self.points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.burning || p.burned_out || p.heat > 0.0 || p.wet > 0.0)
+            .map(|(index, p)| SavedPoint {
+                index,
+                heat: p.heat,
+                wet: p.wet,
+                temp: p.temp,
+                burning: p.burning,
+                burned: p.burned,
+                burned_out: p.burned_out,
+            })
+            .collect()
+    }
+
+    /// Back to the start of the map, then as saved.
+    pub fn restore(&mut self, vfs: &Vfs, saved: &[SavedPoint]) {
+        for p in &mut self.points {
+            (p.heat, p.wet, p.temp, p.burned) = (0.0, 0.0, 0.0, 0.0);
+            (p.burning, p.burned_out, p.large_on) = (false, false, false);
+            p.smoke_left = 0.0;
+            p.emitters.clear();
+        }
+        for s in saved {
+            let Some(p) = self.points.get_mut(s.index) else {
+                continue;
+            };
+            (p.heat, p.wet, p.temp, p.burned) = (s.heat, s.wet, s.temp, s.burned);
+            (p.burning, p.burned_out) = (s.burning, s.burned_out);
+        }
+        // light the flames again
+        self.update(vfs, 0.0);
     }
 
     /// Nothing of it burned out: somebody was in time.

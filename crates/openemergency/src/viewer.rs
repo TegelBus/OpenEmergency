@@ -64,6 +64,7 @@ struct Entry {
 /// Options given on the command line (used for testing and shortcuts).
 #[derive(Default, Clone)]
 pub struct StartupArgs {
+    pub load: Option<String>,
     pub game: Option<PathBuf>,
     pub mod_name: Option<String>,
     pub model: Option<String>,

@@ -209,6 +209,16 @@ impl Constants {
             .any(|n| self.get(n) == Some(task_type)) as usize
     }
 
+    /// The script name of a value, within one family (`EQUIP_`, …).
+    pub fn name_of(&self, family: &str, value: i64) -> Option<String> {
+        self.values
+            .iter()
+            .filter(|(k, v)| **v == value && k.starts_with(family))
+            .map(|(k, _)| k)
+            .min()
+            .cloned()
+    }
+
     pub fn get(&mut self, name: &str) -> Option<i64> {
         if let Some(v) = self.values.get(name) {
             return Some(*v);

@@ -65,6 +65,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Mission objectives and events that scripts announce | ✅ |
 | Named map objects can have commands, flags and action lists, as mods use them | ✅ |
 | Script audit for any mod: `OpenEmergency --mod NAME --play freeplay --spawn RTW --sim 5 --scenario audit` lists what the engine still misses | ✅ |
+| Save and load: pause menu, Load game, F5 / F9 (units keep driving; other running orders have to be given again) | ✅ |
 | Turntable ladder, entering houses, boats and divers, bridges | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
@@ -82,6 +83,7 @@ command-line tool.
 | Rotate | Q / E, or right-drag |
 | Tilt | R / F |
 | Zoom | mouse wheel |
+| Quick save / quick load | F5 / F9 |
 | Jump | click the minimap |
 | Order a unit | click it in the bar at the bottom, then click on the map |
 | Select | left-click a unit, or drag a box around several (Shift adds) |

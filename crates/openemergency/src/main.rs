@@ -29,6 +29,7 @@ Usage: OpenEmergency [options]
   --game <dir>         Emergency 4 folder (default: auto-detect / last used)
   --mod <name>         activate an installed mod
   --play <map>         start a map right away: freeplay, m01, d02, ...
+  --load <name>        continue a saved game, e.g. quicksave
   --screen <name>      start on a menu screen: menu, campaign, mods, options
   --camera x,y,d,yaw,pitch   starting camera (cm, cm, cm, degrees, degrees)
   --spawn a,b,...      (test) order these units after loading, e.g. RTW,STW
@@ -91,6 +92,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--sim" => args.sim_seconds = value("--sim")?.parse().map_err(|_| "bad --sim value")?,
             "--unload" => args.unload = true,
             "--ignite" => args.ignite = true,
+            "--load" => args.load = Some(value("--load")?),
             "--scenario" => args.scenario = Some(value("--scenario")?),
             "--extinguish" => args.extinguish = true,
             "--rescue" => {
