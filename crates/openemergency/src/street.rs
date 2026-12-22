@@ -12,6 +12,10 @@ const FEW_WALKERS: usize = 14;
 const FEW_CARS: usize = 7;
 /// A crew notices a suspect, and the other way round, from this far.
 const SIGHT: f32 = 700.0;
+/// Below this a vehicle needs an engineer; below `BROKEN` even that fails
+/// (the game's repair command wants more than a tenth).
+const DAMAGED: f32 = 40.0;
+const BROKEN: f32 = 10.0;
 /// How far a fire hose reaches.
 pub const HOSE_LENGTH: f32 = 4500.0;
 
@@ -175,6 +179,25 @@ fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
         }
     }
     best.map(|b| b.1)
+}
+
+/// Room left in front of a road block for passing traffic. The crews know
+/// their way around it.
+pub fn barrier_gap(v: &Vehicle, objects: &[script_host::Dummy]) -> Option<f32> {
+    if !v.ambient {
+        return None;
+    }
+    let fwd = V2::from_angle(v.heading);
+    objects
+        .iter()
+        .filter(|d| d.barrier.is_some())
+        .filter_map(|d| {
+            let to = d.position.truncate() - v.position;
+            let along = to.dot(fwd);
+            let near = along > 0.0 && along < 300.0 + v.speed && to.perp_dot(fwd).abs() < 280.0;
+            near.then(|| along - v.half_length() - 60.0)
+        })
+        .reduce(f32::min)
 }
 
 /// The hydrant a ray points at.
@@ -823,8 +846,175 @@ impl App {
         }
     }
 
+    /// Which way the street runs at `at`.
+    fn street_direction(&self, at: V2) -> Option<V2> {
+        let world = self.world.as_ref()?;
+        world
+            .map
+            .streets
+            .iter()
+            .flat_map(|s| s.points.windows(2))
+            .map(|w| (V2::new(w[0][0], w[0][1]), V2::new(w[1][0], w[1][1])))
+            .map(|(a, b)| {
+                let t = ((at - a).dot(b - a) / (b - a).length_squared().max(1.0)).clamp(0.0, 1.0);
+                (a.lerp(b, t).distance(at), (b - a).normalize_or_zero())
+            })
+            .filter(|d| d.0 < 500.0)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|d| d.1)
+    }
+
+    /// Walk to `at` and set the road block up there; false when done.
+    pub(super) fn place_barrier(&mut self, pi: usize, at: V2, dt: f32) -> bool {
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let along = self.street_direction(at);
+        let p = &mut self.persons[pi];
+        if p.position.distance(at) > 130.0 && p.work == 0.0 {
+            return p.is_moving() || (p.actions.elapsed < 1.0 && p.walk_to(&world.nav_person, at));
+        }
+        p.stop();
+        p.work += dt;
+        if p.work < 1.5 {
+            return true;
+        }
+        p.work = 0.0;
+        p.equipment = 0;
+        let across = along.unwrap_or(V2::from_angle(p.heading)).perp();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.dummies.push(script_host::Dummy {
+            id,
+            name: "roadblock".into(),
+            position: Vec3::new(at.x, at.y, world.map.height_at(at.x, at.y)),
+            script: Default::default(),
+            actions: Default::default(),
+            commands: Vec::new(),
+            barrier: Some(across.y.atan2(across.x)),
+        });
+        false
+    }
+
+    pub(super) fn pick_up(&mut self, pi: usize, id: u32) {
+        let near = self.dummies.iter().position(|d| {
+            d.id == id
+                && d.barrier.is_some()
+                && d.position.truncate().distance(self.persons[pi].position) < 350.0
+        });
+        if let Some(i) = near {
+            self.dummies.remove(i);
+            let equip = self.consts.as_mut().and_then(|c| c.get("EQUIP_ROADBLOCK"));
+            self.persons[pi].equipment = equip.unwrap_or(0);
+        }
+    }
+
+    /// Passers-by near the officer stand still; goes on until told otherwise.
+    pub(super) fn halt_persons(&mut self, pi: usize, radius: f32) -> bool {
+        let me = self.persons[pi].position;
+        for p in &mut self.persons {
+            if p.ambient && p.position.distance(me) < radius {
+                p.held = 0.5;
+            }
+        }
+        true
+    }
+
+    /// Cars that find the road closed turn around.
+    pub(super) fn turn_at_barriers(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        for v in &mut self.vehicles {
+            if v.waiting < 3.0 || !v.is_moving() || barrier_gap(v, &self.dummies).is_none() {
+                continue;
+            }
+            let mut back: Vec<V2> = v.path[..v.next].iter().rev().copied().collect();
+            if back.is_empty() {
+                v.stop();
+                continue;
+            }
+            back.insert(0, v.position);
+            // the route was on the other lane
+            world.nav.keep_right(&mut back, units::LANE * 2.0);
+            v.path = back;
+            v.next = 1;
+            v.waiting = 0.0;
+            v.heading += std::f32::consts::PI;
+            v.position += V2::from_angle(v.heading - std::f32::consts::FRAC_PI_2) * units::LANE;
+            v.update_transform(&world.map);
+        }
+    }
+
+    /// Vehicles too close to a fire suffer.
+    pub(super) fn damage_vehicles(&mut self, dt: f32) {
+        let mut broken = false;
+        for v in self.vehicles.iter_mut().filter(|v| !v.ambient && !v.wreck) {
+            let at = v.center();
+            let heat = self
+                .fires
+                .points
+                .iter()
+                .filter(|p| p.active() && p.world.distance(at) < v.half_length() + 90.0)
+                .count();
+            if heat > 0 {
+                let before = v.energy;
+                v.energy = (v.energy - 2.5 * heat.min(3) as f32 * dt).max(BROKEN + 1.0);
+                broken |= before > DAMAGED && v.energy <= DAMAGED;
+            }
+        }
+        if broken {
+            self.toast("A vehicle is badly damaged by the fire: have it repaired");
+        }
+    }
+
+    /// An engineer at work on a vehicle; false when it is as new.
+    pub(super) fn repair(&mut self, pi: usize, vehicle: u32, dt: f32) -> bool {
+        let me = self.persons[pi].position;
+        let v = self.vehicles.iter_mut().find(|v| v.id == vehicle);
+        let going = v.is_some_and(|v| {
+            let ok =
+                v.energy < units::MAX_ENERGY && v.position.distance(me) < v.half_length() + 250.0;
+            if ok {
+                v.energy = (v.energy + 6.0 * dt).min(units::MAX_ENERGY);
+            }
+            ok
+        });
+        self.persons[pi].busy_anim = going.then_some("repair");
+        going
+    }
+
+    /// Road blocks: a red and white bar on two legs.
+    pub(super) fn draw_barriers(&self, scene: &mut FrameScene) {
+        for d in &self.dummies {
+            let Some(heading) = d.barrier else { continue };
+            let across = Vec3::new(heading.cos(), heading.sin(), 0.0);
+            let along = Vec3::new(-across.y, across.x, 0.0);
+            for k in 0..8 {
+                let a = d.position + across * (k as f32 * 55.0 - 220.0) + Vec3::Z * 60.0;
+                scene.ribbons.push(crate::world_renderer::Ribbon {
+                    points: vec![a, a + across * 55.0],
+                    width: 24.0,
+                    color: if k % 2 == 0 {
+                        [0.85, 0.1, 0.08]
+                    } else {
+                        [0.95, 0.95, 0.95]
+                    },
+                });
+            }
+            for side in [-150.0, 150.0] {
+                let foot = d.position + across * side;
+                scene.ribbons.push(crate::world_renderer::Ribbon {
+                    points: vec![foot - along * 45.0, foot + along * 45.0],
+                    width: 14.0,
+                    color: [0.25, 0.25, 0.27],
+                });
+            }
+        }
+    }
+
     /// The hoses in use, as lines on the ground.
-    pub(super) fn hose_lines(&self) -> Vec<Vec<Vec3>> {
+    pub(super) fn hose_lines(&self) -> Vec<crate::world_renderer::Ribbon> {
         let Some(world) = &self.world else {
             return Vec::new();
         };
@@ -836,8 +1026,10 @@ impl App {
             let to = p.position;
             let n = ((from.distance(to) / 60.0).ceil() as usize).clamp(2, 80);
             let side = (to - from).perp().normalize_or_zero();
-            out.push(
-                (0..=n)
+            out.push(crate::world_renderer::Ribbon {
+                width: 10.0,
+                color: [0.85, 0.8, 0.65],
+                points: (0..=n)
                     .map(|i| {
                         let k = i as f32 / n as f32;
                         // a little slack
@@ -848,7 +1040,7 @@ impl App {
                         Vec3::new(q.x, q.y, world.map.height_at(q.x, q.y))
                     })
                     .collect(),
-            );
+            });
         }
         out
     }
@@ -1079,6 +1271,67 @@ impl App {
                     );
                 }
                 self.test_look = Some(spot);
+            }
+            "roadblock" => {
+                let spot = nearest_road(&self.world.clone().expect("in game"), at).unwrap_or(at);
+                for (cmd, target, pos, wait) in [
+                    ("GetRoadBlock", vid as i64, flat(at), 8.0),
+                    ("UseRoadBlock", FLOOR_ID, flat(spot), 20.0),
+                ] {
+                    let ok = self.run_command(cmd, Some(target), pos);
+                    println!("{cmd} -> {ok}");
+                    if !ok && cmd == "GetRoadBlock" {
+                        // this car has none: hand one out
+                        let block = self.consts.as_mut().and_then(|c| c.get("EQUIP_ROADBLOCK"));
+                        for p in self.persons.iter_mut().filter(|p| crew.contains(&p.id)) {
+                            p.equipment = block.unwrap_or(0);
+                            for c in ["GetRoadBlock", "UseRoadBlock", "PickUp"] {
+                                p.commands.push(c.into());
+                            }
+                        }
+                    }
+                    step(self, wait);
+                }
+                let up = |app: &App| app.dummies.iter().filter(|d| d.barrier.is_some()).count();
+                println!("road blocks: {}", up(self));
+                self.test_look = Some(spot);
+                for _ in 0..12 {
+                    step(self, 5.0);
+                    for v in self.vehicles.iter().filter(|v| v.ambient) {
+                        if v.position.distance(spot) < 900.0 {
+                            println!(
+                                "  car {} {:.0} from the block, speed {:.0}, waiting {:.1}",
+                                v.id,
+                                v.position.distance(spot),
+                                v.speed,
+                                v.waiting
+                            );
+                        }
+                    }
+                }
+                if std::env::var("OE_STOP").is_ok() {
+                    return;
+                }
+                let id = self
+                    .dummies
+                    .iter()
+                    .find(|d| d.barrier.is_some())
+                    .map(|d| d.id);
+                let ok = self.run_command("PickUp", id.map(|i| i as i64), Vec3::ZERO);
+                step(self, 15.0);
+                println!("PickUp -> {ok}, road blocks: {}", up(self));
+            }
+            "repair" => {
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                    v.energy = 30.0;
+                }
+                for p in self.persons.iter_mut().filter(|p| crew.contains(&p.id)) {
+                    p.commands.push("Repair".into());
+                }
+                let ok = self.run_command("Repair", Some(vid as i64), Vec3::ZERO);
+                step(self, 20.0);
+                let e = self.vehicles.iter().find(|v| v.id == vid).map(|v| v.energy);
+                println!("Repair -> {ok}, energy {e:?}");
             }
             "overtake" => {
                 let Some(v) = self.vehicles.iter().find(|v| v.id == vid) else {

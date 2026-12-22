@@ -56,6 +56,10 @@ extinguishers, with the game's own flame and smoke effects.
 | Car accidents: free the trapped driver with the shears | ✅ |
 | Passers-by and traffic from the map's own spawners and routes (base game and mods) | ✅ |
 | Units keep to the streets, on the right-hand lane, and drive around parked vehicles | ✅ |
+| Road markings, manhole covers and other decals from the map | ✅ |
+| Road blocks: fetch, set up, pick up again; traffic stops and turns around | ✅ |
+| Vehicles are damaged by fire and can be repaired | ✅ |
+| Officers can hold up passers-by | ✅ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Other mission scripts, helicopters, boats | ⏳ |

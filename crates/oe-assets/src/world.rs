@@ -54,12 +54,53 @@ pub struct WorldAsset {
     pub nav_person: NavGrid,
     /// DXT1 mip chains of the ground tiles in use (tile index -> levels).
     pub ground_mips: HashMap<usize, Vec<Vec<u8>>>,
+    /// Decals by texture: vertices and indices, on the ground.
+    pub decals: Vec<DecalBatch>,
     pub models: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
     /// Map objects that are actors in the game (named vehicles, persons):
     /// indices into `map.objects`. They are not part of `instances`.
     pub actors: Vec<usize>,
     pub stats: WorldStats,
+}
+
+pub struct DecalBatch {
+    pub texture: Arc<Texture>,
+    pub vertices: Vec<[f32; 8]>,
+    pub indices: Vec<u32>,
+}
+
+/// One mesh for all decals with the same picture.
+fn decal_batches(vfs: &Vfs, textures: &mut TextureCache, map: &Map) -> Vec<DecalBatch> {
+    let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
+    let mut out: Vec<DecalBatch> = Vec::new();
+    for d in &map.decals {
+        let path = d.texture.replace("mod:/", "mod:");
+        let batch = *by_name.entry(path.to_lowercase()).or_insert_with(|| {
+            let file = textures.find(vfs, "", &path)?;
+            let texture = textures.load(vfs, &file)?;
+            out.push(DecalBatch {
+                texture,
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            });
+            Some(out.len() - 1)
+        });
+        let Some(batch) = batch.map(|b| &mut out[b]) else {
+            continue;
+        };
+        let base = batch.vertices.len() as u32;
+        batch.vertices.extend(d.vertices.iter().map(|v| {
+            // just above the ground the renderer draws
+            let mut v = *v;
+            v[2] = v[2].max(map.height_at(v[0], v[1]) + 2.0);
+            v
+        }));
+        batch
+            .indices
+            .extend(d.indices.iter().map(|i| base + *i as u32));
+    }
+    out
 }
 
 /// Is this map object an actor (a vehicle or person the game moves),
@@ -281,6 +322,7 @@ pub fn load_world(
             }
         }
     }
+    let decals = decal_batches(vfs, &mut loader.textures, &map);
     progress(1.0, "Done");
 
     let mut stats = loader.stats;
@@ -303,6 +345,7 @@ pub fn load_world(
         nav,
         nav_person,
         ground_mips,
+        decals,
         models: loader.models,
         instances,
         actors,

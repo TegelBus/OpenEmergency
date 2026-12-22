@@ -378,6 +378,7 @@ fn cmd_map(path: &Path) -> Result<()> {
         map.spawners.len(),
         map.spawners.iter().filter(|s| s.path.is_some()).count()
     );
+    println!("  decals:         {}", map.decals.len());
     println!("  sound zones:    {}", map.sounds.len());
     println!("  named objects:  {}", named.len());
     if std::env::var_os("OE_LIST_NAMES").is_some() {

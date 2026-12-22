@@ -536,6 +536,8 @@ pub struct Dummy {
     pub script: crate::persons::ScriptState,
     pub actions: crate::actions::ActionList,
     pub commands: Vec<String>,
+    /// A road block, and which way it stands.
+    pub barrier: Option<f32>,
 }
 
 /// Map areas (virtual objects) get ids from here on.
@@ -728,7 +730,12 @@ impl ScriptWorld<'_> {
                 self.persons.iter().any(|p| p.trapped_in.is_some()),
             ),
             ("CPE_FREE_HOSE_CONNECTION", !self.hydrants.is_empty()),
-            ("CPE_REPAIRABLE_CAR", false),
+            (
+                "CPE_REPAIRABLE_CAR",
+                self.vehicles
+                    .iter()
+                    .any(|v| !v.ambient && !v.wreck && v.energy < crate::units::MAX_ENERGY),
+            ),
             ("CPE_DROWNING_PERSONS", false),
             ("CPE_WOUNDED_SQUAD", false),
         ] {
@@ -1132,6 +1139,9 @@ impl Host for ScriptWorld<'_> {
                     ],
                 )
             }
+            ("Game", "ExistsInstalledRoadblock") => {
+                Value::Bool(self.dummies.iter().any(|d| d.barrier.is_some()))
+            }
             ("Game", "CreateObject") => {
                 let id = *self.next_id;
                 *self.next_id += 1;
@@ -1142,6 +1152,7 @@ impl Host for ScriptWorld<'_> {
                     script: Default::default(),
                     actions: Default::default(),
                     commands: Vec::new(),
+                    barrier: None,
                 });
                 Value::handle("GameObject", id as i64)
             }
@@ -1384,13 +1395,39 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionRelease" => return Ok(self.push(id, args, Action::Release)),
             "PushActionUseEquipment" => {
+                // on a spot instead of on something: a road block
+                if let Some(Value::Vec3(p)) = args.get(1) {
+                    let at = glam::Vec2::new(p[0] as f32, p[1] as f32);
+                    return Ok(self.push(id, args, Action::PlaceBarrier(at)));
+                }
                 let t = args.get(1).map_or(-1, |v| v.handle_id());
+                if t == id && self.consts.get("EQUIP_ROADBLOCK") == Some(self.equipment_of(id)) {
+                    let at = self.position_of(id).unwrap_or_default().truncate();
+                    return Ok(self.push(id, args, Action::PlaceBarrier(at)));
+                }
                 let time = args.get(3).map_or(1.0, |v| v.as_float()) as f32;
                 return Ok(self.push(id, args, Action::UseEquipment(t, time)));
             }
             "PushActionMoveWithHose" => return Ok(self.push_move(id, args)),
             "PushActionCheckFreeConnector" => return Ok(self.push(id, args, Action::Wait(0.0))),
             "PushActionAskPerson" => return Ok(self.push(id, args, Action::Wait(2.0))),
+            "PushActionRepair" | "PushActionPickUp" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let a = if name == "PushActionRepair" {
+                    Action::Repair(t)
+                } else {
+                    Action::PickUp(t)
+                };
+                return Ok(self.push(id, args, a));
+            }
+            "PushActionHalt" => {
+                let r = args.get(1).map_or(250.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::Halt(r)));
+            }
+            "IsRoadblock" => {
+                let is = matches!(ent, Ent::Dummy(i) if self.dummies[i].barrier.is_some());
+                return Ok(Value::Bool(is));
+            }
             "PushActionShowHide" => {
                 let hide = args.get(1).is_none_or(|v| v.truthy());
                 return Ok(self.push(id, args, Action::ShowHide(hide)));
@@ -1583,7 +1620,15 @@ impl ScriptWorld<'_> {
                     .is_some_and(|p| p.truncate().distance(from.truncate()) < CANNON_RANGE);
                 Value::Bool(ok)
             }
-            "GetEnergy" | "GetMaxEnergy" => Value::Float(100.0),
+            "GetEnergy" => Value::Float(self.vehicles[i].energy as f64),
+            "GetMaxEnergy" => Value::Float(crate::units::MAX_ENERGY as f64),
+            "SetEnergy" => {
+                self.vehicles[i].energy = args
+                    .first()
+                    .map_or(0.0, |v| v.as_float() as f32)
+                    .clamp(0.0, crate::units::MAX_ENERGY);
+                Value::Void
+            }
             "AddPassenger" => {
                 let p = args.first().map_or(-1, |v| v.handle_id());
                 if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {

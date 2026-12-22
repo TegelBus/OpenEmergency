@@ -36,6 +36,8 @@ pub fn road_gates(map: &Map, nav: &NavGrid) -> Vec<Vec2> {
     gates
 }
 
+/// A vehicle in perfect order.
+pub const MAX_ENERGY: f32 = 100.0;
 /// How far right of the middle of a street vehicles keep.
 pub const LANE: f32 = 130.0;
 const MAX_STEER: f32 = 0.6;
@@ -75,6 +77,8 @@ pub struct Vehicle {
     pub waiting: f32,
     /// Seconds held up by a vehicle in front.
     pub held: f32,
+    /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
+    pub energy: f32,
     /// Driving around this parked vehicle, for so many more seconds.
     pub passing: Option<(u32, f32)>,
     pub actions: crate::actions::ActionList,
@@ -150,6 +154,7 @@ impl Vehicle {
             wreck: false,
             waiting: 0.0,
             held: 0.0,
+            energy: MAX_ENERGY,
             passing: None,
             actions: Default::default(),
             commands: Vec::new(),

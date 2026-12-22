@@ -194,8 +194,9 @@ object records …
 * **Sound zones**: stored like streets (kind `0x101`, first byte after the
   points is 1), with a `wstr0` file name (`Audio/Ambient`) where streets have
   their widths.
-* **Decals** 🟡: road arrows, manhole covers and grass patches follow after
-  the spawners and sounds; not read yet.
+* **Decals**: `wstr0 texture, f32 angle, f32 width, height, f32 x, y, z,
+  u32 vertices, u32 indices, u32 triangles`, the vertices (`f32 x, y, z, u, v,
+  nx, ny, nz`, already turned, relative to the position) and u16 indices.
 * Coordinates are centimetres, Z up.
 
 ## Map ground textures: `.eft` ✅

@@ -71,6 +71,8 @@ pub struct Person {
     pub trapped_in: Option<u32>,
     /// A passer-by the game moves around.
     pub ambient: bool,
+    /// Told to stop, for so many more seconds.
+    pub held: f32,
     /// Follows one of the map's walking routes.
     pub on_route: bool,
     /// Seconds until a passer-by or suspect walks on.
@@ -198,6 +200,7 @@ impl Person {
             hose: None,
             trapped_in: None,
             ambient: false,
+            held: 0.0,
             on_route: false,
             pause: 0.0,
             work: 0.0,
@@ -262,7 +265,9 @@ impl Person {
     pub fn update(&mut self, dt: f32, map: &Map) -> bool {
         let mut arrived = false;
         let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
-        let mut step = speed * self.pace * dt;
+        self.held = (self.held - dt).max(0.0);
+        let pace = if self.held > 0.0 { 0.0 } else { self.pace };
+        let mut step = speed * pace * dt;
         let was_moving = self.is_moving();
         while self.next < self.path.len() && step > 0.0 {
             let target = self.path[self.next];
@@ -291,7 +296,7 @@ impl Person {
                 self.task = Task::Idle;
             }
         }
-        let moving = self.is_moving();
+        let moving = self.is_moving() && self.held <= 0.0;
         let equipped = self.equipment != 0;
         let anim: &'static str = match (moving, self.running, equipped) {
             _ if self.is_down() => {

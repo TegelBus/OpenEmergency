@@ -128,6 +128,16 @@ pub struct Map {
     pub streets: Vec<Street>,
     pub spawners: Vec<Spawner>,
     pub sounds: Vec<SoundZone>,
+    pub decals: Vec<Decal>,
+}
+
+/// A picture lying on the ground: road arrows, manhole covers, grass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decal {
+    pub texture: String,
+    /// Position, normal and texture coordinates, in world space.
+    pub vertices: Vec<[f32; 8]>,
+    pub indices: Vec<u16>,
 }
 
 /// An area with its own background sound.
@@ -345,6 +355,7 @@ impl Map {
             streets,
             spawners: find_spawners(data, r.o),
             sounds,
+            decals: find_decals(data, r.o),
         })
     }
 
@@ -562,6 +573,70 @@ fn find_spawners(b: &[u8], start: usize) -> Vec<Spawner> {
         }
         out.push(spawner);
         i = at;
+    }
+    out
+}
+
+/// Find decals: `wstr0 texture, f32 angle, f32 width, height, f32 x, y, z,
+/// u32 vertices, u32 indices, u32 triangles`, then the vertices (`f32 x, y,
+/// z, u, v, nx, ny, nz`, already turned, relative to the position) and the u16 indices.
+fn find_decals(b: &[u8], start: usize) -> Vec<Decal> {
+    let needle: Vec<u8> = "mod:/T"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    let mut i = start.max(4);
+    while i + needle.len() <= b.len() {
+        if b[i..i + needle.len()] != needle[..] {
+            i += 1;
+            continue;
+        }
+        let text = wstr_at(b, i - 4);
+        i += 2;
+        let Some((texture, e)) = text else { continue };
+        if e + 36 > b.len() || !f32_at(b, e).is_finite() {
+            continue;
+        }
+        let (nv, ni, nt) = (u32_at(e + 24), u32_at(e + 28), u32_at(e + 32));
+        let v0 = e + 36;
+        let i0 = v0 + nv * 32;
+        if !(3..5000).contains(&nv) || ni != nt * 3 || i0 + ni * 2 > b.len() {
+            continue;
+        }
+        let at = [f32_at(b, e + 12), f32_at(b, e + 16), f32_at(b, e + 20)];
+        let vertices: Vec<[f32; 8]> = (0..nv)
+            .map(|k| {
+                let f = |n: usize| f32_at(b, v0 + k * 32 + n * 4);
+                [
+                    at[0] + f(0),
+                    at[1] + f(1),
+                    at[2] + f(2),
+                    f(5),
+                    f(6),
+                    f(7),
+                    f(3),
+                    f(4),
+                ]
+            })
+            .collect();
+        let indices: Vec<u16> = (0..ni)
+            .map(|k| u16::from_le_bytes([b[i0 + 2 * k], b[i0 + 2 * k + 1]]))
+            .collect();
+        let sane = vertices
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() < 1.0e6)
+            && indices.iter().all(|k| (*k as usize) < nv);
+        if sane {
+            out.push(Decal {
+                texture,
+                vertices,
+                indices,
+            });
+            i = i0 + ni * 2;
+        }
     }
     out
 }

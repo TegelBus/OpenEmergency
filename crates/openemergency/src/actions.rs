@@ -46,6 +46,13 @@ pub enum Action {
     Release,
     /// Use what the person carries on a target: (target, seconds).
     UseEquipment(i64, f32),
+    /// Put the road block down here.
+    PlaceBarrier(Vec2),
+    /// Take a road block along again.
+    PickUp(u32),
+    Repair(u32),
+    /// Hold up everybody within this radius.
+    Halt(f32),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -122,6 +129,10 @@ impl ActionList {
             Some(Action::Arrest(_)) => "EActionArrest",
             Some(Action::Release) => "EActionRelease",
             Some(Action::UseEquipment(..)) => "EActionUseEquipment",
+            Some(Action::PlaceBarrier(_)) => "EActionUseEquipment",
+            Some(Action::PickUp(_)) => "EActionPickUp",
+            Some(Action::Repair(_)) => "EActionRepair",
+            Some(Action::Halt(_)) => "EActionHalt",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

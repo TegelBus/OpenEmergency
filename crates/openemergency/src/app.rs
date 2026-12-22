@@ -1586,9 +1586,18 @@ impl App {
         };
         // persons and vehicles come before the (big) objects behind them
         // the pick spheres of houses are large: a hydrant wins
-        unit.or_else(|| street::pick_hydrant(&self.street.hydrants, origin, dir))
-            .or_else(|| self.fires.pick(origin, dir))
-            .map(|x| x.1)
+        unit.or_else(|| {
+            let barriers: Vec<(u32, Vec3)> = self
+                .dummies
+                .iter()
+                .filter(|d| d.barrier.is_some())
+                .map(|d| (d.id, d.position))
+                .collect();
+            street::pick_hydrant(&barriers, origin, dir)
+        })
+        .or_else(|| street::pick_hydrant(&self.street.hydrants, origin, dir))
+        .or_else(|| self.fires.pick(origin, dir))
+        .map(|x| x.1)
     }
 
     fn selected_ids(&self) -> Vec<u32> {
@@ -1811,6 +1820,9 @@ impl App {
                 Some(Action::Lift(t)) => self.lift(pi, t),
                 Some(Action::Arrest(t)) => self.arrest(pi, t, dt),
                 Some(Action::UseEquipment(t, time)) => self.use_equipment(pi, t, time),
+                Some(Action::PlaceBarrier(at)) => self.place_barrier(pi, at, dt),
+                Some(Action::Repair(v)) => self.repair(pi, v, dt),
+                Some(Action::Halt(radius)) => self.halt_persons(pi, radius),
                 _ => false,
             };
             if working {
@@ -1918,6 +1930,7 @@ impl App {
                 Action::GetEquipment(_, equip) => {
                     self.persons[pi].equipment = *equip;
                 }
+                Action::PickUp(id) => self.pick_up(pi, *id),
                 Action::ShowHide(hide) => self.persons[pi].hidden = *hide,
                 Action::Release => self.release(pid),
                 Action::PutInCar(vid) => self.load_patient(pid, *vid),
@@ -2202,11 +2215,17 @@ impl App {
         self.incidents(dt);
         let gaps = units::gaps(&self.vehicles);
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
+            let gap = match street::barrier_gap(v, &self.dummies) {
+                Some(b) => Some(gap.map_or(b, |g| g.min(b))),
+                None => gap,
+            };
             v.update(dt, &world.map, gap);
         }
         units::overtake(&mut self.vehicles, &world.nav, dt);
         self.update_street(dt);
         self.check_hoses();
+        self.damage_vehicles(dt);
+        self.turn_at_barriers();
         self.run_dummies(dt);
         self.update_health(dt);
         self.run_actions(dt);
@@ -2753,7 +2772,8 @@ impl App {
     fn frame_scene(&self) -> FrameScene {
         let mut scene = FrameScene::default();
         self.fires.draw(&mut scene.particles);
-        scene.hoses = self.hose_lines();
+        scene.ribbons = self.hose_lines();
+        self.draw_barriers(&mut scene);
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }

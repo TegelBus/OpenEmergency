@@ -100,6 +100,14 @@ pub struct ParticleBatch {
     pub sprites: Vec<Sprite>,
 }
 
+/// A band lying flat: a fire hose, the bar of a road block.
+#[derive(Clone)]
+pub struct Ribbon {
+    pub points: Vec<Vec3>,
+    pub width: f32,
+    pub color: [f32; 3],
+}
+
 /// A flat ring on the ground (selection, destination).
 #[derive(Clone, Copy)]
 pub struct Ring {
@@ -115,8 +123,8 @@ pub struct FrameScene {
     pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
     pub rings: Vec<Ring>,
-    /// Fire hoses: points on the ground.
-    pub hoses: Vec<Vec<Vec3>>,
+    /// Fire hoses and barrier tape.
+    pub ribbons: Vec<Ribbon>,
     pub particles: Vec<ParticleBatch>,
 }
 
@@ -169,6 +177,7 @@ pub struct WorldRenderer {
     scratch: Option<Mesh>,
     /// keeps particle textures alive while their GPU copy is cached
     particle_textures: Vec<Arc<oe_assets::Texture>>,
+    decals: Vec<(Mesh, glow::Texture)>,
     shadow: Option<ShadowMap>,
     shadow_tried: bool,
     post: Option<crate::post::PostFx>,
@@ -239,6 +248,7 @@ uniform vec3 u_amb_sky;
 uniform vec3 u_amb_ground;
 uniform vec3 u_zenith;
 uniform float u_glow;
+uniform int u_blend;        // 1: decals, the texture's alpha counts
 
 vec3 lin(vec3 c) {
   return u_linear == 1 ? pow(c, vec3(2.2)) : c;
@@ -341,7 +351,7 @@ void main() {
       color = mix(color, sky, fresnel * u_spec * 1.6);
     }
   }
-  gl_FragColor = vec4(mix(color, u_fog_color, f * f), 1.0);
+  gl_FragColor = vec4(mix(color, u_fog_color, f * f), u_blend == 1 ? base.a : 1.0);
 }
 "#;
 
@@ -702,6 +712,7 @@ impl WorldRenderer {
             dynamic: HashMap::new(),
             scratch: None,
             particle_textures: Vec::new(),
+            decals: Vec::new(),
             shadow: None,
             shadow_tried: false,
             post: None,
@@ -736,6 +747,9 @@ impl WorldRenderer {
             }
         }
         self.particle_textures.clear();
+        for (m, _) in self.decals.drain(..) {
+            delete_mesh(gl, &m);
+        }
         for (_, t) in self.textures.drain() {
             gl.delete_texture(t);
         }
@@ -782,6 +796,17 @@ impl WorldRenderer {
         for asset in &world.models {
             let surfaces = self.upload_model(gl, asset);
             self.models.push(surfaces);
+        }
+        for d in &world.decals {
+            let key = Arc::as_ptr(&d.texture) as usize;
+            let texture = match self.textures.get(&key) {
+                Some(t) => Some(*t),
+                None => upload_rgba(gl, &d.texture, glow::CLAMP_TO_EDGE, self.anisotropy),
+            };
+            if let (Some(t), Some(m)) = (texture, upload_mesh(gl, &d.vertices, &d.indices)) {
+                self.textures.insert(key, t);
+                self.decals.push((m, t));
+            }
         }
         if !world.water.1.is_empty() {
             self.water = upload_mesh(gl, &world.water.0, &world.water.1);
@@ -1133,6 +1158,27 @@ impl WorldRenderer {
                 gl.draw_elements(glow::TRIANGLES, c.mesh.count, glow::UNSIGNED_INT, 0);
             }
 
+            // decals: painted on the ground
+            if !self.decals.is_empty() {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(-2.0, -4.0);
+                gl.disable(glow::CULL_FACE);
+                gl.uniform_1_i32(u_use_tex.as_ref(), 1);
+                gl.uniform_1_i32(loc("u_blend").as_ref(), 1);
+                for (m, t) in &self.decals {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*t));
+                    gl.bind_vertex_array(Some(m.vao));
+                    gl.draw_elements(glow::TRIANGLES, m.count, glow::UNSIGNED_INT, 0);
+                }
+                gl.uniform_1_i32(loc("u_blend").as_ref(), 0);
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
+
             // objects and vehicles
             self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
 
@@ -1148,12 +1194,13 @@ impl WorldRenderer {
                 gl.draw_elements(glow::TRIANGLES, w.count, glow::UNSIGNED_INT, 0);
             }
 
-            // fire hoses
-            if !scene.hoses.is_empty() {
+            // fire hoses and road blocks
+            if !scene.ribbons.is_empty() {
                 let mut q = (Vec::new(), Vec::new());
-                for hose in &scene.hoses {
-                    for w in hose.windows(2) {
-                        let side = (w[1] - w[0]).cross(Vec3::Z).normalize_or_zero() * 5.0;
+                for band in &scene.ribbons {
+                    for w in band.points.windows(2) {
+                        let side =
+                            (w[1] - w[0]).cross(Vec3::Z).normalize_or_zero() * band.width * 0.5;
                         let up = Vec3::Z * 5.0;
                         quad(
                             &mut q,
@@ -1163,7 +1210,7 @@ impl WorldRenderer {
                                 w[1] + side + up,
                                 w[1] - side + up,
                             ],
-                            [0.85, 0.8, 0.65],
+                            band.color,
                             UV_QUAD,
                         );
                     }
