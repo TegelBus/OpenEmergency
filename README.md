@@ -38,11 +38,10 @@ extinguishers, with the game's own flame and smoke effects.
 | Particles (`Emitters/*.xml`): fire, smoke, water jets | ✅ |
 | Fire: fire points, materials, spreading, burning out, explosions, extinguishing | ✅ |
 | Freeplay fires reported every few minutes, shown on the minimap | ✅ |
-| Injured persons, treatment, other freeplay events, night and weather | ⏳ |
+| Night and weather | ⏳ |
 | Script engine: reads every base and mod `.script` (EM4's C++ dialect) | ✅ |
 | Command scripts drive the units: command bar, right-click default, EmptyCar, EnterCar, MoveTo, … | ✅ |
 | Equipment (extinguisher) and extinguishing commands | ✅ |
-| Hoses, hydrants, injured persons, arrests, … | ⏳ |
 | Freeplay mission script (`fp_freeplay.script`, e.g. 112 Egmond's alarm groups) | ✅ |
 | Vehicles and persons placed on the map are real units (stations, dispatch) | ✅ |
 | Unit groups 1–6 | ✅ |
@@ -59,10 +58,17 @@ extinguishers, with the game's own flame and smoke effects.
 | Road markings, manhole covers and other decals from the map | ✅ |
 | Road blocks: fetch, set up, pick up again; traffic stops and turns around | ✅ |
 | Vehicles are damaged by fire and can be repaired | ✅ |
-| Officers can hold up passers-by | ✅ |
+| Officers can hold up passers-by and cars, redirect traffic and send people away | ✅ |
+| Weapons: draw, holster, shoot; flash grenade; negotiating | ✅ (grenade and negotiating not tried in play yet) |
+| Tow truck: load wrecks and broken-down vehicles, unload them | ✅ |
+| Helicopters: fly, follow, land | ✅ (rope and engineer drops ⏳) |
+| Mission objectives and events that scripts announce | ✅ |
+| Named map objects can have commands, flags and action lists, as mods use them | ✅ |
+| Script audit for any mod: `OpenEmergency --mod NAME --play freeplay --spawn RTW --sim 5 --scenario audit` lists what the engine still misses | ✅ |
+| Turntable ladder, entering houses, boats and divers, bridges | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
-| Other mission scripts, helicopters, boats | ⏳ |
+| Campaign missions | ⏳ |
 | `.e4mod` packages | ⏳ |
 
 Developer tools: a model viewer (Options → Model viewer) and the `oe`

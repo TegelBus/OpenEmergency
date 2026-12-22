@@ -11,6 +11,7 @@
 //! The engine side is supplied through [`Host`].
 
 pub mod ast;
+mod calls;
 mod interp;
 mod lexer;
 mod parser;
@@ -19,6 +20,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+pub use calls::EngineCall;
 pub use interp::{Instance, Program};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]

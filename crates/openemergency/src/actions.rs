@@ -53,6 +53,30 @@ pub enum Action {
     Repair(u32),
     /// Hold up everybody within this radius.
     Halt(f32),
+    /// Animation for a moment; "none" goes back to normal.
+    SwitchAnim(&'static str),
+    /// Draw (true) or put away the pistol.
+    EquipWeapon(bool),
+    Aim(bool),
+    Shoot(u32),
+    /// Send passers-by within a radius to a point.
+    SendPeople(f32, Vec2),
+    Redirect,
+    HaltVehicles(f32),
+    FlyTo(Vec2, bool),
+    HeliFollow(u32),
+    /// Tow truck and crane.
+    LoadUp(u32),
+    Unload(Option<Vec2>),
+    Install(bool),
+    /// Wet something so that it does not catch fire.
+    Cool(i64),
+    /// Throw the flash grenade.
+    Throw(Vec2),
+    /// Talk somebody into giving up.
+    Negotiate(u32),
+    /// Water cannon that looks for fires itself.
+    WaterCannon(bool),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -133,6 +157,28 @@ impl ActionList {
             Some(Action::PickUp(_)) => "EActionPickUp",
             Some(Action::Repair(_)) => "EActionRepair",
             Some(Action::Halt(_)) => "EActionHalt",
+            Some(Action::SwitchAnim(_)) => "EActionSwitchAnim",
+            Some(Action::EquipWeapon(_)) => "EActionEquipWeapon",
+            Some(Action::Aim(_)) => "EActionPrepareAim",
+            Some(Action::Shoot(_)) => "EActionShoot",
+            Some(Action::SendPeople(..)) => "EActionSendPeople",
+            Some(Action::Redirect) => "EActionRedirect",
+            Some(Action::HaltVehicles(_)) => "EActionHalt",
+            Some(Action::FlyTo(..)) => "EActionFlyTo",
+            Some(Action::HeliFollow(_)) => "EActionHeliFollow",
+            Some(Action::LoadUp(_)) => "EActionLoadUp",
+            Some(Action::Unload(_)) => "EActionUnload",
+            Some(Action::Install(on)) => {
+                if *on {
+                    "EActionInstall"
+                } else {
+                    "EActionDeinstall"
+                }
+            }
+            Some(Action::Cool(_)) => "EActionCool",
+            Some(Action::Throw(_)) => "EActionThrow",
+            Some(Action::Negotiate(_)) => "EActionNegotiate",
+            Some(Action::WaterCannon(_)) => "EActionWaterOn",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

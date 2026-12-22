@@ -19,6 +19,8 @@ pub const OBJECT_ID_BASE: u32 = 1_000_000;
 
 /// How long a burned-out or put-out fire keeps smoking.
 const SMOKE_TIME: f32 = 25.0;
+/// Longest that cooling something lasts, seconds.
+const WET_TIME: f32 = 90.0;
 
 #[derive(Clone, Debug)]
 pub struct FireFx {
@@ -39,6 +41,8 @@ pub struct FirePoint {
     pub large: Vec<FireFx>,
     /// Heat taken in; catches fire at `material.combustion`.
     pub heat: f32,
+    /// Seconds the water on it keeps it from catching fire.
+    wet: f32,
     /// 0..1, how fierce the fire is.
     pub temp: f32,
     pub burning: bool,
@@ -260,6 +264,7 @@ impl Fires {
                     emitters: Vec::new(),
                     large_on: false,
                     smoke_left: 0.0,
+                    wet: 0.0,
                 });
             }
             // a vehicle without fire points burns as a whole
@@ -292,6 +297,7 @@ impl Fires {
                         emitters: Vec::new(),
                         large_on: false,
                         smoke_left: 0.0,
+                        wet: 0.0,
                     });
                 }
             }
@@ -351,6 +357,24 @@ impl Fires {
     pub fn destroyed(&self, id: i64) -> bool {
         self.object(id)
             .is_some_and(|o| o.points.iter().all(|&p| self.points[p].burned_out))
+    }
+
+    /// Water on something that does not burn yet keeps it from catching fire.
+    /// False when it is as cool as it gets.
+    pub fn cool(&mut self, id: i64, energy: f32, dt: f32) -> bool {
+        let Some(o) = self.object(id) else {
+            return false;
+        };
+        let mut hot = false;
+        for i in o.points.clone() {
+            let p = &mut self.points[i];
+            if !p.active() && !p.burned_out && p.wet < WET_TIME {
+                p.heat = 0.0;
+                p.wet = (p.wet + energy * dt).min(WET_TIME);
+                hot = true;
+            }
+        }
+        hot
     }
 
     /// Nothing of it burned out: somebody was in time.
@@ -540,6 +564,10 @@ impl Fires {
                     gain += force.min(60.0) * 60.0 * temp * near * same;
                 }
                 let resist = 1.0 / (1.0 + p.material.heat_resistance / 100.0);
+                if p.wet > 0.0 {
+                    p.wet -= step;
+                    continue;
+                }
                 p.heat += gain * resist * step;
                 p.heat = (p.heat - p.material.combustion * 0.01 * step).max(0.0);
                 if p.heat >= p.material.combustion {

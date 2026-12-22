@@ -77,6 +77,22 @@ pub struct Vehicle {
     pub waiting: f32,
     /// Seconds held up by a vehicle in front.
     pub held: f32,
+    /// Stopped by an officer, for so many more seconds.
+    pub held_up: f32,
+    /// Told to turn around.
+    pub turn_round: bool,
+    /// A helicopter.
+    pub flies: bool,
+    pub altitude: f32,
+    /// Flying to this point; land there?
+    pub flight: Option<(Vec2, bool)>,
+    pub follow: Option<u32>,
+    /// On the back of this truck.
+    pub loaded_on: Option<u32>,
+    /// Legs or ramp out (`Install`).
+    pub installed: bool,
+    /// The water cannon is on.
+    pub cannon: bool,
     /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
     pub energy: f32,
     /// Driving around this parked vehicle, for so many more seconds.
@@ -154,6 +170,15 @@ impl Vehicle {
             wreck: false,
             waiting: 0.0,
             held: 0.0,
+            held_up: 0.0,
+            turn_round: false,
+            flies: false,
+            altitude: 0.0,
+            flight: None,
+            follow: None,
+            loaded_on: None,
+            installed: false,
+            cannon: false,
             energy: MAX_ENERGY,
             passing: None,
             actions: Default::default(),
@@ -208,6 +233,12 @@ impl Vehicle {
 
     /// `gap`: free distance to the vehicle in front, if any.
     pub fn update(&mut self, dt: f32, map: &Map, gap: Option<f32>) {
+        if self.flies || self.loaded_on.is_some() {
+            // moved by the app
+            return;
+        }
+        self.held_up = (self.held_up - dt).max(0.0);
+        let gap = if self.held_up > 0.0 { Some(0.0) } else { gap };
         let mut target_speed = 0.0;
         let mut steer_target = 0.0;
         while self.next < self.path.len() {
@@ -271,7 +302,12 @@ impl Vehicle {
         let (hl, hr) = (h(p + left * w), h(p - left * w));
         let pitch = ((hf - hb) / (2.0 * l)).atan();
         let roll = ((hl - hr) / (2.0 * w)).atan();
-        let z = (hf + hb + hl + hr) / 4.0;
+        let z = (hf + hb + hl + hr) / 4.0 + self.altitude;
+        let (pitch, roll) = if self.altitude > 1.0 {
+            (0.0, 0.0)
+        } else {
+            (pitch, roll)
+        };
         self.transform = Mat4::from_translation(Vec3::new(p.x, p.y, z))
             * Mat4::from_rotation_z(self.heading)
             * Mat4::from_rotation_y(-pitch)

@@ -388,6 +388,13 @@ impl Commands {
         c
     }
 
+    pub fn names(&self) -> Vec<String> {
+        self.by_name
+            .values()
+            .map(|&i| self.defs[i].name.clone())
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.by_name.len()
     }
@@ -505,6 +512,10 @@ pub struct Requests {
     pub select: Vec<i64>,
     pub deselect: Vec<i64>,
     pub sounds: Vec<crate::audio::SoundRequest>,
+    /// `Game::ShowEvent`: id, text, place.
+    pub events: Vec<(i64, String, glam::Vec2)>,
+    /// `Game::SetEventFinished`: id, solved, points.
+    pub finished: Vec<(i64, bool, i64)>,
 }
 
 /// The world as scripts see it, for one call.
@@ -516,8 +527,9 @@ pub struct ScriptWorld<'a> {
     pub command_pos: Vec3,
     pub requests: &'a mut Requests,
     pub warned: &'a mut HashSet<String>,
+    /// Functions scripts called that this engine does not have.
+    pub unknown: &'a mut std::collections::BTreeSet<String>,
     pub selected: &'a [i64],
-    pub time: f32,
     pub fires: &'a mut crate::fire::Fires,
     /// Loads person and vehicle assets for `Game::CreatePerson/Vehicle`.
     pub spawner: &'a mut dyn Spawner,
@@ -525,6 +537,10 @@ pub struct ScriptWorld<'a> {
     pub hydrants: &'a [(u32, Vec3)],
     pub dummies: &'a mut Vec<Dummy>,
     pub next_sound: &'a mut i64,
+    pub objectives: &'a mut Vec<(String, bool)>,
+    pub rng: &'a mut crate::particles::Rng,
+    /// The Ctrl key, which gives orders priority.
+    pub ctrl: bool,
 }
 
 /// An object made by a script (`Game::CreateObject`): not drawn, but it has
@@ -595,11 +611,11 @@ impl ScriptWorld<'_> {
         if let Some(i) = self.persons.iter().position(|p| p.id == id) {
             return Ent::Person(i);
         }
-        if let Some(i) = self.dummies.iter().position(|d| d.id == id) {
-            return Ent::Dummy(i);
-        }
         if self.fires.object(id as i64).is_some() || self.hydrant(id as i64).is_some() {
             return Ent::Object;
+        }
+        if let Some(i) = self.dummies.iter().position(|d| d.id == id) {
+            return Ent::Dummy(i);
         }
         let v = id as i64 - VIRTUAL_ID_BASE;
         if v >= 0 && (v as usize) < self.world.map.areas.len() {
@@ -768,6 +784,62 @@ impl ScriptWorld<'_> {
             .count() as i64
     }
 
+    fn heading_of(&self, id: i64) -> f32 {
+        match self.find(id) {
+            Ent::Vehicle(i) => self.vehicles[i].heading,
+            Ent::Person(i) => self.persons[i].heading,
+            Ent::Object => {
+                let i = (id as u32).wrapping_sub(crate::fire::OBJECT_ID_BASE) as usize;
+                self.world
+                    .map
+                    .objects
+                    .get(i)
+                    .map_or(0.0, |o| o.rotation[3].atan2(o.rotation[0]))
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn object_name(&self, id: i64) -> String {
+        if let Some(d) = self.dummies.iter().find(|d| d.id as i64 == id) {
+            return d.name.clone();
+        }
+        match self.find(id) {
+            Ent::Virtual(i) => self.world.map.areas[i].name.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn object_prototype(&self, id: i64) -> String {
+        let i = (id - crate::fire::OBJECT_ID_BASE as i64).max(-1);
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| self.world.map.objects.get(i))
+            .map_or(String::new(), |o| o.prototype.clone())
+    }
+
+    /// `IsFlagSet`: set by a script, or a property of the thing.
+    fn has_flag(&mut self, id: i64, flag: i64) -> bool {
+        if self
+            .script_state(id)
+            .is_some_and(|s| s.flags.contains(&flag))
+        {
+            return true;
+        }
+        let Ent::Vehicle(i) = self.find(id) else {
+            return false;
+        };
+        if ["OF_TRANSPORTABLE", "OF_RECOVERABLE"]
+            .iter()
+            .any(|n| self.consts.get(n) == Some(flag))
+        {
+            // wrecks and broken-down vehicles go on the tow truck
+            let v = &self.vehicles[i];
+            return v.wreck || v.energy <= crate::units::MAX_ENERGY * 0.1 + 1.0;
+        }
+        self.vehicle_flag(i, flag)
+    }
+
     /// Does vehicle `i` carry what flag `flag` stands for?
     fn vehicle_flag(&mut self, i: usize, flag: i64) -> bool {
         if self.consts.get("OF_PERSON_ENCLOSED") == Some(flag) {
@@ -835,6 +907,12 @@ impl ScriptWorld<'_> {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].actions),
             Ent::Person(i) => Some(&mut self.persons[i].actions),
             Ent::Dummy(i) => Some(&mut self.dummies[i].actions),
+            // named things on the map
+            Ent::Object => self
+                .dummies
+                .iter_mut()
+                .find(|d| d.id as i64 == id)
+                .map(|d| &mut d.actions),
             _ => None,
         }
     }
@@ -844,6 +922,12 @@ impl ScriptWorld<'_> {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].script),
             Ent::Person(i) => Some(&mut self.persons[i].script),
             Ent::Dummy(i) => Some(&mut self.dummies[i].script),
+            // named things on the map
+            Ent::Object => self
+                .dummies
+                .iter_mut()
+                .find(|d| d.id as i64 == id)
+                .map(|d| &mut d.script),
             _ => None,
         }
     }
@@ -853,6 +937,11 @@ impl ScriptWorld<'_> {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].commands),
             Ent::Person(i) => Some(&mut self.persons[i].commands),
             Ent::Dummy(i) => Some(&mut self.dummies[i].commands),
+            Ent::Object => self
+                .dummies
+                .iter_mut()
+                .find(|d| d.id as i64 == id)
+                .map(|d| &mut d.commands),
             _ => None,
         }
     }
@@ -880,6 +969,12 @@ impl ScriptWorld<'_> {
         if self.warned.insert(what.clone()) {
             eprintln!("script: {what} is not supported yet");
         }
+    }
+
+    /// Not implemented: remember it and answer something harmless.
+    fn unknown(&mut self, name: &str) -> Value {
+        self.unknown.insert(name.to_string());
+        default_result(name)
     }
 
     fn push(&mut self, id: i64, args: &[Value], action: Action) -> Value {
@@ -992,10 +1087,7 @@ impl Host for ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            ("Math", "rand") => {
-                let x = (self.time * 1000.0) as i64 ^ 0x5DEECE66D;
-                Value::Int((x.wrapping_mul(6364136223846793005) >> 33).abs() % 32768)
-            }
+            ("Math", "rand") => Value::Int((self.rng.next_u32() % 32768) as i64),
             ("Math", "dist") => {
                 let a: Vec<f64> = args.iter().map(|v| v.as_float()).collect();
                 let d = if a.len() >= 4 {
@@ -1005,6 +1097,131 @@ impl Host for ScriptWorld<'_> {
                 };
                 Value::Float(d)
             }
+            // matrices are nine numbers, row by row
+            ("Math", "RotateVector") => {
+                if let Some(m) = args.get(3).and_then(matrix_of) {
+                    let v: Vec<f64> = args[..3].iter().map(|a| a.as_float()).collect();
+                    for (r, a) in args.iter_mut().take(3).enumerate() {
+                        *a = Value::Float((0..3).map(|c| m[r * 3 + c] * v[c]).sum());
+                    }
+                }
+                Value::Void
+            }
+            ("Math", "EulerToMatrix") => {
+                let a: Vec<f64> = args
+                    .iter()
+                    .take(3)
+                    .map(|v| v.as_float().to_radians())
+                    .collect();
+                if let (3, Some(out)) = (a.len(), args.get(3)) {
+                    set_matrix(out, euler_matrix(a[0], a[1], a[2]));
+                }
+                Value::Void
+            }
+            ("Math", "MultiplyMatrices") => {
+                if let (Some(a), Some(b)) = (
+                    args.first().and_then(matrix_of),
+                    args.get(1).and_then(matrix_of),
+                ) {
+                    // the product goes into the first one
+                    set_matrix(&args[0], multiply(&b, &a));
+                }
+                Value::Void
+            }
+            ("Mission", "AddObjective") => {
+                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
+                if !self.objectives.iter().any(|o| o.0 == t) {
+                    self.objectives.push((t, false));
+                }
+                Value::Void
+            }
+            ("Mission", "RemoveObjective") => {
+                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
+                self.objectives.retain(|o| o.0 != t);
+                Value::Void
+            }
+            ("Mission", "HasObjective") => {
+                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
+                Value::Bool(self.objectives.iter().any(|o| o.0 == t))
+            }
+            ("Mission", "SetObjectiveAccomplished") => {
+                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let done = args.get(1).is_none_or(|v| v.truthy());
+                if let Some(o) = self.objectives.iter_mut().find(|o| o.0 == t) {
+                    o.1 = done;
+                }
+                Value::Void
+            }
+            ("Mission", "RemoveAllObjectives") => {
+                self.objectives.clear();
+                Value::Void
+            }
+            ("Game", "ShowEvent") => {
+                *self.next_id += 1;
+                let id = *self.next_id as i64;
+                let text = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let at = args.get(1).and_then(vec2).unwrap_or_default();
+                self.requests.events.push((id, text, at));
+                Value::Int(id)
+            }
+            ("Game", "SetEventFinished") => {
+                let id = args.first().map_or(-1, |v| v.as_int());
+                let good = args.get(1).is_none_or(|v| v.truthy());
+                let points = args.get(2).map_or(0, |v| v.as_int());
+                self.requests.finished.push((id, good, points));
+                Value::Void
+            }
+            ("Game", "IsBurningObjectInVirtualObject") => {
+                let n = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let burning = self
+                    .world
+                    .map
+                    .areas
+                    .iter()
+                    .filter(|a| a.name.eq_ignore_ascii_case(&n))
+                    .any(|a| {
+                        self.fires.objects.iter().any(|o| {
+                            crate::audio::inside(&a.points, o.center.truncate())
+                                && self.fires.is_burning(o.id() as i64)
+                        })
+                    });
+                Value::Bool(burning)
+            }
+            ("Game", "FindAvailablePosition") => Value::Bool(true),
+            ("Game", "GetNumActors") => {
+                let n = args.first().map(|v| v.as_str()).unwrap_or_default();
+                Value::Int(self.named(&n, false, true).len() as i64)
+            }
+            ("Game", "ExistsNonInjuredPerson") => {
+                Value::Bool(self.persons.iter().any(|p| p.role == 1 && !p.is_down()))
+            }
+            ("Game", "ExistsObjectWithFlagSet") => {
+                let flag = args.first().map_or(0, |v| v.as_int());
+                let ids: Vec<i64> = self.vehicles.iter().map(|v| v.id as i64).collect();
+                Value::Bool(ids.into_iter().any(|id| self.has_flag(id, flag)))
+            }
+            ("Game", "ExistsDrowningPerson")
+            | ("Game", "IsHomicideEventRunning")
+            | ("Game", "ExistsFreeLandingStage")
+            | ("Game", "ExistsDiveArea")
+            | ("Game", "ExistsInstalledJumppad")
+            | ("Game", "ExistsPickableAnimal")
+            | ("Game", "ExistsFreeRescueDog") => Value::Bool(false),
+            ("Input", "PriorityKeyPressed" | "LCtrlPressed" | "RCtrlPressed") => {
+                Value::Bool(self.ctrl)
+            }
+            // graphics card questions; the game's own settings decide here
+            ("System", "SetGFXFeatureFlag") | ("Game", "ActivateSceneLens") => Value::Void,
+            ("System", n) if n.starts_with("GetGFX") => Value::str("OpenEmergency"),
+            // the mission is over; the game itself goes on
+            ("Process", "Kill") => Value::Void,
+            ("", "int") => Value::Int(args.first().map_or(0, |v| v.as_int())),
+            ("", "float") => Value::Float(args.first().map_or(0.0, |v| v.as_float())),
+            ("Mission", "IsDefaultLogicNegative" | "IsDefaultLogicPositive") => Value::Bool(false),
+            ("System", "Error") => {
+                eprintln!("[script] {}", format_printf(args));
+                Value::Void
+            }
             ("Game", "IsFreeplay") => Value::Bool(true),
             ("Game", "IsMultiplayer") => Value::Bool(false),
             ("Game", "GetCommandPos") => vec3_value(self.command_pos),
@@ -1013,7 +1230,19 @@ impl Host for ScriptWorld<'_> {
                 let y = args.get(1).map_or(0.0, |v| v.as_float()) as f32;
                 Value::Float(self.world.map.height_at(x, y) as f64)
             }
-            ("Game", "IsWater") => Value::Bool(false),
+            ("Game", "IsWater") => {
+                let at = args.first().and_then(vec2).or_else(|| {
+                    let x = args.first()?.as_float() as f32;
+                    Some(glam::Vec2::new(x, args.get(1)?.as_float() as f32))
+                });
+                Value::Bool(at.is_some_and(|p| {
+                    self.world
+                        .map
+                        .areas
+                        .iter()
+                        .any(|a| a.is_water() && crate::audio::inside(&a.points, p))
+                }))
+            }
             ("Game", "GetActor") => Value::handle("Actor", args.first().map_or(-1, |v| v.as_int())),
             ("Game", "ExecuteCommand") => {
                 let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
@@ -1180,14 +1409,14 @@ impl Host for ScriptWorld<'_> {
                     .push(crate::audio::SoundRequest::Stop(id));
                 Value::Void
             }
-            ("Audio", _) | ("Camera", _) | ("Input", _) | ("Process", _) => default_result(name),
+            ("Audio", _) | ("Camera", _) | ("Input", _) | ("Process", _) => self.unknown(name),
             _ => {
                 self.warn(if scope.is_empty() {
                     name.to_string()
                 } else {
                     format!("{scope}::{name}")
                 });
-                default_result(name)
+                self.unknown(name)
             }
         })
     }
@@ -1201,7 +1430,7 @@ impl Host for ScriptWorld<'_> {
         let id = match target {
             Value::Handle { id, .. } => *id,
             Value::Null => return Err(format!("{name} on a null object")),
-            _ => return Ok(default_result(name)),
+            _ => return Ok(self.unknown(name)),
         };
         let ent = self.find(id);
         // shared by every kind of object
@@ -1256,7 +1485,8 @@ impl Host for ScriptWorld<'_> {
             }
             "IsDestroyed" => {
                 return Ok(Value::Bool(
-                    matches!(ent, Ent::Object) && self.fires.destroyed(id),
+                    matches!(ent, Ent::Object) && self.fires.destroyed(id)
+                        || matches!(ent, Ent::Vehicle(i) if self.vehicles[i].wreck),
                 ))
             }
             "IsHydrant" => return Ok(Value::Bool(self.hydrant(id).is_some())),
@@ -1280,11 +1510,246 @@ impl Host for ScriptWorld<'_> {
             "GetParentHouseID" => return Ok(Value::Int(-1)),
             "IsFlagSet" => {
                 let flag = args.first().map_or(0, |v| v.as_int());
-                let set = match ent {
-                    Ent::Vehicle(i) => self.vehicle_flag(i, flag),
+                return Ok(Value::Bool(self.has_flag(id, flag)));
+            }
+            "SetFlag" | "ClearFlag" => {
+                let flag = args.first().map_or(0, |v| v.as_int());
+                let on = name == "SetFlag";
+                if self.consts.get("OF_HIDDEN") == Some(flag) {
+                    if let Ent::Person(i) = ent {
+                        self.persons[i].hidden = on;
+                    }
+                }
+                if let Some(s) = self.script_state(id) {
+                    if on {
+                        s.flags.push(flag);
+                    } else {
+                        s.flags.retain(|f| *f != flag);
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            "SetBehaviour" => {
+                let b = args.first().map_or(0, |v| v.as_int());
+                if let Some(s) = self.script_state(id) {
+                    s.behaviour = b;
+                }
+                return Ok(Value::Void);
+            }
+            "GetBehaviour" => {
+                return Ok(Value::Int(self.script_state(id).map_or(0, |s| s.behaviour)))
+            }
+            "GetRotation" => {
+                let h = self.heading_of(id) as f64;
+                let m = euler_matrix(0.0, 0.0, h);
+                if args.len() >= 9 {
+                    for (a, v) in args.iter_mut().zip(m) {
+                        *a = Value::Float(v);
+                    }
+                } else if let Some(a) = args.first() {
+                    set_matrix(a, m);
+                }
+                return Ok(Value::Void);
+            }
+            "SetRotation" => {
+                let h = match args.first() {
+                    Some(Value::Handle { id, .. }) => self.heading_of(*id),
+                    Some(a) if args.len() < 9 => {
+                        matrix_of(a).map_or(0.0, |m| m[3].atan2(m[0])) as f32
+                    }
+                    _ if args.len() >= 9 => args[3].as_float().atan2(args[0].as_float()) as f32,
+                    _ => return Ok(Value::Void),
+                };
+                match ent {
+                    Ent::Vehicle(i) => {
+                        self.vehicles[i].heading = h;
+                        self.vehicles[i].update_transform(&self.world.map);
+                    }
+                    Ent::Person(i) => {
+                        self.persons[i].heading = h;
+                        self.persons[i].place(&self.world.map);
+                    }
+                    _ => {}
+                }
+                return Ok(Value::Void);
+            }
+            "GetLookatDir" => {
+                let h = self.heading_of(id);
+                return Ok(vec3_value(Vec3::new(h.cos(), h.sin(), 0.0)));
+            }
+            "IsCommandInRange" => {
+                let r = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                let near = self
+                    .position_of(id)
+                    .is_some_and(|p| p.truncate().distance(self.command_pos.truncate()) <= r);
+                return Ok(Value::Bool(near));
+            }
+            "HasObjectPath" => {
+                let on = match ent {
+                    Ent::Vehicle(i) => self.vehicles[i].ambient && self.vehicles[i].is_moving(),
+                    Ent::Person(i) => self.persons[i].on_route,
                     _ => false,
                 };
-                return Ok(Value::Bool(set));
+                return Ok(Value::Bool(on));
+            }
+            "RemoveObjectPath" => {
+                match ent {
+                    Ent::Vehicle(i) => self.vehicles[i].stop(),
+                    Ent::Person(i) => {
+                        self.persons[i].on_route = false;
+                        self.persons[i].stop();
+                    }
+                    _ => {}
+                }
+                return Ok(Value::Void);
+            }
+            "SetObjectPath" => {
+                let n = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let route: Option<Vec<glam::Vec2>> = self
+                    .world
+                    .map
+                    .paths
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&n))
+                    .map(|p| {
+                        p.points
+                            .iter()
+                            .map(|q| glam::Vec2::new(q[0], q[1]))
+                            .collect()
+                    });
+                if let Some(r) = route {
+                    match ent {
+                        Ent::Vehicle(i) => {
+                            self.vehicles[i].path = r;
+                            self.vehicles[i].next = 0;
+                        }
+                        Ent::Person(i) => {
+                            self.persons[i].path = r;
+                            self.persons[i].next = 0;
+                            self.persons[i].on_route = true;
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            // nothing in this engine to switch
+            "SetPlayerMP"
+            | "SetDisableGangsterSymbol"
+            | "EnableAutoTarget"
+            | "SetPlacement"
+            | "SetShootPower"
+            | "SetFleeing"
+            | "PlaceObjectInRightHand"
+            | "RemoveObjectInRightHand"
+            | "SetUpgradeLevel" => return Ok(Value::Void),
+            "IsPhysicsSimulationEnabled"
+            | "IsSmoking"
+            | "IsInsideWater"
+            | "IsInLandingStage"
+            | "IsInHouseWithGroundEntrance"
+            | "IsDoor"
+            | "IsDoorLocked"
+            | "IsJumppad"
+            | "IsBridge"
+            | "IsWoundedSquad"
+            | "IsDecontaminating" => return Ok(Value::Bool(false)),
+            "IsPhysicsFreezed" | "IsAnimationFinished" => return Ok(Value::Bool(true)),
+            "GetPhysicsLinearVelocity" | "GetPhysicsAngularVelocity" => {
+                return Ok(vec3_value(Vec3::ZERO))
+            }
+            "GetBoundingRadiusXY" => {
+                let r = match ent {
+                    Ent::Vehicle(i) => self.vehicles[i].half_length(),
+                    Ent::Object => self.fires.object(id).map_or(50.0, |o| o.radius),
+                    _ => 30.0,
+                };
+                return Ok(Value::Float(r as f64));
+            }
+            "GetBoundingRadiusDistXYToObject" => {
+                let t = args.first().map_or(-1, |v| v.handle_id());
+                let d = match (self.position_of(id), self.position_of(t)) {
+                    (Some(a), Some(b)) => a.truncate().distance(b.truncate()),
+                    _ => f32::MAX,
+                };
+                return Ok(Value::Float(d as f64));
+            }
+            "PushActionSwitchAnim" => {
+                let a = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(self.push(id, args, Action::SwitchAnim(intern(&a))));
+            }
+            "PushActionEquipWeapon" => {
+                let on = args.get(1).is_none_or(|v| v.truthy());
+                return Ok(self.push(id, args, Action::EquipWeapon(on)));
+            }
+            "PushActionPrepareAim" => return Ok(self.push(id, args, Action::Aim(true))),
+            "PushActionAimEnd" => return Ok(self.push(id, args, Action::Aim(false))),
+            "PushActionShoot"
+            | "PushActionHeliFollow"
+            | "PushActionLoadUp"
+            | "PushActionLiftWithCrane" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let a = match name {
+                    "PushActionShoot" => Action::Shoot(t),
+                    "PushActionHeliFollow" => Action::HeliFollow(t),
+                    _ => Action::LoadUp(t),
+                };
+                return Ok(self.push(id, args, a));
+            }
+            "PushActionUnload" | "PushActionDropWithCrane" => {
+                let at = args.get(1).and_then(vec2);
+                return Ok(self.push(id, args, Action::Unload(at)));
+            }
+            "PushActionCool" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                return Ok(self.push(id, args, Action::Cool(t)));
+            }
+            "PushActionThrow" => {
+                let at = args
+                    .get(1)
+                    .and_then(vec2)
+                    .unwrap_or(self.command_pos.truncate());
+                return Ok(self.push(id, args, Action::Throw(at)));
+            }
+            "PushActionNegotiate" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::Negotiate(t)));
+            }
+            "PushActionWaterOn" => return Ok(self.push(id, args, Action::WaterCannon(true))),
+            "PushActionWaterOff" => return Ok(self.push(id, args, Action::WaterCannon(false))),
+            // too far to throw: come closer first (true) and where to
+            "GetThrowPosition" => {
+                let me = self.position_of(id).unwrap_or_default().truncate();
+                let to = args.first().and_then(vec2).unwrap_or(me);
+                let far = me.distance(to) > THROW_RANGE;
+                if far {
+                    let p = to + (me - to).normalize_or_zero() * THROW_RANGE * 0.8;
+                    args[0] = vec3_value(Vec3::new(p.x, p.y, 0.0));
+                }
+                return Ok(Value::Bool(far));
+            }
+            "IsWaterCannonActive" => {
+                let on = matches!(ent, Ent::Vehicle(i) if self.vehicles[i].cannon);
+                return Ok(Value::Bool(on));
+            }
+            "PushActionInstall" => return Ok(self.push(id, args, Action::Install(true))),
+            "PushActionDeinstall" => return Ok(self.push(id, args, Action::Install(false))),
+            "PushActionSendPeople" => {
+                let r = args.get(1).map_or(250.0, |v| v.as_float()) as f32;
+                let to = args
+                    .get(2)
+                    .and_then(vec2)
+                    .unwrap_or(self.command_pos.truncate());
+                return Ok(self.push(id, args, Action::SendPeople(r, to)));
+            }
+            "PushActionRedirect" => return Ok(self.push(id, args, Action::Redirect)),
+            "PushActionFlyTo" => {
+                let to = args
+                    .get(1)
+                    .and_then(vec2)
+                    .unwrap_or(self.command_pos.truncate());
+                let land = args.get(2).is_some_and(|v| v.truthy());
+                return Ok(self.push(id, args, Action::FlyTo(to, land)));
             }
             "GetEquipment" => return Ok(Value::Int(self.equipment_of(id))),
             "PushActionGetEquipment" => {
@@ -1422,6 +1887,10 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionHalt" => {
                 let r = args.get(1).map_or(250.0, |v| v.as_float()) as f32;
+                let cars = args.get(2).map(|v| v.as_int());
+                if cars.is_some() && cars == self.consts.get("HALT_VEHICLES") {
+                    return Ok(self.push(id, args, Action::HaltVehicles(r)));
+                }
                 return Ok(self.push(id, args, Action::Halt(r)));
             }
             "IsRoadblock" => {
@@ -1462,7 +1931,8 @@ impl Host for ScriptWorld<'_> {
                             self.persons[i].asset.prototype.clone()
                         }
                     }
-                    _ => String::new(),
+                    _ if name == "GetName" => self.object_name(id),
+                    _ => self.object_prototype(id),
                 };
                 return Ok(Value::str(&s));
             }
@@ -1471,7 +1941,7 @@ impl Host for ScriptWorld<'_> {
                 let n = match ent {
                     Ent::Vehicle(i) => self.vehicles[i].name.clone(),
                     Ent::Person(i) => self.persons[i].name.clone(),
-                    _ => String::new(),
+                    _ => self.object_name(id),
                 };
                 return Ok(Value::Bool(n.eq_ignore_ascii_case(&want)));
             }
@@ -1523,7 +1993,7 @@ impl Host for ScriptWorld<'_> {
         match ent {
             Ent::Vehicle(i) => self.vehicle_method(i, id, name, args),
             Ent::Person(i) => self.person_method(i, id, name, args),
-            _ => Ok(default_result(name)),
+            _ => Ok(self.unknown(name)),
         }
     }
 
@@ -1560,7 +2030,41 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "GetNumTransported" => Value::Int(self.transported(vid).len() as i64),
-            "IsOnGround" | "IsReady" => Value::Bool(true),
+            "IsReady" => Value::Bool(true),
+            "IsOnGround" => Value::Bool(self.vehicles[i].altitude < 5.0),
+            "IsParking" => Value::Bool(!self.vehicles[i].is_moving()),
+            "IsInstalled" => Value::Bool(self.vehicles[i].installed),
+            "IsUplifted" | "IsUplifting" => Value::Bool(false),
+            "IsBasketEmpty" | "IsBucketUp" | "IsFGRBEmpty" => Value::Bool(true),
+            "SetMaxTransports" => {
+                self.vehicles[i].transports =
+                    args.first().map_or(0, |v| v.as_int()).max(0) as usize;
+                Value::Void
+            }
+            "GetMaxTransports" => Value::Int(self.vehicles[i].transports as i64),
+            "IsCarryingAnything" | "HasVehicleUploaded" | "IsCarryingObjects" => {
+                Value::Bool(self.vehicles.iter().any(|v| v.loaded_on == Some(vid)))
+            }
+            "GetCarriedObjects" => {
+                let l = self
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.loaded_on == Some(vid))
+                    .map(|v| Value::handle("GameObject", v.id as i64))
+                    .collect();
+                Value::list("GameObjectList", l)
+            }
+            "IsCarried" => Value::Bool(self.vehicles[i].loaded_on.is_some()),
+            "CheckUnloadPossible" | "CanBeDropped" => {
+                // the place is given back through the second argument
+                if let Some(a @ Value::Vec3(_)) = args.get_mut(1) {
+                    let v = &self.vehicles[i];
+                    let back = glam::Vec2::from_angle(v.heading) * (v.asset.size.x + 120.0);
+                    let p = v.position - back;
+                    *a = vec3_value(Vec3::new(p.x, p.y, 0.0));
+                }
+                Value::Bool(true)
+            }
             // a pump has room for four hoses
             "IsConnectorFree" => Value::Bool(self.hoses_on(vid as i64) < 4),
             "IsUsingConnector" => {
@@ -1666,7 +2170,7 @@ impl ScriptWorld<'_> {
             | "UpdatePlacement" => Value::Void,
             _ => {
                 let _ = id;
-                default_result(name)
+                self.unknown(name)
             }
         })
     }
@@ -1752,7 +2256,17 @@ impl ScriptWorld<'_> {
                 "Person",
                 self.carried(self.persons[i].id).map_or(-1, |p| p.id as i64),
             ),
-            "IsPulling" | "IsInDLKBasket" | "IsDrowning" | "IsAiming" => Value::Bool(false),
+            "IsAiming" => Value::Bool(self.persons[i].aiming),
+            "IsRescueDog" => Value::Bool(
+                self.persons[i]
+                    .asset
+                    .prototype
+                    .to_lowercase()
+                    .contains("dog"),
+            ),
+            "GetCarriedObjects" => Value::list("GameObjectList", vec![]),
+            "CanBeAsked" => Value::Bool(self.persons[i].role == 1),
+            "IsPulling" | "IsInDLKBasket" | "IsDrowning" => Value::Bool(false),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(
                 self.persons[i]
@@ -1772,9 +2286,61 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            _ => default_result(name),
+            _ => self.unknown(name),
         })
     }
+}
+
+/// Animation names live as long as the game; there are only so many.
+fn intern(s: &str) -> &'static str {
+    use std::collections::HashSet;
+    thread_local! {
+        static NAMES: std::cell::RefCell<HashSet<&'static str>> = Default::default();
+    }
+    let s = s.to_lowercase();
+    NAMES.with_borrow_mut(|n| match n.get(s.as_str()) {
+        Some(x) => *x,
+        None => {
+            let x: &'static str = Box::leak(s.into_boxed_str());
+            n.insert(x);
+            x
+        }
+    })
+}
+
+type Matrix = [f64; 9];
+
+/// How far a flash grenade goes.
+const THROW_RANGE: f32 = 900.0;
+
+/// A script array of nine numbers.
+fn matrix_of(v: &Value) -> Option<Matrix> {
+    let Value::Array(a) = v else { return None };
+    let a = a.borrow();
+    (a.len() >= 9).then(|| std::array::from_fn(|i| a[i].as_float()))
+}
+
+fn set_matrix(v: &Value, m: Matrix) {
+    if let Value::Array(a) = v {
+        for (x, n) in a.borrow_mut().iter_mut().zip(m) {
+            *x = Value::Float(n);
+        }
+    }
+}
+
+fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|i| (0..3).map(|k| a[i / 3 * 3 + k] * b[k * 3 + i % 3]).sum())
+}
+
+/// Rotation around x, then y, then z (radians).
+fn euler_matrix(x: f64, y: f64, z: f64) -> Matrix {
+    let (sx, cx) = x.sin_cos();
+    let (sy, cy) = y.sin_cos();
+    let (sz, cz) = z.sin_cos();
+    let rx = [1.0, 0.0, 0.0, 0.0, cx, -sx, 0.0, sx, cx];
+    let ry = [cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy];
+    let rz = [cz, -sz, 0.0, sz, cz, 0.0, 0.0, 0.0, 1.0];
+    multiply(&rz, &multiply(&ry, &rx))
 }
 
 /// `System::Print("%s %d", …)` formatting.

@@ -61,6 +61,8 @@ pub struct Person {
     pub patient: bool,
     /// Hidden by a script (a mod's stretcher shows the patient itself).
     pub hidden: bool,
+    /// Taking aim with a rifle.
+    pub aiming: bool,
     /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 animal.
     pub role: i32,
     /// The officer who leads this person along.
@@ -90,6 +92,9 @@ pub struct Person {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptState {
     pub user_data: i64,
+    /// Flags set with `SetFlag`, on top of the prototype's.
+    pub flags: Vec<i64>,
+    pub behaviour: i64,
     /// Child objects switched on or off (`SetChildEnabled`), lower case.
     pub children: std::collections::HashMap<String, bool>,
 }
@@ -195,6 +200,7 @@ impl Person {
             carried_by: None,
             patient: false,
             hidden: false,
+            aiming: false,
             role,
             arrested_by: None,
             hose: None,

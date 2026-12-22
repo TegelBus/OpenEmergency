@@ -10,6 +10,8 @@ use crate::{Host, ScriptError, Value};
 /// A parsed script file with its globals.
 pub struct Program {
     pub name: String,
+    /// Engine functions it calls anywhere.
+    pub engine_calls: std::collections::BTreeSet<crate::EngineCall>,
     functions: HashMap<String, Rc<Func>>,
     objects: HashMap<String, Rc<ObjectDef>>,
     object_order: Vec<String>,
@@ -46,6 +48,17 @@ const STEP_LIMIT: u64 = 2_000_000;
 
 struct Frame {
     scopes: Vec<HashMap<String, Value>>,
+    /// Variables of blocks already left: the game's interpreter still knows
+    /// them until the function ends, and scripts rely on it.
+    left: HashMap<String, Value>,
+}
+
+impl Frame {
+    fn leave_block(&mut self) {
+        if let Some(b) = self.scopes.pop() {
+            self.left.extend(b);
+        }
+    }
 }
 
 struct Ctx<'a, H: Host + ?Sized> {
@@ -65,6 +78,7 @@ impl Program {
         let items = crate::parser::Parser::new(toks).parse_file()?;
         let mut p = Program {
             name: name.to_string(),
+            engine_calls: crate::calls::collect(&items),
             functions: HashMap::new(),
             objects: HashMap::new(),
             object_order: Vec::new(),
@@ -120,6 +134,7 @@ impl Program {
         };
         let mut frame = Frame {
             scopes: vec![HashMap::new()],
+            left: HashMap::new(),
         };
         let mut next = 0i64;
         for (name, value) in &self.enums {
@@ -164,6 +179,7 @@ impl Program {
             };
             let mut frame = Frame {
                 scopes: vec![HashMap::new()],
+                left: HashMap::new(),
             };
             for f in &def.fields {
                 let v = ctx.init_decl(&mut frame, f)?;
@@ -322,6 +338,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     Some(e) => {
                         let mut tmp = Frame {
                             scopes: vec![HashMap::new()],
+                            left: HashMap::new(),
                         };
                         self.eval(&mut tmp, e)?
                     }
@@ -332,6 +349,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
         }
         let mut frame = Frame {
             scopes: vec![scope],
+            left: HashMap::new(),
         };
         for s in &f.body {
             match self.exec(&mut frame, s)? {
@@ -470,7 +488,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                         break;
                     }
                 }
-                frame.scopes.pop();
+                frame.leave_block();
                 Ok(flow)
             }
             Stmt::If(c, a, b) => {
@@ -530,7 +548,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     }
                     self.step()?;
                 }
-                frame.scopes.pop();
+                frame.leave_block();
                 Ok(result)
             }
             Stmt::Switch(v, cases) => {
@@ -564,7 +582,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                         }
                     }
                 }
-                frame.scopes.pop();
+                frame.leave_block();
                 Ok(result)
             }
             Stmt::Return(e) => {
@@ -582,7 +600,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
     fn scoped(&mut self, frame: &mut Frame, s: &Stmt) -> Result<Flow, ScriptError> {
         frame.scopes.push(HashMap::new());
         let r = self.exec(frame, s);
-        frame.scopes.pop();
+        frame.leave_block();
         r
     }
 
@@ -600,10 +618,37 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
         if let Some(v) = self.prog.globals.borrow().get(name) {
             return Ok(v.clone());
         }
+        if let Some(v) = frame.left.get(name) {
+            return Ok(v.clone());
+        }
         if let Some(v) = self.host.constant(name) {
             return Ok(v);
         }
         rt(format!("unknown name {name}"))
+    }
+
+    /// The engine gives results through by-reference arguments
+    /// (`GetRotation(r[0], …)`): put what it changed back.
+    fn store_changed(
+        &mut self,
+        frame: &mut Frame,
+        args: &[Expr],
+        before: &[Value],
+        after: Vec<Value>,
+    ) {
+        for ((expr, old), new) in args.iter().zip(before).zip(after) {
+            let same = match (old, &new) {
+                (Value::Int(a), Value::Int(b)) => a == b,
+                (Value::Float(a), Value::Float(b)) => a == b,
+                (Value::Vec3(a), Value::Vec3(b)) => a == b,
+                // everything else is shared or never changed by the engine
+                (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+            };
+            if !same {
+                // a literal can't take the result: nothing lost
+                let _ = self.store(frame, expr, new);
+            }
+        }
     }
 
     fn store(&mut self, frame: &mut Frame, target: &Expr, value: Value) -> Result<(), ScriptError> {
@@ -622,7 +667,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     }
                 }
                 let mut g = self.prog.globals.borrow_mut();
-                if let Some(v) = g.get_mut(name) {
+                if let Some(v) = g.get_mut(name).or_else(|| frame.left.get_mut(name)) {
                     *v = coerce_like(v, value);
                     return Ok(());
                 }
@@ -889,15 +934,23 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     // constructing a script object as a value is not supported
                     return Ok(Value::Null);
                 }
-                self.host
+                let before = argv.clone();
+                let r = self
+                    .host
                     .call_static("", name, &mut argv)
-                    .map_err(ScriptError::Runtime)
+                    .map_err(ScriptError::Runtime)?;
+                self.store_changed(frame, args, &before, argv);
+                Ok(r)
             }
             Expr::Scoped(scope, name) => {
                 let mut argv = self.eval_args(frame, args)?;
-                self.host
+                let before = argv.clone();
+                let r = self
+                    .host
                     .call_static(scope, name, &mut argv)
-                    .map_err(ScriptError::Runtime)
+                    .map_err(ScriptError::Runtime)?;
+                self.store_changed(frame, args, &before, argv);
+                Ok(r)
             }
             Expr::Member(obj, name) => {
                 let target = self.eval(frame, obj)?;
@@ -911,7 +964,9 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     Value::Vec3(v) => {
                         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                         match name.as_str() {
-                            "Length" | "length" => return Ok(Value::Float(len)),
+                            "Length" | "length" | "GetLen" | "GetLength" => {
+                                return Ok(Value::Float(len))
+                            }
                             "Normalize" | "normalize" => {
                                 let n = if len > 0.0 {
                                     [v[0] / len, v[1] / len, v[2] / len]
@@ -929,9 +984,13 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     }
                     _ => {}
                 }
-                self.host
+                let before = argv.clone();
+                let r = self
+                    .host
                     .call_method(&target, name, &mut argv)
-                    .map_err(ScriptError::Runtime)
+                    .map_err(ScriptError::Runtime)?;
+                self.store_changed(frame, args, &before, argv);
+                Ok(r)
             }
             other => {
                 let _ = other;

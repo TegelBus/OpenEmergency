@@ -715,7 +715,8 @@ impl App {
                 gone.push(v.id);
             }
         }
-        self.vehicles.retain(|v| !gone.contains(&v.id));
+        self.vehicles
+            .retain(|v| !gone.contains(&v.id) || v.loaded_on.is_some());
         // nobody stays trapped in a car that is not there any more
         for p in &mut self.persons {
             if let Some(car) = p.trapped_in {
@@ -926,9 +927,12 @@ impl App {
             return;
         };
         for v in &mut self.vehicles {
-            if v.waiting < 3.0 || !v.is_moving() || barrier_gap(v, &self.dummies).is_none() {
+            let told = std::mem::take(&mut v.turn_round) && v.speed < 40.0;
+            let blocked = v.waiting >= 3.0 && barrier_gap(v, &self.dummies).is_some();
+            if !v.is_moving() || !(told || blocked) {
                 continue;
             }
+            v.held_up = 0.0;
             let mut back: Vec<V2> = v.path[..v.next].iter().rev().copied().collect();
             if back.is_empty() {
                 v.stop();
@@ -1320,6 +1324,110 @@ impl App {
                 let ok = self.run_command("PickUp", id.map(|i| i as i64), Vec3::ZERO);
                 step(self, 15.0);
                 println!("PickUp -> {ok}, road blocks: {}", up(self));
+            }
+            "tactics" => {
+                for p in self.persons.iter_mut().filter(|p| crew.contains(&p.id)) {
+                    for c in [
+                        "DrawWeapon",
+                        "HolsterWeapon",
+                        "Shoot",
+                        "SendPeople",
+                        "HaltVehicle",
+                    ] {
+                        p.commands.push(c.into());
+                    }
+                }
+                let near = crew
+                    .first()
+                    .and_then(|c| self.persons.iter().find(|p| p.id == *c))
+                    .map_or(at, |p| p.position);
+                let civilian = |app: &mut App| {
+                    app.walkable_near(near, 200.0)
+                        .and_then(|p| app.new_civilian(p))
+                };
+                let (Some(bad), Some(passer)) = (civilian(self), civilian(self)) else {
+                    println!("nobody around");
+                    return;
+                };
+                self.person_mut(bad).expect("just made").role = 3;
+                self.selected_persons.truncate(1);
+                let me = self.selected_persons[0];
+                let place = |app: &App, id: u32| {
+                    app.persons
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.position)
+                        .unwrap_or_default()
+                };
+                let before = place(self, passer);
+                let away = self.walkable_near(place(self, me), 600.0).unwrap_or(at);
+                let ok = self.run_command("SendPeople", Some(-1), flat(away));
+                step(self, 6.0);
+                let moved = place(self, passer).distance(before);
+                println!("SendPeople -> {ok}, walked {moved:.0}");
+                let ok = self.run_command("DrawWeapon", Some(me as i64), Vec3::ZERO);
+                step(self, 2.0);
+                let e = self.person_mut(me).map(|p| p.equipment);
+                println!("DrawWeapon -> {ok}, equipment {e:?}");
+                let ok = self.run_command("Shoot", Some(bad as i64), Vec3::ZERO);
+                for _ in 0..4 {
+                    let a = self
+                        .person_mut(me)
+                        .map(|p| p.actions.current_name().to_string());
+                    println!(
+                        "  {a:?} {:.0} away",
+                        place(self, bad).distance(place(self, me))
+                    );
+                    step(self, 2.0);
+                }
+                let down = self.person_mut(bad).map(|p| p.is_down());
+                println!("Shoot -> {ok}, down {down:?}");
+                let ok = self.run_command("HolsterWeapon", Some(me as i64), Vec3::ZERO);
+                step(self, 2.0);
+                let e = self.person_mut(me).map(|p| p.equipment);
+                println!("HolsterWeapon -> {ok}, equipment {e:?}");
+
+                // the first vehicle tows the last, then becomes a helicopter
+                let other = self
+                    .vehicles
+                    .iter()
+                    .filter(|v| v.selectable && v.id != vid)
+                    .min_by(|a, b| a.position.distance(at).total_cmp(&b.position.distance(at)))
+                    .map(|v| v.id);
+                let find = |app: &App, id: u32| {
+                    app.vehicles
+                        .iter()
+                        .find(|v| v.id == id)
+                        .map(|v| (v.position.round(), v.altitude, v.loaded_on, v.is_moving()))
+                };
+                let Some(other) = other else { return };
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == other) {
+                    v.wreck = true;
+                }
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                    v.commands.extend(["Loadup".into(), "UnloadVehicle".into()]);
+                    v.commands.extend(["FlyTo".into(), "FlyToLanding".into()]);
+                }
+                self.selected = Some(vid);
+                self.selected_persons.clear();
+                let ok = self.run_command("Loadup", Some(other as i64), Vec3::ZERO);
+                step(self, 40.0);
+                println!("Loadup -> {ok}: {:?}", find(self, other));
+                let ok = self.run_command("UnloadVehicle", Some(vid as i64), Vec3::ZERO);
+                step(self, 5.0);
+                println!("UnloadVehicle -> {ok}: {:?}", find(self, other));
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                    v.flies = true;
+                }
+                let to = at + V2::new(2500.0, 1500.0);
+                let ok = self.run_command("FlyTo", Some(-1), flat(to));
+                step(self, 3.0);
+                println!("FlyTo -> {ok}: {:?}", find(self, vid));
+                step(self, 20.0);
+                println!("there: {:?}, wanted {to}", find(self, vid));
+                let ok = self.run_command("FlyToLanding", Some(-1), flat(at));
+                step(self, 25.0);
+                println!("FlyToLanding -> {ok}: {:?}, wanted {at}", find(self, vid));
             }
             "repair" => {
                 if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {

@@ -1,0 +1,384 @@
+//! Orders beyond the everyday ones: weapons, crowds and traffic, towing,
+//! helicopters, and what scripts report as events. (Part of `App`.)
+
+use super::*;
+use glam::Mat4;
+
+/// How high helicopters fly.
+const FLIGHT_HEIGHT: f32 = 700.0;
+const CLIMB: f32 = 260.0;
+/// Range of the officers' weapons.
+const SHOT_RANGE: f32 = 1600.0;
+
+/// An event a script announced (`Game::ShowEvent`).
+pub struct ScriptEvent {
+    pub id: i64,
+    pub text: String,
+}
+
+impl App {
+    /// Flying vehicles: climb, go straight there, land when told to.
+    pub(super) fn fly(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        for i in 0..self.vehicles.len() {
+            if !self.vehicles[i].flies {
+                continue;
+            }
+            // following somebody
+            if let Some(t) = self.vehicles[i].follow {
+                let at = self
+                    .persons
+                    .iter()
+                    .find(|p| p.id == t && p.in_vehicle.is_none())
+                    .map(|p| p.position)
+                    .or_else(|| self.vehicles.iter().find(|v| v.id == t).map(|v| v.position));
+                match at {
+                    Some(at) => self.vehicles[i].flight = Some((at, false)),
+                    None => self.vehicles[i].follow = None,
+                }
+            }
+            let v = &mut self.vehicles[i];
+            if let Some((to, land)) = v.flight {
+                let d = to - v.position;
+                let dist = d.length();
+                let high = v.altitude > FLIGHT_HEIGHT * 0.6;
+                if dist > 60.0 {
+                    v.altitude = (v.altitude + CLIMB * dt).min(FLIGHT_HEIGHT);
+                    if high {
+                        let turn = wrap(d.y.atan2(d.x) - v.heading);
+                        v.heading += turn.clamp(-1.4 * dt, 1.4 * dt);
+                        let want = (v.max_speed * 1.6)
+                            .min(dist * 0.9 + 40.0)
+                            .min(v.max_speed * 1.6 * (1.2 - turn.abs()).max(0.1));
+                        v.speed += (want - v.speed).clamp(-500.0 * dt, 350.0 * dt);
+                        // sideways drift is fine for a helicopter
+                        v.position += d / dist * v.speed.min(dist / dt.max(1e-3)) * dt;
+                    }
+                } else {
+                    v.speed = 0.0;
+                    if land && !v.leaving {
+                        v.altitude = (v.altitude - CLIMB * dt).max(0.0);
+                    }
+                    if !land || v.altitude <= 0.0 || v.leaving {
+                        v.flight = None;
+                    }
+                }
+            }
+            v.update_transform(&world.map);
+        }
+    }
+
+    /// Vehicles and wrecks on a tow truck ride along.
+    pub(super) fn carry_loads(&mut self) {
+        for i in 0..self.vehicles.len() {
+            let Some(c) = self.vehicles[i].loaded_on else {
+                continue;
+            };
+            let Some(t) = self.vehicles.iter().find(|v| v.id == c) else {
+                self.vehicles[i].loaded_on = None;
+                continue;
+            };
+            let bed = Vec3::new(-t.asset.size.x * 0.12, 0.0, t.asset.size.z * 0.45);
+            let (at, heading) = (t.transform * Mat4::from_translation(bed), t.heading);
+            let v = &mut self.vehicles[i];
+            v.transform = at;
+            v.position = at.w_axis.truncate().truncate();
+            v.heading = heading;
+            v.waiting = 0.0;
+        }
+    }
+
+    /// Take `target` on the back of vehicle `vi`; false when done.
+    pub(super) fn load_up(&mut self, vi: usize, target: u32) -> bool {
+        if self.vehicles[vi].actions.elapsed < 3.0 {
+            return true;
+        }
+        let (id, at, reach) = {
+            let v = &self.vehicles[vi];
+            (v.id, v.position, v.half_length() + 700.0)
+        };
+        let busy = self.vehicles.iter().any(|v| v.loaded_on == Some(id));
+        if let Some(t) = self
+            .vehicles
+            .iter_mut()
+            .find(|t| t.id == target && t.id != id)
+        {
+            if !busy && t.position.distance(at) < reach + t.half_length() {
+                t.stop();
+                t.loaded_on = Some(id);
+            }
+        }
+        false
+    }
+
+    /// Put the load down at `at`, or behind the truck.
+    pub(super) fn unload_load(&mut self, vi: usize, at: Option<V2>) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let v = &self.vehicles[vi];
+        let (id, heading) = (v.id, v.heading);
+        let behind = v.position - V2::from_angle(heading) * (v.asset.size.x + 120.0);
+        let spot = at
+            .filter(|p| p.distance(v.position) < 1500.0)
+            .unwrap_or(behind);
+        for t in self.vehicles.iter_mut().filter(|t| t.loaded_on == Some(id)) {
+            t.loaded_on = None;
+            t.position = spot;
+            t.update_transform(&world.map);
+        }
+    }
+
+    /// An officer shoots at `target`; false when it is over.
+    pub(super) fn shoot(&mut self, pi: usize, target: u32) -> bool {
+        let me = self.persons[pi].position;
+        let at = self
+            .persons
+            .iter()
+            .find(|p| p.id == target && p.on_foot() && !p.is_down())
+            .map(|p| p.position)
+            .or_else(|| {
+                let v = self.vehicles.iter().find(|v| v.id == target)?;
+                (!v.wreck).then_some(v.position)
+            });
+        let p = &mut self.persons[pi];
+        let Some(at) = at.filter(|a| a.distance(me) < SHOT_RANGE) else {
+            p.busy_anim = None;
+            return false;
+        };
+        p.heading = (at - me).y.atan2((at - me).x);
+        p.busy_anim = Some("shoot");
+        if p.actions.elapsed < 1.0 {
+            return true;
+        }
+        p.busy_anim = None;
+        if let Some(t) = self.persons.iter_mut().find(|p| p.id == target) {
+            t.stop();
+            t.ambient = false;
+            // stopped, and in need of a doctor
+            t.health.injure(600.0);
+        } else if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == target) {
+            // flat tyres
+            v.stop();
+            v.wreck = true;
+            v.energy = v.energy.min(units::MAX_ENERGY * 0.4);
+        }
+        false
+    }
+
+    /// Wet something near a fire; false when it is wet through.
+    pub(super) fn cool(&mut self, pi: usize, target: i64, dt: f32) -> bool {
+        let p = &self.persons[pi];
+        let (pid, me) = (p.id, p.position);
+        let hands = p
+            .transform
+            .transform_point3(Vec3::new(30.0, 0.0, p.asset.height * 0.55));
+        let near = self
+            .fires
+            .object(target)
+            .filter(|o| o.center.truncate().distance(me) < o.radius + 900.0)
+            .map(|o| o.center);
+        let going = !self.persons[pi].is_moving() && near.is_some();
+        let going = going && self.fires.cool(target, 20.0, dt);
+        let Some(to) = near.filter(|_| going) else {
+            self.persons[pi].busy_anim = None;
+            self.fires.stop_spray(pid);
+            return false;
+        };
+        let p = &mut self.persons[pi];
+        p.heading = (to - hands).y.atan2((to - hands).x);
+        p.busy_anim = Some("usehose");
+        if let Some(vfs) = self.vfs.clone() {
+            self.fires.spray(&vfs, pid, hands, to, "waterjet01");
+        }
+        true
+    }
+
+    /// A flash grenade: everybody near it is stunned for a while.
+    pub(super) fn throw_flash(&mut self, pi: usize, at: V2) -> bool {
+        let p = &mut self.persons[pi];
+        p.busy_anim = Some("throw");
+        if p.actions.elapsed < 1.0 {
+            return true;
+        }
+        p.busy_anim = None;
+        p.equipment = 0;
+        if let (Some(world), Some(vfs)) = (self.world.clone(), self.vfs.clone()) {
+            let z = world.map.height_at(at.x, at.y);
+            self.fires
+                .effect(&vfs, "explosioncar01", Vec3::new(at.x, at.y, z + 20.0));
+        }
+        for p in &mut self.persons {
+            if p.role != 2 && p.on_foot() && p.position.distance(at) < 350.0 {
+                p.stop();
+                p.held = 12.0;
+                p.pause = 12.0;
+            }
+        }
+        false
+    }
+
+    /// Talking takes time; then the other one gives up or calms down.
+    pub(super) fn negotiate(&mut self, pi: usize, target: u32) -> bool {
+        let me = self.persons[pi].position;
+        let done = self.persons[pi].actions.elapsed > 6.0;
+        let Some(t) = self
+            .persons
+            .iter_mut()
+            .find(|p| p.id == target && p.on_foot() && !p.is_down())
+            .filter(|t| t.position.distance(me) < 1500.0)
+        else {
+            self.persons[pi].busy_anim = None;
+            return false;
+        };
+        let at = t.position;
+        t.stop();
+        t.held = if done { 60.0 } else { 1.0 };
+        t.pause = t.held;
+        if done {
+            t.script.behaviour = 0;
+        }
+        let p = &mut self.persons[pi];
+        p.heading = (at - me).y.atan2((at - me).x);
+        p.busy_anim = (!done).then_some("talk");
+        !done
+    }
+
+    /// Water cannons fight what burns around them by themselves.
+    pub(super) fn water_cannons(&mut self, dt: f32) {
+        for i in 0..self.vehicles.len() {
+            let v = &self.vehicles[i];
+            if !v.cannon || v.is_moving() {
+                continue;
+            }
+            let id = v.id;
+            let from = v.transform.transform_point3(Vec3::new(0.0, 0.0, 260.0));
+            let burning = self
+                .fires
+                .objects
+                .iter()
+                .map(|o| (o.id() as i64, o.center.distance(from) - o.radius))
+                .filter(|o| o.1 < script_host::CANNON_RANGE && self.fires.is_burning(o.0))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let hit = burning.is_some_and(|(t, _)| {
+                self.fires
+                    .extinguish(t, from, script_host::CANNON_RANGE, 40.0, dt)
+            });
+            let to = burning.and_then(|(t, _)| self.fires.nearest_fire(t, from));
+            match (self.vfs.clone(), to) {
+                (Some(vfs), Some(to)) if hit => self.fires.spray(&vfs, id, from, to, "waterjet01"),
+                _ => self.fires.stop_spray(id),
+            }
+        }
+    }
+
+    /// Send passers-by around the officer away to `to`.
+    pub(super) fn send_people(&mut self, pi: usize, radius: f32, to: V2) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let me = self.persons[pi].position;
+        let mut n = 0;
+        for p in &mut self.persons {
+            if p.role != 1 || !p.on_foot() || p.is_down() || p.arrested_by.is_some() {
+                continue;
+            }
+            if p.selectable || p.position.distance(me) > radius {
+                continue;
+            }
+            // not all on the same spot
+            let a = n as f32 * 2.4;
+            let spot = to + V2::from_angle(a) * (40.0 + 18.0 * n as f32);
+            p.on_route = false;
+            p.walk_to(&world.nav_person, spot);
+            p.running = false;
+            p.pause = 25.0;
+            n += 1;
+        }
+    }
+
+    /// Traffic near the officer turns around, for as long as the order lasts.
+    pub(super) fn redirect(&mut self, pi: usize) -> bool {
+        let me = self.persons[pi].position;
+        for v in &mut self.vehicles {
+            let to = me - v.position;
+            let coming = to.dot(V2::from_angle(v.heading)) > 0.0;
+            if v.ambient && coming && to.length() < 450.0 {
+                v.held_up = 0.5;
+                v.turn_round = true;
+            }
+        }
+        true
+    }
+
+    /// Cars stop for the officer.
+    pub(super) fn halt_vehicles(&mut self, pi: usize, radius: f32) -> bool {
+        let me = self.persons[pi].position;
+        for v in &mut self.vehicles {
+            if v.ambient && v.position.distance(me) < radius + v.half_length() {
+                v.held_up = 0.5;
+            }
+        }
+        true
+    }
+
+    pub(super) fn show_event(&mut self, id: i64, text: String, at: V2) {
+        self.toast(text.clone());
+        self.incident_marker = Some((at, self.sim_time));
+        self.script_events.push(ScriptEvent { id, text });
+    }
+
+    pub(super) fn finish_event(&mut self, id: i64, good: bool, points: i64) {
+        let Some(i) = self.script_events.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let e = self.script_events.remove(i);
+        if good {
+            self.street.score += points;
+        }
+        self.toast(format!(
+            "{}: {}",
+            e.text,
+            if good { "solved" } else { "failed" }
+        ));
+    }
+
+    /// The mission's goals, top left.
+    pub(super) fn objectives_list(&self, ui: &egui::Ui, rect: Rect) {
+        let shown: Vec<_> = self.objectives.iter().filter(|o| !o.0.is_empty()).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let painter = ui.painter();
+        let mut y = rect.top() + 56.0;
+        for (text, done) in shown {
+            let color = if *done {
+                Color32::from_rgb(120, 220, 130)
+            } else {
+                Color32::WHITE
+            };
+            let mark = if *done { "[x]" } else { "[ ]" };
+            let galley = painter.layout(
+                format!("{mark} {text}"),
+                FontId::proportional(14.0),
+                color,
+                360.0,
+            );
+            let size = galley.size();
+            let r = Rect::from_min_size(
+                egui::pos2(rect.left() + 14.0, y),
+                size + Vec2::new(16.0, 8.0),
+            );
+            painter.rect_filled(r, 5.0, PANEL);
+            painter.galley(r.min + Vec2::new(8.0, 4.0), galley, color);
+            y += r.height() + 4.0;
+        }
+    }
+}
+
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (a + PI).rem_euclid(TAU) - PI
+}
