@@ -66,7 +66,9 @@ extinguishers, with the game's own flame and smoke effects.
 | Named map objects can have commands, flags and action lists, as mods use them | ✅ |
 | Script audit for any mod: `OpenEmergency --mod NAME --play freeplay --spawn RTW --sim 5 --scenario audit` lists what the engine still misses | ✅ |
 | Save and load: pause menu, Load game, F5 / F9 (units keep driving; other running orders have to be given again) | ✅ |
-| Turntable ladder, entering houses, boats and divers, bridges | ⏳ |
+| Turntable ladder: get into the basket, up, turn, fight fires from above, down | ✅ (rescuing from windows ⏳) |
+| Superstructures (ladders, cranes, water cannons) are drawn; people hold their equipment | ✅ |
+| Entering houses, boats and divers, bridges | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Campaign missions | ⏳ |

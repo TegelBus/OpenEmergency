@@ -74,6 +74,9 @@ struct SavedVehicle {
     loaded_on: Option<u32>,
     installed: bool,
     cannon: bool,
+    /// Turned, raised and out, when the ladder is up.
+    #[serde(default)]
+    ladder: Option<[f32; 3]>,
     commands: Vec<String>,
     state: SavedState,
 }
@@ -103,6 +106,8 @@ struct SavedPerson {
     carried_by: Option<u32>,
     patient: bool,
     hidden: bool,
+    #[serde(default)]
+    basket: Option<u32>,
     role: i32,
     arrested_by: Option<u32>,
     hose: Option<u32>,
@@ -203,6 +208,11 @@ impl App {
             loaded_on: v.loaded_on,
             installed: v.installed,
             cannon: v.cannon,
+            ladder: v
+                .ladder
+                .as_ref()
+                .filter(|l| l.goal.is_some())
+                .map(|l| [l.now.yaw, l.now.pitch, l.now.out]),
             commands: v.commands.clone(),
             state: self.save_state(&v.script),
         });
@@ -234,6 +244,7 @@ impl App {
             carried_by: p.carried_by,
             patient: p.patient,
             hidden: p.hidden,
+            basket: p.basket,
             role: p.role,
             arrested_by: p.arrested_by,
             hose: p.hose,
@@ -405,6 +416,10 @@ impl App {
             v.loaded_on = s.loaded_on;
             v.installed = s.installed;
             v.cannon = s.cannon;
+            if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
+                l.now = crate::ladder::Reach { yaw, pitch, out };
+                l.goal = Some(l.now);
+            }
             v.commands = s.commands;
             v.script = self.load_state(s.state);
             v.update_transform(&world.map);
@@ -433,6 +448,7 @@ impl App {
             p.carried_by = s.carried_by;
             p.patient = s.patient;
             p.hidden = s.hidden;
+            p.basket = s.basket;
             p.role = s.role;
             p.arrested_by = s.arrested_by;
             p.hose = s.hose;

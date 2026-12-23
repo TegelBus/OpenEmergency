@@ -61,6 +61,12 @@ pub struct Person {
     pub patient: bool,
     /// Hidden by a script (a mod's stretcher shows the patient itself).
     pub hidden: bool,
+    /// Standing in the basket of this ladder.
+    pub basket: Option<u32>,
+    /// Wants to get out of it, and go there.
+    pub basket_exit: Option<Vec2>,
+    /// What it holds: equipment number and model.
+    pub in_hand: (i64, Option<Arc<oe_assets::ModelAsset>>),
     /// Taking aim with a rifle.
     pub aiming: bool,
     /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 animal.
@@ -200,6 +206,9 @@ impl Person {
             carried_by: None,
             patient: false,
             hidden: false,
+            basket: None,
+            basket_exit: None,
+            in_hand: (0, None),
             aiming: false,
             role,
             arrested_by: None,
@@ -350,6 +359,12 @@ impl Person {
             surfaces: self.asset.skin(&pose),
             transform: self.transform,
         });
+        if let (Some(tool), Some(hand)) = (&self.in_hand.1, self.asset.hand(&pose)) {
+            scene.dynamic.push(crate::world_renderer::DynamicModel {
+                model: tool.clone(),
+                transform: self.transform * hand,
+            });
+        }
         if self.health.injured && !self.health.dead() && self.carried_by.is_none() {
             // red while in danger, green once stable
             let k = self.health.life / MAX_LIFE;

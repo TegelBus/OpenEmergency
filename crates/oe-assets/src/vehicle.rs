@@ -14,8 +14,12 @@ use crate::{decode_texture, load_model, ModelAsset, Texture, TextureCache};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PartKind {
     Body,
-    Wheel { steering: bool },
+    Wheel {
+        steering: bool,
+    },
     Door,
+    /// Moving equipment on top: ladder, crane, water cannon.
+    Super,
     Child,
 }
 
@@ -25,6 +29,7 @@ pub struct VehiclePart {
     /// Part-to-vehicle transform.
     pub local: Mat4,
     pub kind: PartKind,
+    pub name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +73,7 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn add(&mut self, proto_path: &str, transform: Mat4, kind: PartKind, depth: usize) {
+    fn add(&mut self, proto_path: &str, transform: Mat4, kind: PartKind, name: &str, depth: usize) {
         if depth > 4 {
             return;
         }
@@ -87,6 +92,7 @@ impl Builder<'_> {
                         model: Arc::new(model),
                         local: transform,
                         kind,
+                        name: name.to_string(),
                     });
                 }
             }
@@ -98,14 +104,22 @@ impl Builder<'_> {
         for part in proto.parts() {
             let local = Mat4::from_translation(Vec3::from(part.position))
                 * Mat4::from_mat3(rotation_from_rows(&part.rotation).transpose());
+            let above_kind = kind;
             let kind = match part.group.as_str() {
                 "Wheels" => PartKind::Wheel {
                     steering: part.steering,
                 },
                 "Doors" => PartKind::Door,
+                "Superstructures" => PartKind::Super,
                 _ => PartKind::Child,
             };
-            self.add(&part.prototype, transform * local, kind, depth + 1);
+            // what hangs on moving equipment moves along
+            let (kind, name) = if above_kind == PartKind::Super {
+                (PartKind::Super, name.to_string())
+            } else {
+                (kind, part.name.clone())
+            };
+            self.add(&part.prototype, transform * local, kind, &name, depth + 1);
         }
     }
 }
@@ -131,7 +145,7 @@ pub fn load_vehicle(
         parts: Vec::new(),
         lights: Vec::new(),
     };
-    b.add(prototype, Mat4::IDENTITY, PartKind::Body, 0);
+    b.add(prototype, Mat4::IDENTITY, PartKind::Body, "", 0);
     if b.parts.is_empty() {
         return Err(format!("{prototype}: no visible model"));
     }

@@ -265,6 +265,17 @@ impl PersonAsset {
         Pose { bones: world }
     }
 
+    /// The right hand in `pose`, turned the way things to carry are modelled:
+    /// x forward and z up when the arm hangs down.
+    pub fn hand(&self, pose: &Pose) -> Option<Mat4> {
+        let i = self
+            .bones
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case("hand_r"))?;
+        let turn = Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        pose.bones.get(i).map(|b| *b * turn)
+    }
+
     /// Vertices of every surface in `pose` (same layout as the model).
     pub fn skin(&self, pose: &Pose) -> Vec<Vec<[f32; 8]>> {
         // skin each model vertex once, then copy into the surfaces

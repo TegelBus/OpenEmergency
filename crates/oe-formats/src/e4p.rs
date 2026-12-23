@@ -83,6 +83,8 @@ impl Node {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
     pub group: String,
+    /// Name the engine knows it by ("cannon", "l1", …); often empty.
+    pub name: String,
     pub prototype: String,
     pub position: [f32; 3],
     /// Row-major 3x3 rotation as written in the file.
@@ -223,7 +225,7 @@ impl Prototype {
     /// Wheels, doors and other attached children.
     pub fn parts(&self) -> Vec<Part> {
         let mut out = Vec::new();
-        for group in ["Children", "Wheels", "Doors"] {
+        for group in ["Children", "Wheels", "Doors", "Superstructures"] {
             let Some(g) = self.root.child(group) else {
                 continue;
             };
@@ -252,6 +254,7 @@ impl Prototype {
                 out.push(Part {
                     steering,
                     group: group.to_string(),
+                    name: c.attr_str("Name").unwrap_or_default().trim().to_lowercase(),
                     prototype: file.to_string(),
                     position: [
                         c.attr_f32("PosX").unwrap_or(0.0),

@@ -93,6 +93,7 @@ pub struct Vehicle {
     pub installed: bool,
     /// The water cannon is on.
     pub cannon: bool,
+    pub ladder: Option<crate::ladder::Ladder>,
     /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
     pub energy: f32,
     /// Driving around this parked vehicle, for so many more seconds.
@@ -146,6 +147,7 @@ impl Vehicle {
             .filter(|r| *r > 2.0)
             .unwrap_or(15.0);
         let commands = asset.commands.clone();
+        let ladder = crate::ladder::Ladder::of(&asset);
         let mut v = Vehicle {
             id,
             name: unit.to_string(),
@@ -179,6 +181,7 @@ impl Vehicle {
             loaded_on: None,
             installed: false,
             cannon: false,
+            ladder,
             energy: MAX_ENERGY,
             passing: None,
             actions: Default::default(),
@@ -331,6 +334,10 @@ impl Vehicle {
                         * Mat4::from_rotation_y(self.wheel_spin)
                         * rot
                 }
+                PartKind::Super => match &self.ladder {
+                    Some(l) => l.place(&part.name) * part.local,
+                    None => part.local,
+                },
                 _ => part.local,
             };
             scene.dynamic.push(DynamicModel {

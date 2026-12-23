@@ -24,6 +24,8 @@ const SCRIPT_SPEED: f32 = 88.0;
 
 /// How far a vehicle's water cannon reaches.
 pub const CANNON_RANGE: f32 = 1500.0;
+/// The cannon on a ladder reaches further, from up there.
+pub const LADDER_CANNON_RANGE: f32 = 2600.0;
 
 /// Bits of a vehicle prototype's `Flags`. Extinguisher and hose follow from
 /// comparing the game's vehicles; the order of axe, shears, chainsaw and
@@ -308,7 +310,9 @@ impl CommandDef {
         }
         if let Some(mask) = self.setting_int("SetPossibleEquipment") {
             let is_person = w.actor_type(caller) == w.consts.get("ACTOR_PERSON").unwrap_or(-1);
-            if mask != 0 && is_person && w.equipment_of(caller) & mask == 0 {
+            // up on the ladder there is the cannon
+            let cannon = matches!(w.find(caller), Ent::Person(i) if w.persons[i].basket.is_some());
+            if mask != 0 && is_person && !cannon && w.equipment_of(caller) & mask == 0 {
                 return false;
             }
         }
@@ -762,6 +766,12 @@ impl ScriptWorld<'_> {
                     .iter()
                     .any(|v| !v.ambient && !v.wreck && v.energy < crate::units::MAX_ENERGY),
             ),
+            (
+                "CPE_FREE_DLK",
+                self.vehicles
+                    .iter()
+                    .any(|v| v.ladder.is_some() && self.basket_of(v.id).is_none()),
+            ),
             ("CPE_DROWNING_PERSONS", false),
             ("CPE_WOUNDED_SQUAD", false),
         ] {
@@ -772,6 +782,20 @@ impl ScriptWorld<'_> {
         }
         // the rest we can't judge yet: don't hide the command for it
         any || mask & !known != 0
+    }
+
+    /// Who stands in the basket of vehicle `id`.
+    fn basket_of(&self, id: u32) -> Option<u32> {
+        self.persons
+            .iter()
+            .find(|p| p.basket == Some(id))
+            .map(|p| p.id)
+    }
+
+    /// The ladder person `i` stands on.
+    fn ladder_under(&self, i: usize) -> Option<&crate::ladder::Ladder> {
+        let v = self.persons[i].basket?;
+        self.vehicles.iter().find(|x| x.id == v)?.ladder.as_ref()
     }
 
     /// Where hydrant `id` stands.
@@ -1361,6 +1385,14 @@ impl Host for ScriptWorld<'_> {
                 } else {
                     pos
                 };
+                let caller = args.first().map_or(-1, |v| v.handle_id());
+                let (installed, up) = match self.find(caller) {
+                    Ent::Vehicle(i) => {
+                        let v = &self.vehicles[i];
+                        (v.installed, v.ladder.as_ref().is_some_and(|l| l.is_up()))
+                    }
+                    _ => (false, false),
+                };
                 Value::new_struct(
                     "MoveResult",
                     vec![
@@ -1371,8 +1403,8 @@ impl Host for ScriptWorld<'_> {
                         ("Target", vec3_value(pos)),
                         ("Intermediate1", vec3_value(pos)),
                         ("Intermediate2", vec3_value(pos)),
-                        ("UnInstall", Value::Bool(false)),
-                        ("BasketDown", Value::Bool(false)),
+                        ("UnInstall", Value::Bool(installed)),
+                        ("BasketDown", Value::Bool(up)),
                         ("EnterHouse", Value::Int(0)),
                         ("LeaveHouse", Value::Int(0)),
                     ],
@@ -1445,7 +1477,8 @@ impl Host for ScriptWorld<'_> {
         let ent = self.find(id);
         // shared by every kind of object
         match name {
-            "IsValid" => return Ok(Value::Bool(!matches!(ent, Ent::None))),
+            // a click on the ground has no valid target; scripts check for that
+            "IsValid" => return Ok(Value::Bool(!matches!(ent, Ent::None | Ent::Floor))),
             "GetID" => return Ok(Value::Int(id)),
             "GetType" => return Ok(Value::Int(self.actor_type(id))),
             "GetObjectType" => {
@@ -1467,6 +1500,15 @@ impl Host for ScriptWorld<'_> {
                         .fires
                         .nearest_fire(id, from)
                         .or_else(|| self.position_of(id)),
+                    Ent::Vehicle(i)
+                        if args.get(1).map(|v| v.as_int()).is_some()
+                            && args.get(1).map(|v| v.as_int())
+                                == self.consts.get("TARGET_DLK_BASKET_BASE") =>
+                    {
+                        // the basket hangs over the front
+                        let v = &self.vehicles[i];
+                        Some(v.transform.transform_point3(basket_step(v)))
+                    }
                     Ent::Vehicle(i) => {
                         // the equipment comes out at the back
                         let v = &self.vehicles[i];
@@ -1742,6 +1784,27 @@ impl Host for ScriptWorld<'_> {
                 let on = matches!(ent, Ent::Vehicle(i) if self.vehicles[i].cannon);
                 return Ok(Value::Bool(on));
             }
+            "PushActionBasketUp" => return Ok(self.push(id, args, Action::BasketUp)),
+            "PushActionBasketDown" => {
+                let at = args.get(1).and_then(vec2).filter(|p| p.length() > 1.0);
+                return Ok(self.push(id, args, Action::BasketDown(at)));
+            }
+            "PushActionEnterBasket" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::EnterBasket(t)));
+            }
+            "PushActionTurnBase" if matches!(ent, Ent::Person(i) if self.persons[i].basket.is_some()) =>
+            {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                return Ok(self.push(id, args, Action::TurnBase(t)));
+            }
+            "PushActionCannonExtinguish" if matches!(ent, Ent::Person(i) if self.persons[i].basket.is_some()) =>
+            {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let e = args.get(2).map_or(25.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::CannonExtinguish(t, e)));
+            }
+            "PushActionStopUseCannon" => return Ok(self.push(id, args, Action::StopUseCannon)),
             "PushActionInstall" => return Ok(self.push(id, args, Action::Install(true))),
             "PushActionDeinstall" => return Ok(self.push(id, args, Action::Install(false))),
             "PushActionSendPeople" => {
@@ -2045,8 +2108,19 @@ impl ScriptWorld<'_> {
             "IsOnGround" => Value::Bool(self.vehicles[i].altitude < 5.0),
             "IsParking" => Value::Bool(!self.vehicles[i].is_moving()),
             "IsInstalled" => Value::Bool(self.vehicles[i].installed),
-            "IsUplifted" | "IsUplifting" => Value::Bool(false),
-            "IsBasketEmpty" | "IsBucketUp" | "IsFGRBEmpty" => Value::Bool(true),
+            "IsUplifted" => {
+                Value::Bool(self.vehicles[i].ladder.as_ref().is_some_and(|l| l.is_up()))
+            }
+            "IsUplifting" => {
+                Value::Bool(self.vehicles[i].ladder.as_ref().is_some_and(|l| l.moving()))
+            }
+            "GetInstallTargetID" => Value::Int(-1),
+            "IsCannonInUse" => Value::Bool(self.persons.iter().any(|p| {
+                p.basket == Some(vid)
+                    && matches!(p.actions.current, Some(Action::CannonExtinguish(..)))
+            })),
+            "IsBasketEmpty" => Value::Bool(self.basket_of(vid).is_none()),
+            "IsBucketUp" | "IsFGRBEmpty" => Value::Bool(true),
             "SetMaxTransports" => {
                 self.vehicles[i].transports =
                     args.first().map_or(0, |v| v.as_int()).max(0) as usize;
@@ -2215,14 +2289,34 @@ impl ScriptWorld<'_> {
             "IsArrested" => Value::Bool(self.persons[i].arrested_by.is_some()),
             "GetGender" => Value::Int(self.persons[i].asset.gender as i64),
             "GetPersonType" => Value::Int(self.person_type(i)),
-            "GetEnteredCarID" => Value::Int(self.persons[i].in_vehicle.map_or(-1, |v| v as i64)),
+            "GetEnteredCarID" => {
+                let p = &self.persons[i];
+                Value::Int(p.in_vehicle.or(p.basket).map_or(-1, |v| v as i64))
+            }
             "GetEnteredCarTargetID" | "GetEnteredHouseID" | "GetInstallTargetID" => Value::Int(-1),
             "IsEquipped" => Value::Bool(self.persons[i].equipment != 0),
             "SetEquipment" => {
                 self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());
                 Value::Void
             }
-            "CanUseDLKCannon" | "CheckDLKExtinguishDistance" => Value::Bool(false),
+            "CanUseDLKCannon" => Value::Bool(
+                self.ladder_under(i)
+                    .is_some_and(|l| l.is_up() && !l.moving()),
+            ),
+            "CanStopUseDLKCannon" => Value::Bool(matches!(
+                self.persons[i].actions.current,
+                Some(Action::CannonExtinguish(..))
+            )),
+            "CanLeaveDLK" => Value::Bool(self.ladder_under(i).is_some_and(|l| !l.moving())),
+            "CheckDLKExtinguishDistance" => {
+                let t = args.first().map_or(-1, |v| v.handle_id());
+                let from = self.persons[i].transform.w_axis.truncate();
+                let near = self
+                    .fires
+                    .nearest_fire(t, from)
+                    .is_some_and(|f| f.distance(from) < LADDER_CANNON_RANGE);
+                Value::Bool(near)
+            }
             "IsInjured" => {
                 let h = &self.persons[i].health;
                 Value::Bool(h.injured && !h.dead())
@@ -2277,7 +2371,8 @@ impl ScriptWorld<'_> {
             ),
             "GetCarriedObjects" => Value::list("GameObjectList", vec![]),
             "CanBeAsked" => Value::Bool(self.persons[i].role == 1),
-            "IsPulling" | "IsInDLKBasket" | "IsDrowning" => Value::Bool(false),
+            "IsInDLKBasket" => Value::Bool(self.persons[i].basket.is_some()),
+            "IsPulling" | "IsDrowning" => Value::Bool(false),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(
                 self.persons[i]
@@ -2320,6 +2415,11 @@ fn intern(s: &str) -> &'static str {
 }
 
 type Matrix = [f64; 9];
+
+/// Where one steps into the basket, in vehicle space.
+pub fn basket_step(v: &Vehicle) -> Vec3 {
+    Vec3::new(v.asset.center.x + v.asset.size.x * 0.5 + 45.0, 0.0, 0.0)
+}
 
 /// How far a flash grenade goes.
 const THROW_RANGE: f32 = 900.0;

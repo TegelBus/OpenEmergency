@@ -75,6 +75,14 @@ pub enum Action {
     Throw(Vec2),
     /// Talk somebody into giving up.
     Negotiate(u32),
+    /// Turntable ladder: out and in, get into the basket, turn, and spray
+    /// from up there.
+    BasketUp,
+    BasketDown(Option<Vec2>),
+    EnterBasket(u32),
+    TurnBase(i64),
+    CannonExtinguish(i64, f32),
+    StopUseCannon,
     /// Water cannon that looks for fires itself.
     WaterCannon(bool),
     /// An action the engine does not do yet; it is skipped.
@@ -178,6 +186,12 @@ impl ActionList {
             Some(Action::Cool(_)) => "EActionCool",
             Some(Action::Throw(_)) => "EActionThrow",
             Some(Action::Negotiate(_)) => "EActionNegotiate",
+            Some(Action::BasketUp) => "EActionBasketUp",
+            Some(Action::BasketDown(_)) => "EActionBasketDown",
+            Some(Action::EnterBasket(_)) => "EActionEnterBasket",
+            Some(Action::TurnBase(_)) => "EActionTurnBase",
+            Some(Action::CannonExtinguish(..)) => "EActionCannonExtinguish",
+            Some(Action::StopUseCannon) => "EActionStopUseCannon",
             Some(Action::WaterCannon(_)) => "EActionWaterOn",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",

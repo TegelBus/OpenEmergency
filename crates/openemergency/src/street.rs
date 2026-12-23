@@ -1326,6 +1326,86 @@ impl App {
                 println!("PickUp -> {ok}, road blocks: {}", up(self));
             }
             "save" => self.test_save_run(),
+            "tools" => {
+                // one of everything, side by side
+                let tools = [
+                    "EQUIP_FIRE_EXTINGUISHER",
+                    "EQUIP_FIREAXE",
+                    "EQUIP_CHAINSAW",
+                    "EQUIP_SHEARS",
+                ];
+                let mut n = 0;
+                for (i, t) in tools.iter().enumerate() {
+                    let e = self.consts.as_mut().and_then(|c| c.get(t)).unwrap_or(0);
+                    if let Some(p) = crew.get(i).and_then(|id| self.person_mut(*id)) {
+                        p.equipment = e;
+                        p.position = at + V2::new(-60.0 * n as f32, 170.0);
+                        p.heading = 1.6;
+                        n += 1;
+                        println!("{} holds {t}", p.asset.name);
+                    }
+                }
+                step(self, 1.0);
+                if let Some(p) = crew.first().and_then(|id| self.person_mut(*id)) {
+                    self.camera.target = p.center() - Vec3::X * 90.0;
+                    self.camera.distance = 330.0;
+                }
+            }
+            "ladder" => {
+                // the last vehicle is the ladder truck
+                if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
+                    println!("ladder: {}", v.ladder.is_some());
+                }
+                self.selected_persons.retain(|id| {
+                    self.persons
+                        .iter()
+                        .any(|p| p.id == *id && p.commands.iter().any(|c| c == "EnterBasket"))
+                });
+                self.selected_persons.truncate(1);
+                let Some(&me) = self.selected_persons.first() else {
+                    println!("nobody got out");
+                    return;
+                };
+                let state = |app: &App| {
+                    let v = app.vehicles.iter().find(|v| v.id == vid);
+                    let p = app.persons.iter().find(|p| p.id == me);
+                    let l = v.and_then(|v| v.ladder.as_ref()).map(|l| l.now);
+                    (
+                        l,
+                        p.map(|p| (p.basket, p.transform.w_axis.truncate().round())),
+                    )
+                };
+                let ok = self.run_command("EnterBasket", Some(vid as i64), Vec3::ZERO);
+                step(self, 35.0);
+                println!("EnterBasket -> {ok}: {:?}", state(self));
+                if let Some(p) = self.persons.iter().find(|p| p.id == me) {
+                    println!("{} can {}", p.asset.prototype, p.commands.join(" "));
+                }
+                if std::env::var_os("OE_STOP").is_some() {
+                    self.camera.target = Vec3::new(at.x, at.y, self.camera.target.z + 250.0);
+                    self.camera.distance = 1900.0;
+                    return;
+                }
+                let from = state(self).1.map_or(Vec3::ZERO, |p| p.1);
+                let near = self
+                    .fires
+                    .objects
+                    .iter()
+                    .filter(|o| o.center.z > from.z - 700.0)
+                    .min_by(|a, b| a.center.distance(from).total_cmp(&b.center.distance(from)))
+                    .map(|o| (o.id() as i64, o.center.distance(from)));
+                if let Some((o, far)) = near {
+                    self.fires.ignite(o, true);
+                    let ok = self.run_command("Extinguish", Some(o), Vec3::ZERO);
+                    step(self, 5.0);
+                    println!("Extinguish at {far:.0} -> {ok}: {:?}", state(self).0);
+                    step(self, 60.0);
+                    println!("burning: {}", self.fires.is_burning(o));
+                }
+                let ok = self.run_command("BasketDown", Some(0), flat(at + V2::new(300.0, 300.0)));
+                step(self, 30.0);
+                println!("BasketDown -> {ok}: {:?}", state(self));
+            }
             "menu" => {
                 // everybody walks up to the vehicle; a real mouse does the rest
                 self.camera.target = Vec3::new(at.x, at.y, self.camera.target.z);

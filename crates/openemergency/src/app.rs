@@ -15,6 +15,8 @@ use oe_assets::{
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
 use std::collections::HashMap;
 
+#[path = "aerial.rs"]
+mod aerial;
 #[path = "audit.rs"]
 mod audit;
 #[path = "hud_game.rs"]
@@ -131,6 +133,8 @@ pub struct App {
     target_menu: Option<target_menu::TargetMenu>,
     menu_press: Option<(Pos2, f64)>,
     menu_opened: bool,
+    /// Models of equipment, by file name.
+    tools: HashMap<String, Option<Arc<oe_assets::ModelAsset>>>,
     map_path: String,
     map_title: String,
     /// Continue this saved game once its map is loaded.
@@ -260,6 +264,7 @@ impl App {
             target_menu: None,
             menu_press: None,
             menu_opened: false,
+            tools: HashMap::new(),
             map_path: String::new(),
             map_title: String::new(),
             pending_save: None,
@@ -1820,6 +1825,9 @@ impl App {
                 Some(Action::FlyTo(..)) => v.flight.is_none(),
                 Some(Action::HeliFollow(_)) => v.follow.is_none(),
                 Some(Action::Install(_)) => v.actions.elapsed >= 3.0,
+                Some(Action::BasketUp) | Some(Action::BasketDown(_)) => {
+                    !v.ladder.as_ref().is_some_and(|l| l.moving())
+                }
                 Some(Action::LoadUp(t)) => {
                     let t = *t;
                     !self.load_up(vi, t)
@@ -1846,6 +1854,18 @@ impl App {
                 }
                 Action::HeliFollow(t) => v.follow = v.flies.then_some(*t),
                 Action::Install(on) => v.installed = *on,
+                Action::BasketUp => {
+                    if let Some(l) = &mut v.ladder {
+                        l.goal = l.goal.or(Some(l.lookout()));
+                    }
+                }
+                Action::BasketDown(at) => {
+                    let id = v.id;
+                    if let Some(l) = &mut v.ladder {
+                        l.goal = None;
+                    }
+                    self.leave_basket(id, *at);
+                }
                 Action::WaterCannon(on) => {
                     v.cannon = *on;
                     if !on {
@@ -1952,6 +1972,11 @@ impl App {
                 Some(Action::Repair(v)) => self.repair(pi, v, dt),
                 Some(Action::Halt(radius)) => self.halt_persons(pi, radius),
                 Some(Action::Cool(t)) => self.cool(pi, t, dt),
+                Some(Action::TurnBase(_)) => self
+                    .ladder_of(pi)
+                    .and_then(|vi| self.vehicles[vi].ladder.as_ref())
+                    .is_some_and(|l| l.moving()),
+                Some(Action::CannonExtinguish(t, e)) => self.ladder_cannon(pi, t, e, dt),
                 Some(Action::Throw(at)) => self.throw_flash(pi, at),
                 Some(Action::Negotiate(t)) => self.negotiate(pi, t),
                 Some(Action::HaltVehicles(radius)) => self.halt_vehicles(pi, radius),
@@ -2078,6 +2103,14 @@ impl App {
                 Action::Aim(on) => self.persons[pi].aiming = *on,
                 Action::SendPeople(r, to) => self.send_people(pi, *r, *to),
                 Action::PickUp(id) => self.pick_up(pi, *id),
+                Action::EnterBasket(vid) => self.enter_basket(pi, *vid),
+                Action::BasketDown(at) => {
+                    if let Some(v) = self.persons[pi].basket {
+                        self.leave_basket(v, *at);
+                    }
+                }
+                Action::TurnBase(t) => self.turn_ladder(pi, *t),
+                Action::StopUseCannon => self.fires.stop_spray(pid),
                 Action::ShowHide(hide) => self.persons[pi].hidden = *hide,
                 Action::Release => self.release(pid),
                 Action::PutInCar(vid) => self.load_patient(pid, *vid),
@@ -2379,9 +2412,18 @@ impl App {
         self.run_dummies(dt);
         self.update_health(dt);
         self.run_actions(dt);
+        self.ladders(dt);
+        self.hold_equipment();
         let mut boarded = Vec::new();
         for p in &mut self.persons {
             if p.in_vehicle.is_some() || p.carried_by.is_some() {
+                continue;
+            }
+            if p.basket.is_some() {
+                // stands still up there
+                let at = p.transform;
+                p.update(dt, &world.map);
+                p.transform = at;
                 continue;
             }
             if p.update(dt, &world.map) {

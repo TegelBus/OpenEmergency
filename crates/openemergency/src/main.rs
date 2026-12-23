@@ -8,6 +8,7 @@ mod detect;
 mod events;
 mod fire;
 mod hud;
+mod ladder;
 mod particles;
 mod persons;
 mod post;
