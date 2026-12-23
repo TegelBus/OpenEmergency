@@ -61,9 +61,34 @@ pub struct ModelAsset {
     /// Skinned (animated) model: vertices are stored relative to bones whose
     /// rest pose lives in the animation files, so it can't be shown as-is yet.
     pub skinned: bool,
+    /// Vertex animations: rotors, support legs, …
+    pub animations: Vec<oe_formats::muscle::MuscleAnimation>,
 }
 
 impl ModelAsset {
+    /// The vertices of every surface at `time` (ms) into animation `name`.
+    pub fn posed(&self, name: &str, time: f32, looping: bool) -> Option<Vec<Vec<[f32; 8]>>> {
+        use oe_formats::muscle::MuscleAnimation;
+        let anim = self.animations.iter().find(|a| a.name == name)?;
+        let (a, b, k) = anim.at(time, looping)?;
+        let surface = |s: &SurfaceMesh| {
+            let mut out = s.vertices.clone();
+            for (v, &src) in out.iter_mut().zip(&s.source) {
+                let Some((d, n)) = MuscleAnimation::offset(a, b, k, src) else {
+                    continue;
+                };
+                for i in 0..3 {
+                    v[i] += d[i];
+                    if let Some(n) = n {
+                        v[3 + i] = n[i];
+                    }
+                }
+            }
+            out
+        };
+        Some(self.surfaces.iter().map(surface).collect())
+    }
+
     pub fn center(&self) -> [f32; 3] {
         let b = self.bounds;
         [
@@ -277,6 +302,7 @@ pub(crate) fn build_asset(
         triangle_count,
         missing_textures,
         skinned: model.header.contains_key("SKELETAL"),
+        animations: oe_formats::muscle::animations(model),
     }
 }
 

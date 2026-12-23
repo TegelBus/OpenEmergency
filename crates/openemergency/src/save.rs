@@ -556,7 +556,11 @@ impl App {
         }
         let later = text(self);
         match serde_json::from_str::<Save>(&before) {
-            Ok(s) => self.restore(s),
+            Ok(s) => {
+                // like after a fresh start
+                self.next_id = 0;
+                self.restore(s);
+            }
             Err(e) => println!("save: can't read it back: {e}"),
         }
         let after = text(self);

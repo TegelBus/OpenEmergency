@@ -8,6 +8,7 @@ pub mod e4p;
 pub mod eft;
 pub mod emitter;
 pub mod modinfo;
+pub mod muscle;
 pub mod packed;
 pub mod unit;
 pub mod v3o;

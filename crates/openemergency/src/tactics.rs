@@ -22,6 +22,16 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
+        // where each helicopter stands or goes to
+        let taken: Vec<V2> = self
+            .vehicles
+            .iter()
+            .map(|v| match (v.flies, v.flight) {
+                (true, Some((to, _))) => to,
+                (true, None) => v.position,
+                _ => V2::splat(f32::MAX / 4.0),
+            })
+            .collect();
         for i in 0..self.vehicles.len() {
             if !self.vehicles[i].flies {
                 continue;
@@ -41,6 +51,23 @@ impl App {
             }
             let v = &mut self.vehicles[i];
             if let Some((to, land)) = v.flight {
+                // not in the water or on a roof
+                let to = match land && !v.leaving {
+                    true => {
+                        // and not on top of each other
+                        let clear = |p: V2| taken[..i].iter().all(|o| o.distance(p) > 480.0);
+                        let around = (0..24).map(|k| {
+                            let ring = 540.0 * (1 + k / 8) as f32;
+                            to + V2::from_angle(k as f32 * 0.785) * ring
+                        });
+                        std::iter::once(to)
+                            .chain(around)
+                            .filter_map(|p| world.nav.nearest_free(p))
+                            .find(|p| clear(*p))
+                            .unwrap_or(to)
+                    }
+                    false => to,
+                };
                 let d = to - v.position;
                 let dist = d.length();
                 let high = v.altitude > FLIGHT_HEIGHT * 0.6;

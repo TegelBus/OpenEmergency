@@ -2402,6 +2402,7 @@ impl App {
             v.update(dt, &world.map, gap);
         }
         self.fly(dt);
+        self.vehicles.iter_mut().for_each(|v| v.animate(dt));
         self.carry_loads();
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world.nav, dt);

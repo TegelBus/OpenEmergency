@@ -344,3 +344,18 @@ Bits of a vehicle prototype's `Flags` match the scripts' `OF_…` constants. By
 comparing vehicles: 16 extinguisher, 23 hose. 17-20 are fire axe, shears,
 chainsaw and jump pad and 21-22 road block and flash grenade, but their order
 is an assumption.
+
+## Vertex animation in `.v3o` (`M` and `A`)
+
+`M, fly12, 67` starts frame 12 of animation `fly`, 67 ms long. The `A, vertex,
+x, y, z, nx, ny, nz` lines after it move vertices: the vertex counts from 1, the
+offset is from where the model has the vertex (not from the previous frame), in
+1/100 cm, and the normal is in 1/256. Vertices without a line stay in place.
+Helicopters have `start`, `fly`, `stop` and `still`; vehicles with support legs
+have `…support_out` and `…support_in`.
+
+## Superstructures in `.e4p`
+
+`[Superstructures]` holds moving equipment, with names the engine knows:
+`base`, `l1` … `l4`, `basket` and `cannon` for a turntable ladder, `cannon` for
+a water cannon.

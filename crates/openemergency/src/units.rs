@@ -8,7 +8,7 @@ use oe_assets::nav::NavGrid;
 use oe_assets::{PartKind, VehicleAsset};
 use oe_formats::e4m::Map;
 
-use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring};
+use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring, SkinnedModel};
 
 /// How fast a unit's "speed" value from unit.xml is in world units per second.
 pub const SPEED_SCALE: f32 = 8.0;
@@ -93,6 +93,8 @@ pub struct Vehicle {
     pub installed: bool,
     /// The water cannon is on.
     pub cannon: bool,
+    /// Animation of its parts (rotor, support legs) and the time into it, ms.
+    pub part_anim: Option<(String, f32)>,
     pub ladder: Option<crate::ladder::Ladder>,
     /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
     pub energy: f32,
@@ -181,6 +183,7 @@ impl Vehicle {
             loaded_on: None,
             installed: false,
             cannon: false,
+            part_anim: None,
             ladder,
             energy: MAX_ENERGY,
             passing: None,
@@ -321,6 +324,33 @@ impl Vehicle {
         self.transform.transform_point3(self.asset.center)
     }
 
+    /// Turn the rotor, put the support legs out or in.
+    pub fn animate(&mut self, dt: f32) {
+        let playing = self.part_anim.as_ref().map_or("", |a| a.0.as_str());
+        let legs = |way: &str| {
+            let mut all = self.asset.parts.iter().flat_map(|p| &p.model.animations);
+            all.find(|a| a.name.ends_with(way)).map(|a| a.name.clone())
+        };
+        let want = if self.flies {
+            match (self.altitude > 0.0 || self.flight.is_some(), playing) {
+                (true, _) => Some("fly".to_string()),
+                (false, "fly" | "stop") => Some("stop".to_string()),
+                _ => None,
+            }
+        } else if self.installed {
+            legs("support_out")
+        } else if playing.is_empty() {
+            None
+        } else {
+            legs("support_in")
+        };
+        match (want, &mut self.part_anim) {
+            (Some(w), Some((name, t))) if *name == w => *t += dt * 1000.0,
+            (Some(w), a) => *a = Some((w, 0.0)),
+            (None, a) => *a = None,
+        }
+    }
+
     /// Add the vehicle's models, lights and rings to the frame.
     pub fn draw(&self, scene: &mut FrameScene, time: f32, selected: bool) {
         for part in &self.asset.parts {
@@ -340,10 +370,22 @@ impl Vehicle {
                 },
                 _ => part.local,
             };
-            scene.dynamic.push(DynamicModel {
-                model: part.model.clone(),
-                transform: self.transform * local,
-            });
+            let transform = self.transform * local;
+            let posed = self
+                .part_anim
+                .as_ref()
+                .and_then(|(name, t)| part.model.posed(name, *t, name == "fly"));
+            match posed {
+                Some(surfaces) => scene.skinned.push(SkinnedModel {
+                    model: part.model.clone(),
+                    surfaces,
+                    transform,
+                }),
+                None => scene.dynamic.push(DynamicModel {
+                    model: part.model.clone(),
+                    transform,
+                }),
+            }
         }
         for l in &self.asset.lights {
             if l.position.length_squared() < 1.0 {
