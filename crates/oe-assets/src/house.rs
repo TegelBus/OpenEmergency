@@ -101,7 +101,7 @@ pub struct Placed<'a> {
 
 fn triangles<'a>(p: &'a Placed) -> impl Iterator<Item = [Vec3; 3]> + 'a {
     p.model.surfaces.iter().flat_map(move |s| {
-        s.indices.chunks_exact(3).map(move |t| {
+        s.indices.as_chunks::<3>().0.iter().map(move |t| {
             [0, 1, 2].map(|i| {
                 let v = &s.vertices[t[i] as usize];
                 p.transform.transform_point3(Vec3::new(v[0], v[1], v[2]))
