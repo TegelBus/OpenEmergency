@@ -1,6 +1,7 @@
 //! Turns game files into data a renderer can use directly: a model's
 //! triangles grouped per surface, each with its decoded RGBA texture.
 
+pub mod house;
 pub mod nav;
 pub mod person;
 pub mod texture;

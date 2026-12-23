@@ -319,7 +319,7 @@ impl App {
             let a = n as f32 * 2.4;
             let spot = to + V2::from_angle(a) * (40.0 + 18.0 * n as f32);
             p.on_route = false;
-            p.walk_to(&world.nav_person, spot);
+            p.walk_to(&world, spot);
             p.running = false;
             p.pause = 25.0;
             n += 1;

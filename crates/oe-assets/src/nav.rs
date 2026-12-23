@@ -40,7 +40,7 @@ impl Footprint {
         }
     }
 
-    fn contains(&self, p: Vec2, margin: f32) -> bool {
+    pub fn contains(&self, p: Vec2, margin: f32) -> bool {
         let d = p - self.center;
         d.dot(self.axis_x).abs() <= self.half.x + margin
             && d.dot(self.axis_y).abs() <= self.half.y + margin
@@ -102,6 +102,25 @@ impl PartialOrd for Node {
 }
 
 impl NavGrid {
+    /// A grid whose cells are known already.
+    pub fn from_cost(
+        origin: Vec2,
+        cell: f32,
+        width: usize,
+        height: usize,
+        cost: Vec<u8>,
+    ) -> NavGrid {
+        NavGrid {
+            origin,
+            cell,
+            width,
+            height,
+            cost,
+            road_cost: 9,
+            regions: Default::default(),
+        }
+    }
+
     /// Build the grid for `map`. `blockers` are footprints of solid objects;
     /// `clearance` is half the width of the vehicles that will use the grid.
     pub fn build(map: &Map, blockers: &[Footprint], cell: f32, clearance: f32) -> NavGrid {
@@ -147,6 +166,18 @@ impl NavGrid {
                         if *c != BLOCKED {
                             *c = value;
                         }
+                    }
+                }
+            }
+        }
+
+        // bridges lead over the water
+        if !map.decks.is_empty() {
+            for y in 0..height {
+                for x in 0..width {
+                    let p = center(x, y);
+                    if map.deck_at(p.x, p.y).is_some() {
+                        cost[y * width + x] = 10;
                     }
                 }
             }

@@ -91,6 +91,8 @@ pub struct Vehicle {
     pub loaded_on: Option<u32>,
     /// Legs or ramp out (`Install`).
     pub installed: bool,
+    /// The house whose window the ladder goes to.
+    pub install_target: Option<usize>,
     /// The water cannon is on.
     pub cannon: bool,
     /// Animation of its parts (rotor, support legs) and the time into it, ms.
@@ -182,6 +184,7 @@ impl Vehicle {
             follow: None,
             loaded_on: None,
             installed: false,
+            install_target: None,
             cannon: false,
             part_anim: None,
             ladder,

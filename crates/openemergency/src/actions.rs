@@ -69,6 +69,8 @@ pub enum Action {
     LoadUp(u32),
     Unload(Option<Vec2>),
     Install(bool),
+    /// Ladder: at the window of this house.
+    InstallAt(usize),
     /// Wet something so that it does not catch fire.
     Cool(i64),
     /// Throw the flash grenade.
@@ -85,6 +87,9 @@ pub enum Action {
     StopUseCannon,
     /// Water cannon that looks for fires itself.
     WaterCannon(bool),
+    /// Go through the door of this house (number in `WorldAsset::houses`).
+    EnterHouse(usize),
+    LeaveHouse,
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -183,6 +188,7 @@ impl ActionList {
                     "EActionDeinstall"
                 }
             }
+            Some(Action::InstallAt(_)) => "EActionInstall",
             Some(Action::Cool(_)) => "EActionCool",
             Some(Action::Throw(_)) => "EActionThrow",
             Some(Action::Negotiate(_)) => "EActionNegotiate",
@@ -193,6 +199,8 @@ impl ActionList {
             Some(Action::CannonExtinguish(..)) => "EActionCannonExtinguish",
             Some(Action::StopUseCannon) => "EActionStopUseCannon",
             Some(Action::WaterCannon(_)) => "EActionWaterOn",
+            Some(Action::EnterHouse(_)) => "EActionEnterHouse",
+            Some(Action::LeaveHouse) => "EActionLeaveHouse",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

@@ -129,7 +129,12 @@ pub struct Map {
     pub spawners: Vec<Spawner>,
     pub sounds: Vec<SoundZone>,
     pub decals: Vec<Decal>,
+    /// Bridges one can cross: height by cell of [`DECK_CELL`] cm. Not in
+    /// the file; whoever loads the bridge models fills it.
+    pub decks: std::collections::HashMap<(i32, i32), f32>,
 }
+
+pub const DECK_CELL: f32 = 25.0;
 
 /// A picture lying on the ground: road arrows, manhole covers, grass.
 #[derive(Debug, Clone, PartialEq)]
@@ -356,11 +361,26 @@ impl Map {
             spawners: find_spawners(data, r.o),
             sounds,
             decals: find_decals(data, r.o),
+            decks: Default::default(),
         })
     }
 
-    /// Ground height (cm) at world position x, y, bilinear.
+    /// Height of the bridge at x, y, if there is one.
+    pub fn deck_at(&self, x: f32, y: f32) -> Option<f32> {
+        if self.decks.is_empty() {
+            return None;
+        }
+        let c = |v: f32| (v / DECK_CELL).floor() as i32;
+        self.decks.get(&(c(x), c(y))).copied()
+    }
+
+    /// Height (cm) of what one stands on at x, y: a bridge or the ground.
     pub fn height_at(&self, x: f32, y: f32) -> f32 {
+        self.deck_at(x, y).unwrap_or_else(|| self.terrain_at(x, y))
+    }
+
+    /// Ground height (cm) at world position x, y, bilinear.
+    pub fn terrain_at(&self, x: f32, y: f32) -> f32 {
         let (w, h) = (self.width, self.height);
         let u = ((x + WORLD_HALF_SIZE) / (2.0 * WORLD_HALF_SIZE) * (w - 1) as f32)
             .clamp(0.0, (w - 1) as f32 - 0.001);

@@ -562,6 +562,35 @@ fn cmd_vehicle(args: &GameArgs, prototype: &str) -> Result<()> {
     Ok(())
 }
 
+/// (test) A plan of every house that can be entered.
+fn show_houses(world: &oe_assets::world::WorldAsset) {
+    for (n, h) in world.houses.iter().enumerate() {
+        println!(
+            "house {n} {} floor {:.0} (street {:.0}) {:?}",
+            world.map.objects[h.object].prototype,
+            h.floor,
+            world
+                .map
+                .height_at(h.footprint.center.x, h.footprint.center.y),
+            h.entrance
+        );
+        let mark = |p: glam::Vec2| h.nav.cell_of(p);
+        let door = h.entrance.and_then(|e| mark(e.door.truncate()));
+        let back = h.entrance.and_then(|e| mark(e.back));
+        for y in (0..h.nav.height).rev() {
+            let row: String = (0..h.nav.width)
+                .map(|x| match Some((x, y)) {
+                    c if c == door => 'D',
+                    c if c == back => 'o',
+                    _ if h.nav.cost[y * h.nav.width + x] != 0 => '.',
+                    _ => '#',
+                })
+                .collect();
+            println!("  {row}");
+        }
+    }
+}
+
 /// Can the units of the map get to every house?
 fn check_routes(world: &oe_assets::world::WorldAsset) -> Result<()> {
     let at = |o: &oe_formats::e4m::MapObject| glam::Vec2::new(o.position[0], o.position[1]);
@@ -600,6 +629,23 @@ fn cmd_world(args: &GameArgs, map: &str, routes: bool) -> Result<()> {
     let world = oe_assets::load_world(&vfs, map, &|_, _| {}).map_err(anyhow::Error::msg)?;
     if routes {
         return check_routes(&world);
+    }
+    if let Some(out) = std::env::var_os("OE_NAV") {
+        // (test) where vehicles can drive, as a picture
+        let n = &world.nav;
+        let mut pgm = format!("P5 {} {} 255\n", n.width, n.height).into_bytes();
+        for y in (0..n.height).rev() {
+            pgm.extend((0..n.width).map(|x| match n.cost[y * n.width + x] {
+                0 => 0,
+                c if c < 10 => 255,
+                _ => 130,
+            }));
+        }
+        fs::write(out, pgm)?;
+        println!("nav origin {:?} cell {}", n.origin, n.cell);
+    }
+    if std::env::var_os("OE_HOUSES").is_some() {
+        show_houses(&world);
     }
     let s = &world.stats;
     println!(

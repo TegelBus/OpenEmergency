@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3};
-use oe_assets::nav::NavGrid;
+use oe_assets::world::WorldAsset;
 use oe_assets::PersonAsset;
 use oe_formats::e4m::Map;
 
@@ -45,6 +45,12 @@ pub struct Person {
     anim_time: f32,
     moving: bool,
     pub transform: Mat4,
+    /// The house the person is in, and the height of its floor.
+    pub house: Option<(usize, f32)>,
+    /// Doors on the way: after this corner of the path the person is in …
+    pub doors: Vec<(usize, Option<(usize, f32)>)>,
+    /// Inside a house nobody has looked into yet.
+    pub unseen: bool,
     /// The vehicle the person is sitting in.
     pub in_vehicle: Option<u32>,
     pub actions: crate::actions::ActionList,
@@ -197,6 +203,9 @@ impl Person {
             anim_time: (id as f32 * 977.0) % 5000.0,
             moving: false,
             transform: Mat4::IDENTITY,
+            house: None,
+            doors: Vec::new(),
+            unseen: false,
             in_vehicle: None,
             actions: Default::default(),
             commands: Vec::new(),
@@ -229,8 +238,61 @@ impl Person {
         p
     }
 
-    pub fn walk_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
-        match nav.find_path(self.position, to) {
+    /// Go to a spot, and out of the house if it is not in there.
+    pub fn walk_to(&mut self, world: &WorldAsset, to: Vec2) -> bool {
+        let stay = self
+            .house
+            .map(|h| h.0)
+            .filter(|&h| world.houses.get(h).is_some_and(|h| h.contains(to)));
+        self.walk_into(world, to, stay)
+    }
+
+    /// Go to a spot inside `house`, or outside for `None`, through the
+    /// doors on the way.
+    pub fn walk_into(&mut self, world: &WorldAsset, to: Vec2, house: Option<usize>) -> bool {
+        self.doors.clear();
+        let here = self.house.map(|h| h.0);
+        let mut path = vec![self.position];
+        let mut doors = Vec::new();
+        let ok = (|| {
+            if here == house {
+                let nav = here.map_or(&world.nav_person, |h| &world.houses[h].nav);
+                path = nav.find_path(self.position, to)?;
+                return Some(());
+            }
+            if let Some(h) = here {
+                // out first
+                let h = &world.houses[h];
+                let e = h.ground_entrance()?;
+                path = h.nav.find_path(self.position, e.back)?;
+                path.extend([e.door.truncate(), e.front]);
+                doors.push((path.len() - 2, None));
+            }
+            let from = *path.last()?;
+            match house {
+                None => path.extend(world.nav_person.find_path(from, to)?.into_iter().skip(1)),
+                Some(i) => {
+                    let h = &world.houses[i];
+                    let e = h.ground_entrance()?;
+                    path.extend(
+                        world
+                            .nav_person
+                            .find_path(from, e.front)?
+                            .into_iter()
+                            .skip(1),
+                    );
+                    path.extend([e.front, e.door.truncate()]);
+                    doors.push((path.len() - 1, Some((i, h.floor))));
+                    path.extend(h.nav.find_path(e.back, to)?);
+                }
+            }
+            Some(())
+        })();
+        if ok.is_none() {
+            return false;
+        }
+        self.doors = doors;
+        match Some(path) {
             Some(path) if path.len() >= 2 => {
                 let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
                 self.running = length > RUN_DISTANCE;
@@ -266,7 +328,14 @@ impl Person {
         self.asset.prototype.to_lowercase().contains("paramedic") && self.asset.bones.len() > 30
     }
 
+    /// Put the person somewhere outside.
+    pub fn outdoors(&mut self) {
+        self.house = None;
+        self.doors.clear();
+    }
+
     pub fn stop(&mut self) {
+        self.doors.clear();
         self.path.clear();
         self.next = 0;
         self.task = Task::Idle;
@@ -292,6 +361,9 @@ impl Person {
                 self.position = target;
                 step -= dist;
                 self.next += 1;
+                if self.doors.first().is_some_and(|d| d.0 < self.next) {
+                    self.house = self.doors.remove(0).1;
+                }
                 continue;
             }
             let want = to.y.atan2(to.x);
@@ -333,7 +405,9 @@ impl Person {
         }
         self.moving = moving;
         self.anim_time += dt * 1000.0;
-        let z = map.height_at(self.position.x, self.position.y);
+        let z = self
+            .house
+            .map_or_else(|| map.height_at(self.position.x, self.position.y), |h| h.1);
         self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))
             * Mat4::from_rotation_z(self.heading);
         arrived
@@ -387,7 +461,7 @@ impl Person {
 /// The person under a ray, if any: (distance along the ray, id).
 pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
     let mut best: Option<(f32, u32)> = None;
-    for p in persons.iter().filter(|p| p.on_foot()) {
+    for p in persons.iter().filter(|p| p.on_foot() && !p.unseen) {
         let c = p.center();
         let mut c = c;
         if p.is_down() {

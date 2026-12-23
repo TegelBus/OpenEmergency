@@ -213,12 +213,12 @@ pub fn pick_hydrant(hydrants: &[(u32, Vec3)], origin: Vec3, dir: Vec3) -> Option
 }
 
 impl App {
-    fn random(&mut self) -> f32 {
+    pub(super) fn random(&mut self) -> f32 {
         self.incident_rng.f()
     }
 
     /// A spot within `radius` of `at` that can be walked to from the road.
-    fn walkable_near(&mut self, at: V2, radius: f32) -> Option<V2> {
+    pub(super) fn walkable_near(&mut self, at: V2, radius: f32) -> Option<V2> {
         let world = self.world.clone()?;
         for _ in 0..12 {
             let a = self.random() * std::f32::consts::TAU;
@@ -232,7 +232,7 @@ impl App {
     }
 
     /// A new civilian from the game's (or mod's) files, standing at `at`.
-    fn new_civilian(&mut self, at: V2) -> Option<u32> {
+    pub(super) fn new_civilian(&mut self, at: V2) -> Option<u32> {
         let world = self.world.clone()?;
         if self.civilians.is_none() {
             let files = self.vfs.as_ref()?.files();
@@ -262,7 +262,7 @@ impl App {
         Some(id)
     }
 
-    fn person_mut(&mut self, id: u32) -> Option<&mut Person> {
+    pub(super) fn person_mut(&mut self, id: u32) -> Option<&mut Person> {
         self.persons.iter_mut().find(|p| p.id == id)
     }
 
@@ -340,9 +340,11 @@ impl App {
         if self.pressure() + event.worth > self.street.params.limit {
             return;
         }
+        self.toast = None;
         if let Some(at) = self.start_event(event.kind, event.score) {
             println!("event: {} at ({:.0}, {:.0})", event.title, at.x, at.y);
-            self.toast(format!("{}!", event.title));
+            let more = self.toast.take().map_or(String::new(), |t| t.0);
+            self.toast(format!("{}! {more}", event.title));
             self.incident_marker = Some((at, self.sim_time));
         }
     }
@@ -368,7 +370,11 @@ impl App {
                     (o.center.truncate(), o.house)
                 };
                 // someone may have been hurt in there
-                if house && self.random() < 0.4 {
+                if self.enterable(id) {
+                    if self.random() < 0.6 {
+                        self.trapped_inside(id, score);
+                    }
+                } else if house && self.random() < 0.4 {
                     self.casualty(at);
                 }
                 Some(at)
@@ -485,7 +491,7 @@ impl App {
             let p = &mut self.persons[i];
             p.pause = if suspect { 0.5 } else { pause };
             if let Some(to) = to {
-                p.walk_to(&world.nav_person, to);
+                p.walk_to(&world, to);
                 p.running = suspect && threat.is_some();
             }
         }
@@ -697,7 +703,7 @@ impl App {
             let dist = p.position.distance(at);
             let behind = p.path.last().is_none_or(|e| e.distance(at) > 130.0);
             if dist > 90.0 && behind {
-                p.walk_to(&world.nav_person, at - ahead * 55.0);
+                p.walk_to(world, at - ahead * 55.0);
                 p.running = running || dist > 350.0;
             }
         }
@@ -753,7 +759,7 @@ impl App {
             p.work = 0.0;
             p.busy_anim = None;
             if p.path.last().is_none_or(|e| e.distance(at) > 90.0) {
-                if !p.walk_to(&world.nav_person, at) {
+                if !p.walk_to(&world, at) {
                     return false;
                 }
                 p.running = true;
@@ -873,7 +879,7 @@ impl App {
         let along = self.street_direction(at);
         let p = &mut self.persons[pi];
         if p.position.distance(at) > 130.0 && p.work == 0.0 {
-            return p.is_moving() || (p.actions.elapsed < 1.0 && p.walk_to(&world.nav_person, at));
+            return p.is_moving() || (p.actions.elapsed < 1.0 && p.walk_to(&world, at));
         }
         p.stop();
         p.work += dt;
@@ -1124,6 +1130,8 @@ impl App {
         println!("{} on foot: {}", crew.len(), commands.join(" "));
         let flat = |p: V2| Vec3::new(p.x, p.y, 0.0);
         match name {
+            "house" => self.test_house(&crew),
+            "window" => self.test_window(vid, &crew),
             "police" => {
                 let Some(id) = self
                     .walkable_near(at, 900.0)

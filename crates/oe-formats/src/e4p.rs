@@ -91,6 +91,17 @@ pub struct Part {
     pub rotation: [f32; 9],
     /// Wheels only: this wheel steers.
     pub steering: bool,
+    pub door: Option<Door>,
+}
+
+/// How a door swings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Door {
+    pub axis: [f32; 3],
+    /// Degrees.
+    pub angle: f32,
+    /// The way into the house.
+    pub entrance: bool,
 }
 
 /// A light on an object (`lights/light`): headlights, blue lights, indicators…
@@ -225,7 +236,14 @@ impl Prototype {
     /// Wheels, doors and other attached children.
     pub fn parts(&self) -> Vec<Part> {
         let mut out = Vec::new();
-        for group in ["Children", "Wheels", "Doors", "Superstructures"] {
+        for group in [
+            "Children",
+            "Wheels",
+            "Doors",
+            "Superstructures",
+            "Walls",
+            "Ceiling",
+        ] {
             let Some(g) = self.root.child(group) else {
                 continue;
             };
@@ -251,8 +269,14 @@ impl Prototype {
                     .child("VehicleWheel")
                     .and_then(|w| w.attr_f32("Steering"))
                     .is_some_and(|v| v != 0.0);
+                let door = c.child("Door").map(|d| Door {
+                    axis: ["AxisX", "AxisY", "AxisZ"].map(|a| d.attr_f32(a).unwrap_or(0.0)),
+                    angle: d.attr_f32("OpenAngle").unwrap_or(90.0),
+                    entrance: d.attr_f32("Entrance").is_some_and(|v| v != 0.0),
+                });
                 out.push(Part {
                     steering,
+                    door,
                     group: group.to_string(),
                     name: c.attr_str("Name").unwrap_or_default().trim().to_lowercase(),
                     prototype: file.to_string(),

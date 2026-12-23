@@ -8,6 +8,7 @@ use std::sync::Arc;
 use eframe::egui_glow::ShaderVersion;
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
+use oe_assets::house::Show;
 use oe_assets::{decode_dxt1, ModelAsset, Texture, WorldAsset};
 use oe_formats::eft::{GroundTexture, GRID, TILE_PIXELS};
 
@@ -126,6 +127,8 @@ pub struct FrameScene {
     /// Fire hoses and barrier tape.
     pub ribbons: Vec<Ribbon>,
     pub particles: Vec<ParticleBatch>,
+    /// Houses shown without their roof.
+    pub open_houses: std::collections::HashSet<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +170,7 @@ pub struct WorldRenderer {
     models: Vec<Vec<GpuSurface>>,
     water: Option<Mesh>,
     /// per model: (transform, bounding sphere) of each instance
-    instances: Vec<Vec<(Mat4, Vec4)>>,
+    instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show)>>,
     /// model textures, shared between surfaces and models
     textures: HashMap<usize, glow::Texture>,
     /// GPU copies of dynamic models, keyed by the asset's address (the Arc
@@ -816,6 +819,7 @@ impl WorldRenderer {
             self.instances[inst.model].push((
                 Mat4::from_cols_array(&inst.transform),
                 Vec4::from(inst.sphere),
+                inst.show,
             ));
         }
     }
@@ -885,8 +889,15 @@ impl WorldRenderer {
         for (surfaces, instances) in self.models.iter().zip(&self.instances) {
             let visible: Vec<&Mat4> = instances
                 .iter()
-                .filter(|(_, s)| sphere_visible(planes, *s))
-                .map(|(m, _)| m)
+                .filter(|(_, s, show)| {
+                    let shown = match show {
+                        Show::Always => true,
+                        Show::Closed(h) => !scene.open_houses.contains(h),
+                        Show::Open(h) => scene.open_houses.contains(h),
+                    };
+                    shown && sphere_visible(planes, *s)
+                })
+                .map(|(m, ..)| m)
                 .collect();
             if visible.is_empty() {
                 continue;

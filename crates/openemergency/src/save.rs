@@ -31,6 +31,9 @@ pub struct Save {
     camera: [f32; 5],
     vehicles: Vec<SavedVehicle>,
     persons: Vec<SavedPerson>,
+    /// Map objects of the houses somebody has been in.
+    #[serde(default)]
+    open_houses: Vec<usize>,
     fires: Vec<crate::fire::SavedPoint>,
     fire_events: Vec<(u32, i64)>,
     objects: Vec<SavedObject>,
@@ -73,6 +76,9 @@ struct SavedVehicle {
     flight: Option<([f32; 2], bool)>,
     loaded_on: Option<u32>,
     installed: bool,
+    /// Map object of the house the ladder stands at.
+    #[serde(default)]
+    install_target: Option<usize>,
     cannon: bool,
     /// Turned, raised and out, when the ladder is up.
     #[serde(default)]
@@ -95,6 +101,11 @@ struct SavedPerson {
     next: usize,
     running: bool,
     in_vehicle: Option<u32>,
+    /// The house (map object) and the doors still to come.
+    #[serde(default)]
+    house: Option<usize>,
+    #[serde(default)]
+    doors: Vec<(usize, Option<usize>)>,
     boarding: Option<u32>,
     commands: Vec<String>,
     equipment: Option<String>,
@@ -181,6 +192,8 @@ impl App {
 
     fn snapshot(&self) -> Save {
         let c = &self.camera;
+        let world = self.world.clone();
+        let object_of = |h: usize| Some(world.as_ref()?.houses.get(h)?.object);
         let vehicles = self.vehicles.iter().map(|v| SavedVehicle {
             id: v.id,
             name: v.name.clone(),
@@ -207,6 +220,7 @@ impl App {
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
             loaded_on: v.loaded_on,
             installed: v.installed,
+            install_target: v.install_target.and_then(object_of),
             cannon: v.cannon,
             ladder: v
                 .ladder
@@ -229,6 +243,12 @@ impl App {
             next: p.next,
             running: p.running,
             in_vehicle: p.in_vehicle,
+            house: p.house.and_then(|h| object_of(h.0)),
+            doors: p
+                .doors
+                .iter()
+                .map(|d| (d.0, d.1.and_then(|h| object_of(h.0))))
+                .collect(),
             boarding: match (&p.task, &p.actions.current) {
                 (crate::persons::Task::Boarding(v), _) => Some(*v),
                 (_, Some(Action::EnterCar(v))) => Some(*v),
@@ -283,6 +303,11 @@ impl App {
             camera: [c.target.x, c.target.y, c.distance, c.yaw, c.pitch],
             vehicles: vehicles.collect(),
             persons: persons.collect(),
+            open_houses: self
+                .open_houses
+                .iter()
+                .filter_map(|&h| object_of(h))
+                .collect(),
             fires: self.fires.save(),
             fire_events: self.street.fires.clone(),
             objects: objects.collect(),
@@ -415,6 +440,9 @@ impl App {
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
             v.loaded_on = s.loaded_on;
             v.installed = s.installed;
+            v.install_target = s
+                .install_target
+                .and_then(|o| world.houses.iter().position(|h| h.object == o));
             v.cannon = s.cannon;
             if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
                 l.now = crate::ladder::Reach { yaw, pitch, out };
@@ -425,6 +453,15 @@ impl App {
             v.update_transform(&world.map);
             self.vehicles.push(v);
         }
+        let house_at = |object: usize| {
+            let h = world.houses.iter().position(|h| h.object == object)?;
+            Some((h, world.houses[h].floor))
+        };
+        self.open_houses = save
+            .open_houses
+            .iter()
+            .filter_map(|&o| Some(house_at(o)?.0))
+            .collect();
         for s in save.persons {
             let Some(asset) = self.person_asset(&s.prototype) else {
                 missing += 1;
@@ -462,6 +499,12 @@ impl App {
                 p.actions
                     .push(crate::actions::Push::Append, Action::EnterCar(v));
             }
+            p.house = s.house.and_then(house_at);
+            p.doors = s
+                .doors
+                .iter()
+                .map(|d| (d.0, d.1.and_then(house_at)))
+                .collect();
             p.place(&world.map);
             self.persons.push(p);
         }

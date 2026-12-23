@@ -19,6 +19,22 @@ const TOOLS: &[(&str, &str)] = &[
     ("EQUIP_ROADBLOCK", "roadblock"),
 ];
 
+/// Where the ladder has to go for the basket to hang in front of the
+/// entrance window of `house`, if it is long enough.
+pub(super) fn window_in_reach(
+    ladder: &crate::ladder::Ladder,
+    vehicle: &Mat4,
+    world: &WorldAsset,
+    house: usize,
+) -> Option<crate::ladder::Reach> {
+    let e = world.houses.get(house)?.entrance?;
+    let door = e.door.truncate();
+    let out = (e.front - door).normalize_or(V2::X);
+    let at = (door + out * 75.0).extend(e.door.z);
+    let local = vehicle.inverse().transform_point3(at);
+    ladder.can_reach(local).then(|| ladder.towards(local))
+}
+
 impl App {
     /// The vehicle whose basket person `pi` stands in.
     pub(super) fn ladder_of(&self, pi: usize) -> Option<usize> {
@@ -33,9 +49,15 @@ impl App {
         };
         let near = v.position.distance(self.persons[pi].position) < v.half_length() + 300.0;
         let down = v.ladder.as_ref().is_some_and(|l| l.at_rest());
-        if near && down && !taken {
+        // or through the window it stands at
+        let house = self.persons[pi].house.map(|h| h.0);
+        let at_window = house.is_some()
+            && house == v.install_target
+            && v.ladder.as_ref().is_some_and(|l| l.is_up() && !l.moving());
+        if (near && down && house.is_none() || at_window) && !taken {
             let p = &mut self.persons[pi];
             p.stop();
+            p.outdoors();
             p.basket = Some(vid);
             p.basket_exit = None;
         }
@@ -129,6 +151,7 @@ impl App {
                 }
             } else if self.vehicles[vi].is_moving() {
                 self.vehicles[vi].installed = false;
+                self.vehicles[vi].install_target = None;
             }
             // an order to walk somewhere: down first
             if let Some(r) = rider {
@@ -146,7 +169,10 @@ impl App {
                 if leaving {
                     l.goal = None;
                 } else if ready && l.goal.is_none() {
-                    l.goal = Some(l.lookout());
+                    let window = v
+                        .install_target
+                        .and_then(|h| window_in_reach(l, &v.transform, &world, h));
+                    l.goal = Some(window.unwrap_or_else(|| l.lookout()));
                 }
             }
             l.update(dt);
@@ -161,7 +187,7 @@ impl App {
                     p.position = step.truncate();
                     p.place(&world.map);
                     if to.distance(p.position) > 40.0 {
-                        p.walk_to(&world.nav_person, to);
+                        p.walk_to(&world, to);
                     }
                     continue;
                 }

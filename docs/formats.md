@@ -354,6 +354,16 @@ offset is from where the model has the vertex (not from the previous frame), in
 Helicopters have `start`, `fly`, `stop` and `still`; vehicles with support legs
 have `…support_out` and `…support_in`.
 
+## Houses that can be entered (`Prototypes/OpenHouses`)
+
+The prototype's own model is the floor. `[Children]` is the furniture,
+`[Walls]` and `[Ceiling]` hold more `[Child]` parts; the ceiling is what
+disappears when somebody is inside. A `[Child]` in `[Doors]` has a `[Door]`
+with `AxisX/Y/Z`, `OpenAngle` in degrees and `Entrance` = 1 for the way in.
+When that door is high above the street it is a window for the ladder.
+The files hold no map of the rooms: OpenEmergency works out where one can
+walk by cutting the wall and furniture models at knee and chest height.
+
 ## Superstructures in `.e4p`
 
 `[Superstructures]` holds moving equipment, with names the engine knows:

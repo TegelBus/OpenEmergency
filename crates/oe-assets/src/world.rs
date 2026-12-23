@@ -10,6 +10,7 @@ use oe_formats::e4p::Prototype;
 use oe_formats::eft::GroundTexture;
 use oe_vfs::Vfs;
 
+use crate::house::{self, House, Show};
 use crate::nav::{Footprint, NavGrid};
 
 use crate::{load_model, ModelAsset, Texture, TextureCache};
@@ -23,6 +24,8 @@ pub struct Instance {
     pub transform: [f32; 16],
     /// Bounding sphere in world space (centre xyz, radius).
     pub sphere: [f32; 4],
+    /// Roofs and doors of houses change when somebody goes inside.
+    pub show: Show,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -61,6 +64,8 @@ pub struct WorldAsset {
     /// Map objects that are actors in the game (named vehicles, persons):
     /// indices into `map.objects`. They are not part of `instances`.
     pub actors: Vec<usize>,
+    /// Houses that can be entered.
+    pub houses: Vec<House>,
     pub stats: WorldStats,
 }
 
@@ -127,7 +132,14 @@ pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
 
 struct ProtoInfo {
     model: Option<usize>,
-    parts: Vec<(String, Mat4)>,
+    parts: Vec<PartInfo>,
+}
+
+struct PartInfo {
+    prototype: String,
+    local: Mat4,
+    group: String,
+    door: Option<oe_formats::e4p::Door>,
 }
 
 struct Loader<'a> {
@@ -191,7 +203,12 @@ impl Loader<'_> {
                         let rot = rotation_from_rows(&p.rotation).transpose();
                         let m =
                             Mat4::from_translation(Vec3::from(p.position)) * Mat4::from_mat3(rot);
-                        (p.prototype, m)
+                        PartInfo {
+                            prototype: p.prototype,
+                            local: m,
+                            group: p.group,
+                            door: p.door,
+                        }
                     })
                     .collect();
                 Some(Arc::new(ProtoInfo { model, parts }))
@@ -226,25 +243,125 @@ impl Loader<'_> {
         if let Some(mi) = info.model {
             let asset = &self.models[mi];
             if depth == 0 && blocks_vehicles(proto, asset.bounds) {
-                let mut f = Footprint::from_bounds(asset.bounds, &transform);
-                if proto.to_lowercase().contains("/trees/") {
+                let f = Footprint::from_bounds(asset.bounds, &transform);
+                let kind = proto.to_lowercase();
+                if kind.contains("/trees/") {
                     // only the trunk is in the way, not the crown
-                    f.half = (f.half * 0.2).max(glam::Vec2::splat(12.0));
+                    let half = (f.half * 0.2).max(glam::Vec2::splat(12.0));
+                    blockers.push(Footprint { half, ..f });
+                } else if kind.contains("/walls/") {
+                    // they come with corners and gateways
+                    blockers.extend(house::outline(
+                        &house::Placed {
+                            model: asset,
+                            transform,
+                        },
+                        60.0,
+                    ));
+                } else {
+                    blockers.push(f);
                 }
-                blockers.push(f);
             }
             let c = transform.transform_point3(Vec3::from(asset.center()));
             out.push(Instance {
                 model: mi,
                 transform: transform.to_cols_array(),
                 sphere: [c.x, c.y, c.z, asset.radius()],
+                show: Show::Always,
             });
         } else if depth == 0 {
             self.stats.invisible += 1;
         }
-        for (part, local) in &info.parts {
-            self.place(part, transform * *local, depth + 1, out, blockers);
+        for part in &info.parts {
+            self.place(
+                &part.prototype,
+                transform * part.local,
+                depth + 1,
+                out,
+                blockers,
+            );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Turn what was placed for map object `object` into a house one can
+    /// enter: `first` is where its instances start in `out`.
+    fn house(
+        &mut self,
+        object: usize,
+        proto: &str,
+        transform: Mat4,
+        map: &Map,
+        number: usize,
+        out: &mut Vec<Instance>,
+        first: usize,
+    ) -> Option<House> {
+        let info = self.prototype(proto)?;
+        if !info.parts.iter().any(|p| p.group == "Walls") {
+            return None;
+        }
+        let floor = self.models[info.model?].clone();
+        let old = out.split_off(first);
+        let mut blockers = Vec::new();
+        // the floor and what stands on it
+        let mut furniture = Vec::new();
+        let mut walls = Vec::new();
+        let mut doors = Vec::new();
+        out.push(old.first()?.clone());
+        for part in &info.parts {
+            let from = out.len();
+            let t = transform * part.local;
+            self.place(&part.prototype, t, 1, out, &mut blockers);
+            match part.group.as_str() {
+                "Walls" => walls.extend(from..out.len()),
+                "Ceiling" => out[from..]
+                    .iter_mut()
+                    .for_each(|i| i.show = Show::Closed(number)),
+                "Doors" => {
+                    if let Some(d) = part.door {
+                        doors.extend((from..out.len()).map(|i| (i, d, t)));
+                    }
+                }
+                _ => furniture.extend(from..out.len()),
+            }
+        }
+        let placed = |i: &usize| house::Placed {
+            model: &self.models[out[*i].model],
+            transform: Mat4::from_cols_array(&out[*i].transform),
+        };
+        let walls: Vec<_> = walls.iter().map(placed).collect();
+        let furniture: Vec<_> = furniture.iter().map(placed).collect();
+        let entrance = doors
+            .iter()
+            .find(|(_, d, _)| d.entrance)
+            .map(|(i, ..)| placed(i));
+        let found = house::build(
+            object,
+            &house::Placed {
+                model: &floor,
+                transform,
+            },
+            &walls,
+            &furniture,
+            entrance.as_ref(),
+            |p| map.height_at(p.x, p.y),
+        );
+        // every door once closed and once open
+        for (i, d, t) in doors {
+            let axis = Vec3::from(d.axis).normalize_or(Vec3::Z);
+            let swing = t * Mat4::from_axis_angle(axis, d.angle.to_radians()) * t.inverse();
+            let mut open = out[i].clone();
+            open.transform = (swing * Mat4::from_cols_array(&open.transform)).to_cols_array();
+            open.show = Show::Open(number);
+            out[i].show = Show::Closed(number);
+            out.push(open);
+        }
+        if found.is_none() {
+            // just scenery then
+            out.retain(|i| i.show != Show::Open(number));
+            out[first..].iter_mut().for_each(|i| i.show = Show::Always);
+        }
+        found
     }
 }
 
@@ -257,7 +374,7 @@ pub fn load_world(
 ) -> Result<WorldAsset, String> {
     progress(0.0, "Reading map");
     let data = vfs.read(map_path).map_err(|e| e.to_string())?;
-    let map = Map::parse(&data).map_err(|e| format!("{map_path}: {e}"))?;
+    let mut map = Map::parse(&data).map_err(|e| format!("{map_path}: {e}"))?;
     drop(data);
 
     progress(0.05, "Reading ground texture");
@@ -285,6 +402,7 @@ pub fn load_world(
     let mut blockers = Vec::new();
     let total = map.objects.len().max(1);
     let mut actors = Vec::new();
+    let mut houses = Vec::new();
     for (i, obj) in map.objects.iter().enumerate() {
         if i % 64 == 0 {
             progress(0.1 + 0.75 * i as f32 / total as f32, "Loading objects");
@@ -295,7 +413,42 @@ pub fn load_world(
         }
         let t = Mat4::from_translation(Vec3::from(obj.position))
             * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
+        let first = instances.len();
         loader.place(&obj.prototype, t, 0, &mut instances, &mut blockers);
+        if obj.prototype.to_lowercase().contains("/openhouses/") {
+            let n = houses.len();
+            houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
+        }
+    }
+
+    let spans: Vec<_> = map
+        .objects
+        .iter()
+        .filter(|o| is_bridge(&o.prototype))
+        .filter_map(|o| {
+            let model = loader.prototype(&o.prototype)?.model?;
+            let t = Mat4::from_translation(Vec3::from(o.position))
+                * Mat4::from_mat3(rotation_from_rows(&o.rotation));
+            Some((loader.models[model].clone(), t))
+        })
+        .collect();
+    for (model, transform) in &spans {
+        let deck = house::deck(&house::Placed {
+            model,
+            transform: *transform,
+        });
+        // a platform on the ground is not a bridge
+        let c = oe_formats::e4m::DECK_CELL;
+        let spans_something = deck.iter().any(|(k, z)| {
+            let (x, y) = ((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c);
+            z - map.terrain_at(x, y) > 200.0
+        });
+        if spans_something {
+            for (k, z) in deck {
+                let e = map.decks.entry(k).or_insert(z);
+                *e = e.max(z);
+            }
+        }
     }
 
     progress(0.86, "Planning roads");
@@ -352,6 +505,7 @@ pub fn load_world(
         models: loader.models,
         instances,
         actors,
+        houses,
         stats,
     })
 }
@@ -378,6 +532,12 @@ fn stand_in(proto: &str, transform: &Mat4) -> Option<Footprint> {
     .1;
     let b = [-half[0], -half[1], 0.0, half[0], half[1], 300.0];
     Some(Footprint::from_bounds(b, transform))
+}
+
+/// A bridge for the road (nobody drives over the railway).
+fn is_bridge(proto: &str) -> bool {
+    let p = proto.to_lowercase();
+    p.contains("/bridges/") && !p.contains("railway") && !p.contains("collapsed")
 }
 
 /// Objects vehicles have to drive around.

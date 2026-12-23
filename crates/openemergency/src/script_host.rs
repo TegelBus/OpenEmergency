@@ -549,6 +549,7 @@ pub struct ScriptWorld<'a> {
     pub spawner: &'a mut dyn Spawner,
     pub next_id: &'a mut u32,
     pub hydrants: &'a [(u32, Vec3)],
+    pub open_houses: &'a HashSet<usize>,
     pub dummies: &'a mut Vec<Dummy>,
     pub next_sound: &'a mut i64,
     pub objectives: &'a mut Vec<(String, bool)>,
@@ -625,7 +626,10 @@ impl ScriptWorld<'_> {
         if let Some(i) = self.persons.iter().position(|p| p.id == id) {
             return Ent::Person(i);
         }
-        if self.fires.object(id as i64).is_some() || self.hydrant(id as i64).is_some() {
+        if self.fires.object(id as i64).is_some()
+            || self.hydrant(id as i64).is_some()
+            || self.house_of(id as i64).is_some()
+        {
             return Ent::Object;
         }
         if let Some(i) = self.dummies.iter().position(|d| d.id == id) {
@@ -723,7 +727,9 @@ impl ScriptWorld<'_> {
             Ent::Vehicle(_) => "ACTOR_VEHICLE",
             Ent::Person(_) => "ACTOR_PERSON",
             Ent::Object => {
-                if self.fires.object(id).is_some_and(|o| o.house) {
+                if self.house_of(id).is_some() {
+                    "ACTOR_OPEN_HOUSE"
+                } else if self.fires.object(id).is_some_and(|o| o.house) {
                     "ACTOR_HOUSE"
                 } else {
                     "ACTOR_OBJECT"
@@ -818,6 +824,69 @@ impl ScriptWorld<'_> {
             .count() as i64
     }
 
+    /// The house with this object id, if one can go inside.
+    pub fn house_of(&self, id: i64) -> Option<usize> {
+        let i = usize::try_from(id - crate::fire::OBJECT_ID_BASE as i64).ok()?;
+        self.world.houses.iter().position(|h| h.object == i)
+    }
+
+    fn house_id(&self, house: usize) -> i64 {
+        crate::fire::OBJECT_ID_BASE as i64 + self.world.houses[house].object as i64
+    }
+
+    /// In front of the entrance, or just behind it.
+    fn house_door(&self, house: usize, front: bool) -> Option<Vec3> {
+        let h = &self.world.houses[house];
+        let e = h.entrance?;
+        Some(if front {
+            let z = self.world.map.height_at(e.front.x, e.front.y);
+            e.front.extend(z)
+        } else {
+            e.back.extend(h.floor)
+        })
+    }
+
+    /// The house whose window person `i` stands at, in the basket.
+    fn window_of(&self, i: usize) -> Option<usize> {
+        let b = self.persons[i].basket?;
+        let v = self.vehicles.iter().find(|v| v.id == b)?;
+        let l = v.ladder.as_ref()?;
+        v.install_target.filter(|_| l.is_up() && !l.moving())
+    }
+
+    /// Where a ladder truck stands to reach the entrance window.
+    fn below_window(&self, house: usize) -> Option<Vec3> {
+        let e = self.world.houses[house].entrance?;
+        let door = e.door.truncate();
+        let out = (e.front - door).normalize_or(Vec2::X);
+        let nav = &self.world.nav;
+        let mut best: Option<(f32, Vec2)> = None;
+        for i in -12..=12 {
+            for k in 2..16 {
+                let turn = Vec2::from_angle(i as f32 * 0.1);
+                let p = door + turn.rotate(out) * (k as f32 * 60.0);
+                if !nav.is_free(p) || nav.near_road(p).distance(p) > nav.cell {
+                    continue;
+                }
+                let score = (p.distance(door) - 480.0).abs() + (i as f32).abs() * 25.0;
+                if best.is_none_or(|b| score < b.0) {
+                    best = Some((score, p));
+                }
+            }
+        }
+        let p = best.map_or_else(|| nav.near_road(e.front), |b| b.1);
+        Some(p.extend(self.world.map.height_at(p.x, p.y)))
+    }
+
+    /// The open house the order was given in.
+    fn commanded_house(&self) -> Option<usize> {
+        let p = self.command_pos;
+        self.open_houses.iter().copied().find(|&h| {
+            let h = &self.world.houses[h];
+            (h.floor - p.z).abs() < 1.0 && h.contains(p.truncate())
+        })
+    }
+
     fn heading_of(&self, id: i64) -> f32 {
         match self.find(id) {
             Ent::Vehicle(i) => self.vehicles[i].heading,
@@ -859,6 +928,10 @@ impl ScriptWorld<'_> {
             .is_some_and(|s| s.flags.contains(&flag))
         {
             return true;
+        }
+        if let Some(h) = self.house_of(id) {
+            return self.consts.get("OF_ACCESSIBLE") == Some(flag)
+                && self.world.houses[h].entrance.is_some();
         }
         let Ent::Vehicle(i) = self.find(id) else {
             return false;
@@ -928,7 +1001,11 @@ impl ScriptWorld<'_> {
                 .fires
                 .object(id)
                 .map(|o| o.center)
-                .or_else(|| self.hydrant(id)),
+                .or_else(|| self.hydrant(id))
+                .or_else(|| {
+                    let h = &self.world.houses[self.house_of(id)?];
+                    Some(h.footprint.center.extend(h.floor))
+                }),
             Ent::Virtual(i) => Some(self.area_center(i)),
             Ent::Dummy(i) => Some(self.dummies[i].position),
             Ent::Floor => Some(self.command_pos),
@@ -1386,6 +1463,45 @@ impl Host for ScriptWorld<'_> {
                     pos
                 };
                 let caller = args.first().map_or(-1, |v| v.handle_id());
+                // houses: to the spot that was clicked, inside or outside
+                let into = self.commanded_house();
+                let pos = if self.house_of(target).is_some() {
+                    self.command_pos
+                } else {
+                    pos
+                };
+                let (person, from) = match self.find(caller) {
+                    Ent::Person(i) => (true, self.persons[i].house.map(|h| h.0)),
+                    _ => (false, None),
+                };
+                let door = |h: Option<usize>, front| {
+                    h.and_then(|h| self.house_door(h, front)).unwrap_or(pos)
+                };
+                let grounded = |h: Option<usize>| {
+                    h.is_none_or(|h| self.world.houses[h].ground_entrance().is_some())
+                };
+                let same = from == into;
+                let mode = match (from, into) {
+                    _ if same || !person => "MOVE_TO_POSITION",
+                    _ if !grounded(from) || !grounded(into) => "MOVE_ABORT",
+                    (None, _) => "MOVE_INTO_HOUSE",
+                    (_, None) => "MOVE_HOUSE_TO_POSITION",
+                    _ => "MOVE_HOUSE_TO_HOUSE",
+                };
+                let mode = if into.is_some() && !person {
+                    "MOVE_ABORT"
+                } else {
+                    mode
+                };
+                let steps = match (from, into) {
+                    _ if same => (pos, pos),
+                    (None, _) => (door(into, true), pos),
+                    (_, _) => (door(from, false), door(into, true)),
+                };
+                let house = |h: Option<usize>| {
+                    Value::handle("OpenHouse", h.map_or(-1, |h| self.house_id(h)))
+                };
+                let (enter, leave) = (house(into), house(from));
                 let (installed, up) = match self.find(caller) {
                     Ent::Vehicle(i) => {
                         let v = &self.vehicles[i];
@@ -1396,17 +1512,14 @@ impl Host for ScriptWorld<'_> {
                 Value::new_struct(
                     "MoveResult",
                     vec![
-                        (
-                            "Mode",
-                            Value::Int(self.consts.get("MOVE_TO_POSITION").unwrap_or(1)),
-                        ),
+                        ("Mode", Value::Int(self.consts.get(mode).unwrap_or(1))),
                         ("Target", vec3_value(pos)),
-                        ("Intermediate1", vec3_value(pos)),
-                        ("Intermediate2", vec3_value(pos)),
+                        ("Intermediate1", vec3_value(steps.0)),
+                        ("Intermediate2", vec3_value(steps.1)),
                         ("UnInstall", Value::Bool(installed)),
                         ("BasketDown", Value::Bool(up)),
-                        ("EnterHouse", Value::Int(0)),
-                        ("LeaveHouse", Value::Int(0)),
+                        ("EnterHouse", enter),
+                        ("LeaveHouse", leave),
                     ],
                 )
             }
@@ -1495,7 +1608,12 @@ impl Host for ScriptWorld<'_> {
                     .first()
                     .and_then(|c| self.position_of(c.handle_id()))
                     .unwrap_or(Vec3::ZERO);
+                let parking = args.get(1).map(|v| v.as_int())
+                    == self.consts.get("TARGET_ENTRY_WINDOW_PARKING");
                 let p = match ent {
+                    Ent::Object if parking && self.house_of(id).is_some() => {
+                        self.below_window(self.house_of(id).unwrap_or(0))
+                    }
                     Ent::Object => self
                         .fires
                         .nearest_fire(id, from)
@@ -1551,6 +1669,38 @@ impl Host for ScriptWorld<'_> {
                     _ => 0,
                 };
                 return Ok(Value::Int(hose));
+            }
+            "PushActionEnterHouse" => {
+                // the house or its number
+                let h = args.get(1).map_or(-1, |v| match v {
+                    Value::Handle { id, .. } => *id,
+                    v => v.as_int(),
+                });
+                return Ok(match self.house_of(h) {
+                    Some(h) => self.push(id, args, Action::EnterHouse(h)),
+                    None => Value::Void,
+                });
+            }
+            "PushActionLeaveHouse" => return Ok(self.push(id, args, Action::LeaveHouse)),
+            "IsOpen"
+            | "HasGroundEntrance"
+            | "GetEntranceDoorID"
+            | "GetEntrancePosition"
+            | "IsLocked"
+                if self.house_of(id).is_some() =>
+            {
+                let n = self.house_of(id).unwrap_or(0);
+                let h = &self.world.houses[n];
+                return Ok(match name {
+                    "IsOpen" => Value::Bool(self.open_houses.contains(&n)),
+                    "IsLocked" => Value::Bool(false),
+                    "HasGroundEntrance" => Value::Bool(h.ground_entrance().is_some()),
+                    "GetEntranceDoorID" => Value::Int(h.entrance.is_some() as i64),
+                    _ => {
+                        let front = args.first().is_some_and(|v| v.truthy());
+                        vec3_value(self.house_door(n, front).unwrap_or_default())
+                    }
+                });
             }
             "GetHydrant" => {
                 let h = match ent {
@@ -1699,7 +1849,6 @@ impl Host for ScriptWorld<'_> {
             | "IsSmoking"
             | "IsInsideWater"
             | "IsInLandingStage"
-            | "IsInHouseWithGroundEntrance"
             | "IsDoor"
             | "IsDoorLocked"
             | "IsJumppad"
@@ -1805,7 +1954,13 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::CannonExtinguish(t, e)));
             }
             "PushActionStopUseCannon" => return Ok(self.push(id, args, Action::StopUseCannon)),
-            "PushActionInstall" => return Ok(self.push(id, args, Action::Install(true))),
+            "PushActionInstall" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let a = self
+                    .house_of(t)
+                    .map_or(Action::Install(true), Action::InstallAt);
+                return Ok(self.push(id, args, a));
+            }
             "PushActionDeinstall" => return Ok(self.push(id, args, Action::Install(false))),
             "PushActionSendPeople" => {
                 let r = args.get(1).map_or(250.0, |v| v.as_float()) as f32;
@@ -2114,7 +2269,11 @@ impl ScriptWorld<'_> {
             "IsUplifting" => {
                 Value::Bool(self.vehicles[i].ladder.as_ref().is_some_and(|l| l.moving()))
             }
-            "GetInstallTargetID" => Value::Int(-1),
+            "GetInstallTargetID" => Value::Int(
+                self.vehicles[i]
+                    .install_target
+                    .map_or(-1, |h| self.house_id(h)),
+            ),
             "IsCannonInUse" => Value::Bool(self.persons.iter().any(|p| {
                 p.basket == Some(vid)
                     && matches!(p.actions.current, Some(Action::CannonExtinguish(..)))
@@ -2293,7 +2452,29 @@ impl ScriptWorld<'_> {
                 let p = &self.persons[i];
                 Value::Int(p.in_vehicle.or(p.basket).map_or(-1, |v| v as i64))
             }
-            "GetEnteredCarTargetID" | "GetEnteredHouseID" | "GetInstallTargetID" => Value::Int(-1),
+            "GetEnteredHouseID" => {
+                Value::Int(self.persons[i].house.map_or(-1, |h| self.house_id(h.0)))
+            }
+            "IsInHouseWithGroundEntrance" => Value::Bool(
+                self.persons[i]
+                    .house
+                    .is_some_and(|h| self.world.houses[h.0].ground_entrance().is_some()),
+            ),
+            "GetEnteredHouseEntrancePosition" => {
+                let front = args.first().is_some_and(|v| v.truthy());
+                let e = self.persons[i]
+                    .house
+                    .and_then(|h| self.house_door(h.0, front));
+                vec3_value(e.unwrap_or(self.persons[i].transform.w_axis.truncate()))
+            }
+            "CanEnterHouseFromDLK" => {
+                let h = self.house_of(args.first().map_or(-1, |v| v.handle_id()));
+                Value::Bool(h.is_some() && h == self.window_of(i))
+            }
+            "GetEnteredCarTargetID" => {
+                Value::Int(self.window_of(i).map_or(-1, |h| self.house_id(h)))
+            }
+            "GetInstallTargetID" => Value::Int(-1),
             "IsEquipped" => Value::Bool(self.persons[i].equipment != 0),
             "SetEquipment" => {
                 self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());

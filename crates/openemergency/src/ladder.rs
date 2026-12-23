@@ -171,6 +171,12 @@ impl Ladder {
         }
     }
 
+    /// Can the basket get to `target` (vehicle space)?
+    pub fn can_reach(&self, target: Vec3) -> bool {
+        let far = target.distance(self.hinge);
+        far < self.max_out() + (self.basket.x - self.hinge.x) + 40.0
+    }
+
     /// Up without a building to go to: a good place to fight fires from.
     pub fn lookout(&self) -> Reach {
         Reach {

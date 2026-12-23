@@ -17,8 +17,11 @@ use std::collections::HashMap;
 
 #[path = "aerial.rs"]
 mod aerial;
+use aerial::window_in_reach;
 #[path = "audit.rs"]
 mod audit;
+#[path = "houses.rs"]
+mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
 #[path = "save.rs"]
@@ -151,6 +154,8 @@ pub struct App {
     incident_rng: crate::particles::Rng,
     test_extinguish: bool,
     test_alarm: Option<String>,
+    /// Houses the crews have been in: roof off, door open.
+    open_houses: std::collections::HashSet<usize>,
     /// (test) how long to follow the alarmed vehicles, in seconds
     test_secs: u32,
     warned: std::collections::HashSet<String>,
@@ -284,6 +289,7 @@ impl App {
             ),
             test_extinguish: args.extinguish,
             test_alarm: args.alarm.clone(),
+            open_houses: Default::default(),
             test_secs: args.sim_seconds as u32,
             warned: Default::default(),
             unknown: Default::default(),
@@ -1081,6 +1087,7 @@ impl App {
         );
         self.rescued = 0;
         self.civilians = None;
+        self.open_houses.clear();
         self.hud.menu = None;
         self.hud.layouts = None;
         self.hud.textures.clear();
@@ -1509,6 +1516,7 @@ impl App {
                 spawner: &mut spawner,
                 next_id: &mut self.next_id,
                 hydrants: &self.street.hydrants,
+                open_houses: &self.open_houses,
                 dummies: &mut self.dummies,
                 next_sound: &mut self.next_sound,
                 objectives: &mut self.objectives,
@@ -1698,7 +1706,8 @@ impl App {
             street::pick_hydrant(&barriers, origin, dir)
         })
         .or_else(|| street::pick_hydrant(&self.street.hydrants, origin, dir))
-        .or_else(|| self.fires.pick(origin, dir))
+        .or_else(|| self.pick_house(origin, dir))
+        .or_else(|| self.pick_object(origin, dir))
         .map(|x| x.1)
     }
 
@@ -1827,7 +1836,7 @@ impl App {
                 Some(Action::ReturnToBase) => false,
                 Some(Action::FlyTo(..)) => v.flight.is_none(),
                 Some(Action::HeliFollow(_)) => v.follow.is_none(),
-                Some(Action::Install(_)) => v.actions.elapsed >= 3.0,
+                Some(Action::Install(_) | Action::InstallAt(_)) => v.actions.elapsed >= 3.0,
                 Some(Action::BasketUp) | Some(Action::BasketDown(_)) => {
                     !v.ladder.as_ref().is_some_and(|l| l.moving())
                 }
@@ -1856,10 +1865,21 @@ impl App {
                     }
                 }
                 Action::HeliFollow(t) => v.follow = v.flies.then_some(*t),
-                Action::Install(on) => v.installed = *on,
+                Action::Install(on) => {
+                    v.installed = *on;
+                    v.install_target = None;
+                }
+                Action::InstallAt(h) => {
+                    v.installed = true;
+                    v.install_target = Some(*h);
+                }
                 Action::BasketUp => {
                     if let Some(l) = &mut v.ladder {
-                        l.goal = l.goal.or(Some(l.lookout()));
+                        let to = v
+                            .install_target
+                            .and_then(|h| window_in_reach(l, &v.transform, &world, h))
+                            .unwrap_or_else(|| l.lookout());
+                        l.goal = l.goal.or(Some(to));
                     }
                 }
                 Action::BasketDown(at) => {
@@ -1996,9 +2016,12 @@ impl App {
             }
             let finished = match &self.persons[pi].actions.current {
                 None => true,
-                Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => {
-                    !self.persons[pi].is_moving()
-                }
+                Some(
+                    Action::Move(_)
+                    | Action::MoveToObject(_)
+                    | Action::EnterHouse(_)
+                    | Action::LeaveHouse,
+                ) => !self.persons[pi].is_moving(),
                 Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
                 _ => true,
             };
@@ -2031,6 +2054,7 @@ impl App {
                             *n += 1;
                             let p = &mut self.persons[pi];
                             p.in_vehicle = None;
+                            p.outdoors();
                             p.position = spot;
                             p.heading = heading;
                             p.place(&world.map);
@@ -2040,11 +2064,28 @@ impl App {
                 Action::Move(to) => {
                     let p = &mut self.persons[pi];
                     if p.in_vehicle.is_none() {
-                        p.walk_to(&world.nav_person, *to);
+                        p.walk_to(&world, *to);
                     }
                 }
+                Action::EnterHouse(h) => self.enter_house(pi, *h, &world),
+                Action::LeaveHouse => self.leave_house(pi, &world),
                 Action::MoveToObject(t) => {
                     let me = self.persons[pi].position;
+                    // to somebody (or a fire) in a house
+                    let inside = self
+                        .persons
+                        .iter()
+                        .find(|p| p.id == *t)
+                        .and_then(|p| Some((p.house?.0, p.position)))
+                        .or_else(|| self.fire_in_my_house(pi, *t as i64, &world));
+                    if let Some((h, at)) = inside {
+                        let d = (me - at).normalize_or(V2::X) * 45.0;
+                        let nav = &world.houses[h].nav;
+                        let spot = if nav.is_free(at + d) { at + d } else { at };
+                        self.persons[pi].walk_into(&world, spot, Some(h));
+                        self.persons[pi].actions.current = Some(next);
+                        continue;
+                    }
                     let fire = self
                         .fires
                         .nearest_fire(*t as i64, Vec3::new(me.x, me.y, 0.0));
@@ -2078,7 +2119,7 @@ impl App {
                         })
                     };
                     if let Some(spot) = spot {
-                        self.persons[pi].walk_to(&world.nav_person, spot);
+                        self.persons[pi].walk_to(&world, spot);
                     }
                 }
                 Action::EnterCar(vid) => {
@@ -2088,6 +2129,7 @@ impl App {
                         if close && used < v.capacity {
                             self.load_patient(pid, *vid);
                             self.persons[pi].in_vehicle = Some(*vid);
+                            self.persons[pi].outdoors();
                             self.persons[pi].stop();
                             self.selected_persons.retain(|x| *x != pid);
                         }
@@ -2120,14 +2162,13 @@ impl App {
                 Action::UnloadPerson => {
                     let (spot, heading) = (self.persons[pi].position, self.persons[pi].heading);
                     let ahead = spot + V2::from_angle(heading) * 70.0;
-                    let ahead = if world.nav_person.is_free(ahead) {
-                        ahead
-                    } else {
-                        spot
-                    };
+                    let house = self.persons[pi].house;
+                    let nav = house.map_or(&world.nav_person, |h| &world.houses[h.0].nav);
+                    let ahead = if nav.is_free(ahead) { ahead } else { spot };
                     for p in &mut self.persons {
                         if p.carried_by == Some(pid) {
                             p.carried_by = None;
+                            p.house = house;
                             p.position = ahead;
                             p.place(&world.map);
                         }
@@ -2320,7 +2361,7 @@ impl App {
                 if boarding >= free {
                     break;
                 }
-                if p.walk_to(&world.nav_person, spot) {
+                if p.walk_to(&world, spot) {
                     p.task = Task::Boarding(vid);
                     boarding += 1;
                 }
@@ -2339,7 +2380,7 @@ impl App {
             .filter(|p| ids.contains(&p.id))
             .zip(spots)
         {
-            failed |= !p.walk_to(&world.nav_person, spot);
+            failed |= !p.walk_to(&world, spot);
         }
         if failed {
             self.toast("Can't get there on foot");
@@ -2418,6 +2459,7 @@ impl App {
         self.run_actions(dt);
         self.ladders(dt);
         self.hold_equipment();
+        self.look_inside();
         let mut boarded = Vec::new();
         for p in &mut self.persons {
             if p.in_vehicle.is_some() || p.carried_by.is_some() {
@@ -2683,6 +2725,7 @@ impl App {
                 || (p.arrested_by == Some(carrier) && p.in_vehicle.is_none());
             if room && mine {
                 p.carried_by = None;
+                p.outdoors();
                 p.stop();
                 p.in_vehicle = Some(vehicle);
                 p.patient = true;
@@ -2696,17 +2739,20 @@ impl App {
             let Some(carrier) = self.persons[i].carried_by else {
                 continue;
             };
-            let place = self
-                .persons
-                .iter()
-                .find(|c| c.id == carrier)
-                .map(|c| (c.position, c.heading));
+            let place = self.persons.iter().find(|c| c.id == carrier).map(|c| {
+                let up = c.basket.map(|_| c.transform.w_axis.z);
+                (c.position, c.heading, c.house, up)
+            });
             let p = &mut self.persons[i];
             match place {
-                Some((at, heading)) => {
+                Some((at, heading, house, up)) => {
+                    p.house = house;
                     p.position = at;
                     p.heading = heading;
                     p.place(&world.map);
+                    if let Some(z) = up {
+                        p.transform.w_axis.z = z;
+                    }
                     p.transform.w_axis.z += STRETCHER_HEIGHT;
                 }
                 None => p.carried_by = None,
@@ -2977,7 +3023,10 @@ impl App {
     }
 
     fn frame_scene(&self) -> FrameScene {
-        let mut scene = FrameScene::default();
+        let mut scene = FrameScene {
+            open_houses: self.open_houses.clone(),
+            ..Default::default()
+        };
         self.fires.draw(&mut scene.particles);
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
@@ -2987,7 +3036,7 @@ impl App {
         for p in self
             .persons
             .iter()
-            .filter(|p| p.in_vehicle.is_none() && !p.hidden)
+            .filter(|p| p.in_vehicle.is_none() && !p.hidden && !p.unseen)
         {
             p.draw(&mut scene, self.selected_persons.contains(&p.id));
         }
@@ -3230,9 +3279,8 @@ impl App {
         let (origin, dir) = self.pointer_ray(pos, rect, aspect);
         if response.clicked() && self.targeting.is_some() {
             let name = self.targeting.take().unwrap_or_default();
-            let ground = units::pick_ground(&world.map, origin, dir);
+            let (ground, pos) = self.pick_spot(world, origin, dir);
             let target = self.pick_actor(origin, dir).map(|id| id as i64);
-            let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
             let target = target.unwrap_or(FLOOR_ID);
             let before = self
                 .vehicles
@@ -3311,9 +3359,8 @@ impl App {
             }
             // the game's own commands decide what a right-click does
             if self.commands.as_ref().is_some_and(|c| c.len() > 0) {
-                let ground = units::pick_ground(&world.map, origin, dir);
+                let (ground, pos) = self.pick_spot(world, origin, dir);
                 let target = self.pick_actor(origin, dir).map(|id| id as i64);
-                let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
                 if self.default_command(target.unwrap_or(FLOOR_ID), pos) {
                     self.radio_call("MoveTo");
                     if let Some(g) = ground {
