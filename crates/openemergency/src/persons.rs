@@ -439,6 +439,16 @@ impl Person {
                 transform: self.transform * hand,
             });
         }
+        for c in &self.asset.children {
+            // named ones only appear when a script says so
+            let on = self.script.children.get(&c.name).copied();
+            if on.unwrap_or(c.name.is_empty()) {
+                scene.dynamic.push(crate::world_renderer::DynamicModel {
+                    model: c.model.clone(),
+                    transform: self.transform * c.local,
+                });
+            }
+        }
         if self.health.injured && !self.health.dead() && self.carried_by.is_none() {
             // red while in danger, green once stable
             let k = self.health.life / MAX_LIFE;

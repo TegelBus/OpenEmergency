@@ -7,7 +7,7 @@ impl App {
     pub(super) fn look_inside(&mut self) {
         for p in &self.persons {
             if let Some((h, _)) = p.house {
-                if p.role == 2 && p.in_vehicle.is_none() {
+                if p.selectable && p.in_vehicle.is_none() {
                     self.open_houses.insert(h);
                 }
             }

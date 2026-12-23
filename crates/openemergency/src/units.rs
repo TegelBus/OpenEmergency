@@ -357,6 +357,10 @@ impl Vehicle {
     /// Add the vehicle's models, lights and rings to the frame.
     pub fn draw(&self, scene: &mut FrameScene, time: f32, selected: bool) {
         for part in &self.asset.parts {
+            // scripts switch named children on and off
+            if self.script.children.get(&part.name) == Some(&false) {
+                continue;
+            }
             let local = match part.kind {
                 PartKind::Wheel { steering } => {
                     let t = part.local.w_axis.truncate();
@@ -551,47 +555,63 @@ pub fn overtake(vehicles: &mut [Vehicle], nav: &NavGrid, dt: f32) {
     }
 }
 
-/// Where new units drive onto the map: a road cell close to the edge of the
-/// playable area, as near as possible to `towards`.
-pub fn entry_point(map: &Map, nav: &NavGrid, towards: Vec2) -> Option<(Vec2, f32)> {
-    let inner = map.borders.get(1).or(map.borders.first())?.bounds;
-    let margin = 1400.0;
-    let edge_dist = |p: Vec2| {
-        (p.x - inner[0])
-            .min(inner[3] - p.x)
-            .min(p.y - inner[1])
-            .min(inner[4] - p.y)
-    };
+/// Units that are ordered come from at least this far away.
+const ARRIVAL: f32 = 9000.0;
+
+/// The roads onto the map, as far out as they go, that lead to `towards`.
+fn roads_in(nav: &NavGrid, towards: Vec2) -> Vec<Vec2> {
     let reachable = nav.reachable(nav.near_road(towards));
-    let mut best: Option<(f32, Vec2)> = None;
+    let edge = |x: usize, y: usize| x.min(y).min(nav.width - 1 - x).min(nav.height - 1 - y);
+    let mut cells: Vec<(usize, Vec2)> = Vec::new();
     for pass in 0..2 {
         for y in 0..nav.height {
             for x in 0..nav.width {
-                let ok =
-                    reachable[y * nav.width + x] && (pass == 1 || nav.is_road(nav.center(x, y)));
-                if !ok {
-                    continue;
-                }
                 let p = nav.center(x, y);
-                let e = edge_dist(p);
-                if !(0.0..margin).contains(&e) {
-                    continue;
-                }
-                let score = p.distance(towards);
-                if best.is_none_or(|b| score < b.0) {
-                    best = Some((score, p));
+                if reachable[y * nav.width + x] && (pass == 1 || nav.is_road(p)) {
+                    cells.push((edge(x, y), p));
                 }
             }
         }
-        if best.is_some() {
+        if !cells.is_empty() {
             break;
         }
     }
-    let p = best?.1;
-    // face into the map
-    let center = Vec2::new((inner[0] + inner[3]) / 2.0, (inner[1] + inner[4]) / 2.0);
-    let d = center - p;
-    Some((p, d.y.atan2(d.x)))
+    // the outermost cell of every road that comes near the edge
+    cells.sort_by_key(|c| c.0);
+    let first = cells.first().map_or(0, |c| c.0);
+    let mut gates: Vec<Vec2> = Vec::new();
+    for reach in [450.0, 2400.0] {
+        let near = (reach / nav.cell) as usize + first;
+        for (e, p) in &cells {
+            if *e <= near && gates.iter().all(|g| g.distance(*p) > 2000.0) {
+                gates.push(*p);
+            }
+        }
+        if gates.len() > 1 {
+            break;
+        }
+    }
+    gates
+}
+
+/// Where an ordered unit drives onto the map: the nearest road in, but far
+/// enough from `towards` for the unit to really come driving.
+pub fn entry_point(nav: &NavGrid, towards: Vec2) -> Option<Vec2> {
+    let gates = roads_in(nav, towards);
+    let far = |g: &Vec2| g.distance(towards);
+    gates
+        .iter()
+        .copied()
+        .filter(|g| far(g) >= ARRIVAL)
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .or_else(|| gates.into_iter().max_by(|a, b| far(a).total_cmp(&far(b))))
+}
+
+/// The nearest way off the map.
+pub fn exit_point(nav: &NavGrid, from: Vec2) -> Option<Vec2> {
+    roads_in(nav, from)
+        .into_iter()
+        .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
 }
 
 /// The point where a ray first hits the terrain.

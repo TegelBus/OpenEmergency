@@ -50,6 +50,16 @@ pub struct PersonAsset {
     pub role: i32,
     pub gender: i32,
     pub squad_type: i32,
+    /// Things that hang on the person (a mod's stretcher), by name.
+    pub children: Vec<PersonChild>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersonChild {
+    pub name: String,
+    pub model: Arc<ModelAsset>,
+    /// Relative to the person's feet.
+    pub local: Mat4,
 }
 
 /// World matrices of every bone, relative to the person's feet.
@@ -179,7 +189,22 @@ pub fn load_person(
             }
         }
     }
+    let mut children = Vec::new();
+    for part in proto.parts() {
+        let local = Mat4::from_translation(Vec3::from(part.position))
+            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
+        hang_on(
+            vfs,
+            textures,
+            &part.prototype,
+            &part.name,
+            local,
+            0,
+            &mut children,
+        );
+    }
     let mut person = PersonAsset {
+        children,
         prototype: prototype.to_string(),
         name,
         model: Arc::new(asset),
@@ -207,6 +232,48 @@ pub fn load_person(
     model.bounds = [-r, -r, 0.0, r, r, top];
     person.model = Arc::new(model);
     Ok(person)
+}
+
+/// Add the models of a child prototype and of its own children.
+fn hang_on(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    prototype: &str,
+    name: &str,
+    local: Mat4,
+    depth: usize,
+    out: &mut Vec<PersonChild>,
+) {
+    let proto = vfs
+        .read(prototype)
+        .ok()
+        .and_then(|d| Prototype::parse(&d).ok());
+    let Some(proto) = proto.filter(|_| depth < 4) else {
+        return;
+    };
+    let model = proto
+        .model_name()
+        .and_then(|m| crate::load_model(vfs, textures, m).ok());
+    if let Some(model) = model.filter(|m| !m.skinned) {
+        out.push(PersonChild {
+            name: name.to_string(),
+            model: Arc::new(model),
+            local,
+        });
+    }
+    for part in proto.parts() {
+        let t = Mat4::from_translation(Vec3::from(part.position))
+            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
+        hang_on(
+            vfs,
+            textures,
+            &part.prototype,
+            name,
+            local * t,
+            depth + 1,
+            out,
+        );
+    }
 }
 
 fn track_index(anim: &Animation, name: &str, guess: usize) -> Option<usize> {

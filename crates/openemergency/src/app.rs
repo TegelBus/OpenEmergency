@@ -1250,10 +1250,17 @@ impl App {
             }
         };
         let to = V2::new(dest.x, dest.y);
-        let Some((mut start, heading)) = units::entry_point(&world.map, &world.nav, to) else {
+        let Some(mut start) = units::entry_point(&world.nav, to) else {
             self.toast("There is no road onto this map");
             return;
         };
+        // facing the way it will go
+        let heading = world
+            .nav
+            .find_path(start, to)
+            .and_then(|p| Some(*p.get(1)? - *p.first()?))
+            .unwrap_or(to - start);
+        let heading = heading.y.atan2(heading.x);
         // queue up behind units that are still at the entry
         let back = -V2::from_angle(heading);
         while self
@@ -1929,8 +1936,7 @@ impl App {
                 }
                 Action::ReturnToBase => {
                     let v = &mut self.vehicles[vi];
-                    if let Some((exit, _)) = units::entry_point(&world.map, &world.nav, v.position)
-                    {
+                    if let Some(exit) = units::exit_point(&world.nav, v.position) {
                         if v.flies {
                             v.flight = Some((exit, false));
                             v.leaving = true;
@@ -2420,7 +2426,7 @@ impl App {
             return;
         };
         let here = v.position;
-        if let Some((exit, _)) = units::entry_point(&world.map, &world.nav, here) {
+        if let Some(exit) = units::exit_point(&world.nav, here) {
             if v.drive_to(&world.nav, exit) {
                 v.leaving = true;
             }

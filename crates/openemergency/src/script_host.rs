@@ -2215,7 +2215,13 @@ impl Host for ScriptWorld<'_> {
                 let on = self
                     .script_state(id)
                     .and_then(|s| s.children.get(&child.to_lowercase()).copied());
-                return Ok(Value::Bool(on.unwrap_or(false)));
+                // what a vehicle has is there until a script hides it
+                let there = matches!(ent, Ent::Vehicle(i) if self.vehicles[i]
+                    .asset
+                    .parts
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&child)));
+                return Ok(Value::Bool(on.unwrap_or(there)));
             }
             _ => {}
         }

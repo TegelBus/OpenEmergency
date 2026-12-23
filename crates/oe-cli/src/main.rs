@@ -343,6 +343,22 @@ fn cmd_map_find(path: &Path, find: &str) -> Result<()> {
             println!("{} \"{}\" at {x:.0} {y:.0} {z:.0}", o.prototype, o.name);
         }
     }
+    for a in &map.areas {
+        if a.name.to_lowercase().contains(&find) && !a.name.is_empty() {
+            let at = |i: usize, f: fn(f32, f32) -> f32| {
+                a.points.iter().map(|p| p[i]).reduce(f).unwrap_or(0.0)
+            };
+            println!(
+                "area \"{}\" ({}) from {:.0} {:.0} to {:.0} {:.0}",
+                a.name,
+                a.class,
+                at(0, f32::min),
+                at(1, f32::min),
+                at(0, f32::max),
+                at(1, f32::max)
+            );
+        }
+    }
     Ok(())
 }
 
