@@ -11,6 +11,7 @@ name = "oe"
 path = "src/main.rs"
 
 [dependencies]
+glam = "0.30"
 oe-script.workspace = true
 oe-formats.workspace = true
 oe-vfs.workspace = true

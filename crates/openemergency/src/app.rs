@@ -151,6 +151,8 @@ pub struct App {
     incident_rng: crate::particles::Rng,
     test_extinguish: bool,
     test_alarm: Option<String>,
+    /// (test) how long to follow the alarmed vehicles, in seconds
+    test_secs: u32,
     warned: std::collections::HashSet<String>,
     unknown: std::collections::BTreeSet<String>,
     command_icons: HashMap<String, Option<egui::TextureHandle>>,
@@ -282,6 +284,7 @@ impl App {
             ),
             test_extinguish: args.extinguish,
             test_alarm: args.alarm.clone(),
+            test_secs: args.sim_seconds as u32,
             warned: Default::default(),
             unknown: Default::default(),
             command_icons: HashMap::new(),
@@ -2579,15 +2582,9 @@ impl App {
         let to = Vec3::new(self.camera.target.x, self.camera.target.y, 0.0);
         let ok = self.run_command(cmd, Some(FLOOR_ID), to);
         println!("{cmd} -> {ok}");
-        for t in [5.0, 15.0, 30.0] {
-            step(
-                self,
-                if t == 5.0 {
-                    5.0
-                } else {
-                    t - 5.0 - if t == 30.0 { 10.0 } else { 0.0 }
-                },
-            );
+        for t in 1..=self.test_secs.max(30) / 10 {
+            let t = t * 10;
+            step(self, 10.0);
             let out: Vec<String> = self
                 .vehicles
                 .iter()
@@ -2595,12 +2592,14 @@ impl App {
                 .map(|v| {
                     let inside = self.persons.iter().filter(|p| p.rides_in(v.id)).count();
                     format!(
-                        "{} {} ({} inside, at {:.0},{:.0})",
+                        "{} {} ({} inside, at {:.0},{:.0} speed {:.0}, {} to go)",
                         v.name,
                         v.actions.current_name(),
                         inside,
                         v.position.x,
-                        v.position.y
+                        v.position.y,
+                        v.speed,
+                        v.path.len() - v.next
                     )
                 })
                 .collect();
@@ -3235,6 +3234,11 @@ impl App {
             let target = self.pick_actor(origin, dir).map(|id| id as i64);
             let pos = ground.map_or(Vec3::ZERO, |g| Vec3::new(g.x, g.y, 0.0));
             let target = target.unwrap_or(FLOOR_ID);
+            let before = self
+                .vehicles
+                .iter()
+                .filter(|v| !v.actions.is_idle())
+                .count();
             // a command for the ground (alarming, moving) also works when
             // the click lands on a house, a car or a person there
             let ok = self.run_command(&name, Some(target), pos)
@@ -3245,7 +3249,16 @@ impl App {
                     self.order_marker = Some((g, 0.0));
                 }
                 if name.to_lowercase().contains("alarm") {
-                    self.toast("Alarm given: the crew turns out and drives with blue lights");
+                    let out = self
+                        .vehicles
+                        .iter()
+                        .filter(|v| !v.actions.is_idle())
+                        .count();
+                    self.toast(if out > before {
+                        "Alarm given: the crew turns out and drives with blue lights"
+                    } else {
+                        "No vehicle free for this alarm"
+                    });
                 }
             } else {
                 self.toast("Not possible here");
@@ -3566,6 +3579,9 @@ impl App {
     /// Select the units of group `g` (what is still around).
     fn select_group(&mut self, g: usize) {
         let ids = self.groups[g].clone();
+        // show what the group can do, not the vehicle menu
+        self.hud.menu = None;
+        self.hud.page = 0;
         self.selected = None;
         self.group.clear();
         self.selected_persons.clear();

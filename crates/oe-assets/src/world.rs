@@ -218,6 +218,9 @@ impl Loader<'_> {
             return;
         }
         let Some(info) = self.prototype(proto) else {
+            if depth == 0 && std::env::var_os("OE_STAND_INS").is_some() {
+                blockers.extend(stand_in(proto, &transform));
+            }
             return;
         };
         if let Some(mi) = info.model {
@@ -351,6 +354,30 @@ pub fn load_world(
         actors,
         stats,
     })
+}
+
+/// (test) roughly what an object that isn't on this computer would block, to
+/// try out routes on a mod's map without having all of the mod.
+fn stand_in(proto: &str, transform: &Mat4) -> Option<Footprint> {
+    let p = proto.to_lowercase();
+    let half = [
+        ("houses/", [600.0, 500.0]),
+        ("/garages/", [180.0, 300.0]),
+        ("/fences/", [150.0, 8.0]),
+        ("/walls/", [150.0, 15.0]),
+        ("/hedges/", [100.0, 40.0]),
+        ("/trees/", [15.0, 15.0]),
+        ("/vehicles/", [220.0, 90.0]),
+        ("/industry/", [150.0, 150.0]),
+        ("/construction/", [60.0, 60.0]),
+        ("/lanterns/", [20.0, 20.0]),
+        ("/park/", [40.0, 40.0]),
+    ]
+    .iter()
+    .find(|(k, _)| p.contains(k))?
+    .1;
+    let b = [-half[0], -half[1], 0.0, half[0], half[1], 300.0];
+    Some(Footprint::from_bounds(b, transform))
 }
 
 /// Objects vehicles have to drive around.

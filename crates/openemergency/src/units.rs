@@ -559,7 +559,7 @@ pub fn entry_point(map: &Map, nav: &NavGrid, towards: Vec2) -> Option<(Vec2, f32
             .min(p.y - inner[1])
             .min(inner[4] - p.y)
     };
-    let reachable = nav.reachable(towards);
+    let reachable = nav.reachable(nav.near_road(towards));
     let mut best: Option<(f32, Vec2)> = None;
     for pass in 0..2 {
         for y in 0..nav.height {

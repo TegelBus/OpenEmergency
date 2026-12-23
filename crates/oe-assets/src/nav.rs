@@ -62,6 +62,8 @@ pub struct NavGrid {
     pub cost: Vec<u8>,
     /// Cells that cost at most this are road.
     pub road_cost: u8,
+    /// Which cells are connected; see `find_path`.
+    pub regions: std::sync::OnceLock<(Vec<u32>, Vec<usize>)>,
 }
 
 /// Cost of a cell on one of the map's streets.
@@ -225,6 +227,7 @@ impl NavGrid {
             height,
             cost,
             road_cost: if map.streets.is_empty() { 9 } else { STREET },
+            regions: Default::default(),
         }
     }
 
@@ -354,9 +357,115 @@ impl NavGrid {
         })
     }
 
-    /// Shortest path from `from` to `to`, straightened. The end point moves
-    /// to the nearest free spot if `to` is blocked.
+    /// [`Self::count_regions`], worked out once.
+    fn regions(&self) -> &(Vec<u32>, Vec<usize>) {
+        self.regions.get_or_init(|| self.count_regions())
+    }
+
+    /// Number the areas of cells that are connected to each other (0 =
+    /// blocked) and count the cells of each.
+    fn count_regions(&self) -> (Vec<u32>, Vec<usize>) {
+        let w = self.width;
+        let mut label = vec![0u32; w * self.height];
+        let mut sizes = vec![0usize];
+        let mut stack = Vec::new();
+        for i in 0..label.len() {
+            if label[i] != 0 || self.cost[i] == BLOCKED {
+                continue;
+            }
+            let id = sizes.len() as u32;
+            sizes.push(0);
+            label[i] = id;
+            stack.push(i);
+            while let Some(c) = stack.pop() {
+                sizes[id as usize] += 1;
+                let (x, y) = (c % w, c / w);
+                let mut visit = |n: usize| {
+                    if label[n] == 0 && self.cost[n] != BLOCKED {
+                        label[n] = id;
+                        stack.push(n);
+                    }
+                };
+                if x > 0 {
+                    visit(c - 1);
+                }
+                if x + 1 < w {
+                    visit(c + 1);
+                }
+                if y > 0 {
+                    visit(c - w);
+                }
+                if y + 1 < self.height {
+                    visit(c + w);
+                }
+            }
+        }
+        (label, sizes)
+    }
+
+    /// The cell of region `id` nearest to `p`; `off_road` is how much
+    /// further away a road may be and still be preferred.
+    fn nearest_in(&self, label: &[u32], id: u32, p: Vec2, off_road: f32) -> Option<Vec2> {
+        let mut best: Option<(f32, Vec2)> = None;
+        for (i, l) in label.iter().enumerate() {
+            if *l != id {
+                continue;
+            }
+            let c = self.center(i % self.width, i / self.width);
+            let road = self.cost[i] <= self.road_cost;
+            let d = c.distance(p) + if road { 0.0 } else { off_road };
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, c));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// The spot nearest to `p` that is connected to most of the map.
+    pub fn near_road(&self, p: Vec2) -> Vec2 {
+        let (label, sizes) = self.regions();
+        (1..sizes.len())
+            .max_by_key(|&i| sizes[i])
+            .and_then(|main| self.nearest_in(label, main as u32, p, 0.0))
+            .unwrap_or(p)
+    }
+
+    /// Path from `from` to `to`, straightened. If the two are not connected
+    /// the path still leads as close as one can get: out of a closed yard or
+    /// a garage onto the road first, and to the nearest spot that can be
+    /// reached when the target is fenced in (a garden behind a house).
     pub fn find_path(&self, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+        let (label, sizes) = self.regions();
+        let id_at = |p: Vec2| {
+            let p = if self.is_free(p) {
+                p
+            } else {
+                self.nearest_free(p)?
+            };
+            let (x, y) = self.cell_of(p)?;
+            Some(label[y * self.width + x])
+        };
+        let main = (1..sizes.len()).max_by_key(|&i| sizes[i])? as u32;
+        let here = id_at(from)?;
+        if id_at(to)? == here {
+            return self.connected_path(from, to);
+        }
+        // a real part of the map (an island), not just a yard?
+        let yard = 5_000_000.0 / (self.cell * self.cell);
+        if here == main || sizes[here as usize] as f32 > yard {
+            let goal = self.nearest_in(label, here, to, 0.0)?;
+            return self.connected_path(from, goal);
+        }
+        let exit = self.nearest_in(label, main, from, 400.0)?;
+        let goal = self.nearest_in(label, main, to, 0.0)?;
+        let mut path = vec![from];
+        path.extend(self.connected_path(exit, goal)?);
+        Some(path)
+    }
+
+    /// Shortest path over free cells. The ends move to the nearest free
+    /// spot if they are blocked.
+    pub fn connected_path(&self, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
         let start = if self.is_free(from) {
             from
         } else {
@@ -475,6 +584,7 @@ mod tests {
             height: h,
             cost: vec![10; w * h],
             road_cost: 9,
+            regions: Default::default(),
         };
         for y in 0..h {
             for x in 0..w {
@@ -521,6 +631,35 @@ mod tests {
         let r = g.reachable(Vec2::new(250.0, 250.0));
         assert!(r[5 * 20 + 5]);
         assert!(!r[5 * 20 + 15]);
+    }
+
+    /// A fenced yard of 3 x 3 cells in a big field.
+    fn grid_with_yard() -> NavGrid {
+        let mut g = open_grid(60, 60);
+        for i in 5..10 {
+            for (x, y) in [(i, 5), (i, 9), (5, i), (9, i)] {
+                g.cost[y * 60 + x] = BLOCKED;
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn drives_as_close_as_possible_to_a_fenced_target() {
+        let g = grid_with_yard();
+        let p = g
+            .find_path(Vec2::new(4050.0, 4050.0), Vec2::new(750.0, 750.0))
+            .unwrap();
+        assert!(p.last().unwrap().distance(Vec2::new(750.0, 750.0)) < 500.0);
+    }
+
+    #[test]
+    fn gets_out_of_a_closed_yard() {
+        let g = grid_with_yard();
+        let to = Vec2::new(4050.0, 4050.0);
+        let p = g.find_path(Vec2::new(750.0, 750.0), to).unwrap();
+        assert_eq!(p[0], Vec2::new(750.0, 750.0));
+        assert_eq!(*p.last().unwrap(), to);
     }
 
     #[test]

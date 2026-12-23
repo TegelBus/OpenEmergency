@@ -59,7 +59,12 @@ enum Command {
         game: GameArgs,
     },
     /// Show what is inside a map (.e4m)
-    Map { map: PathBuf },
+    Map {
+        map: PathBuf,
+        /// List the objects whose prototype contains this
+        #[arg(long)]
+        find: Option<String>,
+    },
     /// Load a whole map with all its objects and report what's missing
     World {
         #[command(flatten)]
@@ -67,6 +72,9 @@ enum Command {
         /// Map path inside the game, e.g. Maps/freeplay.e4m
         #[arg(default_value = "Maps/freeplay.e4m")]
         map: String,
+        /// Plan a route from every named vehicle to every house
+        #[arg(long)]
+        routes: bool,
     },
     /// Show the tree inside a prototype (.e4p)
     Proto { prototype: PathBuf },
@@ -125,8 +133,11 @@ fn main() -> Result<()> {
         Command::Obj { model, output } => cmd_obj(&model, output),
         Command::Scan { game } => cmd_scan(&game),
         Command::Api { game, out } => cmd_api(&game, out),
-        Command::Map { map } => cmd_map(&map),
-        Command::World { game, map } => cmd_world(&game, &map),
+        Command::Map { map, find } => match find {
+            Some(f) => cmd_map_find(&map, &f),
+            None => cmd_map(&map),
+        },
+        Command::World { game, map, routes } => cmd_world(&game, &map, routes),
         Command::Proto { prototype } => cmd_proto(&prototype),
         Command::Units { game } => cmd_units(&game),
         Command::Scripts { game } => cmd_scripts(&game),
@@ -318,6 +329,18 @@ fn cmd_api(args: &GameArgs, out: Option<PathBuf>) -> Result<()> {
             println!("  base classes:     {}", usage.base_classes.len());
             println!("  static functions: {}", usage.static_calls.len());
             println!("  methods:          {}", usage.methods.len());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_map_find(path: &Path, find: &str) -> Result<()> {
+    let map = oe_formats::e4m::Map::parse(&std::fs::read(path)?)?;
+    let find = find.to_lowercase();
+    for o in &map.objects {
+        if o.prototype.to_lowercase().contains(&find) {
+            let [x, y, z] = o.position;
+            println!("{} \"{}\" at {x:.0} {y:.0} {z:.0}", o.prototype, o.name);
         }
     }
     Ok(())
@@ -539,10 +562,45 @@ fn cmd_vehicle(args: &GameArgs, prototype: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_world(args: &GameArgs, map: &str) -> Result<()> {
+/// Can the units of the map get to every house?
+fn check_routes(world: &oe_assets::world::WorldAsset) -> Result<()> {
+    let at = |o: &oe_formats::e4m::MapObject| glam::Vec2::new(o.position[0], o.position[1]);
+    let objects = &world.map.objects;
+    let houses: Vec<_> = objects
+        .iter()
+        .filter(|o| o.prototype.to_lowercase().contains("houses/"))
+        .collect();
+    let units = world.actors.iter().map(|&i| &objects[i]).filter(|o| {
+        o.prototype.to_lowercase().contains("/vehicles/")
+            && !o.name.is_empty()
+            && !o.name.eq_ignore_ascii_case("unnamed")
+    });
+    for u in units {
+        let (mut direct, mut any, mut far) = (0, 0, 0.0f32);
+        for h in &houses {
+            direct += world.nav.connected_path(at(u), at(h)).is_some() as usize;
+            if let Some(p) = world.nav.find_path(at(u), at(h)) {
+                any += 1;
+                far = far.max(p.last().map_or(0.0, |e| e.distance(at(h))));
+            }
+        }
+        println!(
+            "{:<16} {direct}/{} houses directly, {any} in the end (stops within {:.0} m)",
+            u.name,
+            houses.len(),
+            far / 100.0
+        );
+    }
+    Ok(())
+}
+
+fn cmd_world(args: &GameArgs, map: &str, routes: bool) -> Result<()> {
     let (vfs, label) = open_vfs(args)?;
     let start = std::time::Instant::now();
     let world = oe_assets::load_world(&vfs, map, &|_, _| {}).map_err(anyhow::Error::msg)?;
+    if routes {
+        return check_routes(&world);
+    }
     let s = &world.stats;
     println!(
         "{map} ({label}) loaded in {:.1}s",
