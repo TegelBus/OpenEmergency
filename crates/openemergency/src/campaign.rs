@@ -1,0 +1,1342 @@
+//! The campaign: which missions there are, their texts, and how a mission's
+//! script is run. (Part of `App`.)
+
+use std::collections::{BTreeSet, HashSet};
+
+use super::*;
+use crate::mission::{fall, Event, MissionState, View};
+use crate::persons::MAX_LIFE;
+use oe_formats::e4m::Trigger;
+use oe_formats::modinfo::decode_text;
+use oe_script::{Instance, Program, Value};
+
+/// A mission as `Specs/campaign.xml` has it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CampaignMission {
+    /// Id of the title.
+    pub name: String,
+    pub index: i32,
+    pub order: i32,
+    pub budget: i64,
+    pub map: String,
+    pub script: String,
+    pub tutorial: bool,
+}
+
+/// Everything the game says, by id.
+pub type Texts = HashMap<String, String>;
+
+fn plain(path: &str) -> String {
+    let path = path.to_lowercase().replace('\\', "/");
+    let path = path.trim_start_matches("mod:");
+    path.trim_start_matches("base:").to_string()
+}
+
+pub fn read_campaign(text: &str) -> Vec<CampaignMission> {
+    let mut all: Vec<CampaignMission> = Vec::new();
+    for t in oe_formats::emitter::xml_tags(text) {
+        if !t.name.eq_ignore_ascii_case("mission") {
+            continue;
+        }
+        let get = |k: &str| t.attrs.get(k).cloned().unwrap_or_default();
+        let number = |k: &str| get(k).trim().parse::<i64>().unwrap_or(0);
+        if get("map").is_empty() || get("script").is_empty() {
+            continue;
+        }
+        all.push(CampaignMission {
+            name: get("name"),
+            index: number("index") as i32,
+            order: number("order") as i32,
+            // some missions start with units that are there already
+            budget: number("budget").max(number("transevacbudget")),
+            map: plain(&get("map")),
+            script: plain(&get("script")),
+            tutorial: number("tutorial") != 0,
+        });
+    }
+    all.sort_by_key(|m| (!m.tutorial, m.order));
+    all
+}
+
+/// `<string name="ID">text</string>`, with `\n` for a new line.
+pub fn read_strings(text: &str, into: &mut Texts) {
+    for part in text.split("<string ").skip(1) {
+        let Some((head, rest)) = part.split_once('>') else {
+            continue;
+        };
+        let Some(name) = head
+            .split_once("name")
+            .and_then(|(_, r)| r.split('"').nth(1))
+        else {
+            continue;
+        };
+        let body = rest.split("</string").next().unwrap_or_default();
+        let body = body
+            .replace("\\n", "\n")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        into.insert(name.to_string(), body.trim().to_string());
+    }
+}
+
+/// The texts in the best language there is.
+pub fn load_texts(vfs: &Vfs) -> Texts {
+    let mut texts = Texts::new();
+    // the later one wins
+    for language in ["fr", "de", "en"] {
+        let folder = format!("lang/{language}/");
+        for key in vfs.files().into_keys() {
+            let Some(file) = key.strip_prefix(folder.as_str()) else {
+                continue;
+            };
+            if file.contains('/') || !file.ends_with(".xml") {
+                continue;
+            }
+            if let Ok(data) = vfs.read(key) {
+                read_strings(&decode_text(&data), &mut texts);
+            }
+        }
+    }
+    texts
+}
+
+/// How a mission ended.
+pub(super) struct Outcome {
+    pub won: bool,
+    pub reason: String,
+    pub comment: String,
+    pub efficiency: f32,
+    pub persons: f32,
+    pub things: f32,
+    pub time: f32,
+    pub money: i64,
+}
+
+/// Something without wheels or legs of its own that follows a path.
+struct Mover {
+    points: Vec<Vec3>,
+    next: usize,
+    speed: f32,
+}
+
+/// The mission being played.
+pub struct MissionRun {
+    program: Program,
+    instance: Instance,
+    pub info: CampaignMission,
+    trigger_wait: f32,
+    state_wait: f32,
+    movers: HashMap<u32, Mover>,
+    /// Problems already reported.
+    errors: BTreeSet<String>,
+    /// Who the script knows to have arrived.
+    pub(super) outcome: Option<Outcome>,
+    /// Show the order first.
+    pub briefing: bool,
+}
+
+/// One unit of a script's speed, in the map's units per second.
+const SPEED: f32 = 100.0;
+
+/// What the script of a mission says about an action about to start.
+#[derive(PartialEq, Clone, Copy)]
+pub(super) enum Verdict {
+    Go,
+    Skip,
+    Clear,
+}
+
+impl App {
+    /// The text for an id; anything else stays as it is.
+    pub(super) fn text(&self, id: &str) -> String {
+        self.texts.get(id).cloned().unwrap_or(id.to_string())
+    }
+
+    pub(super) fn in_mission(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The campaign mission that plays on this map.
+    pub(super) fn mission_of(&self, map: &str) -> Option<&CampaignMission> {
+        let map = plain(map);
+        self.campaign.iter().find(|m| m.map == map)
+    }
+
+    pub(super) fn mission_title(&self, m: &CampaignMission) -> String {
+        let t = self.text(&m.name);
+        match t == m.name {
+            true if m.tutorial => "Tutorial".to_string(),
+            true => format!("Mission {}", m.index),
+            false => t,
+        }
+    }
+
+    /// Load the script of the mission on this map and let it begin.
+    pub(super) fn start_campaign_mission(&mut self, vfs: &Vfs) {
+        self.run = None;
+        let Some(info) = self.mission_of(&self.map_path).cloned() else {
+            return;
+        };
+        let Ok(data) = vfs.read(&info.script) else {
+            eprintln!("no script {}", info.script);
+            return;
+        };
+        let program = match Program::parse(&info.script, &decode_text(&data)) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("mission script {}: {e}", info.script);
+                return;
+            }
+        };
+        let object = program.objects().into_iter().rev().find_map(|(n, base)| {
+            let base = base.unwrap_or_default();
+            base.contains("MissionScript").then_some(n)
+        });
+        let Some(object) = object else {
+            eprintln!("{} has no mission", info.script);
+            return;
+        };
+        self.state = MissionState::new(true);
+        self.fires.ask = program.has_method(&object, "OnExplode");
+        let started = self.with_scripts(Vec3::ZERO, |_, w| program.instantiate(&object, w));
+        let instance = match started {
+            Some(Ok(i)) => i,
+            Some(Err(e)) => {
+                eprintln!("mission {object}: {e}");
+                return;
+            }
+            None => return,
+        };
+        self.hud.money = info.budget;
+        println!("mission {object} starts with {} to spend", info.budget);
+        self.run = Some(MissionRun {
+            program,
+            instance,
+            info,
+            trigger_wait: 0.0,
+            state_wait: 2.0,
+            movers: HashMap::new(),
+            errors: BTreeSet::new(),
+            outcome: None,
+            briefing: self.screenshot.is_none(),
+        });
+        self.state.count_people(&self.persons);
+        self.mission_call(Vec3::ZERO, "Start", Vec::new());
+        self.take_away();
+    }
+
+    pub(super) fn hears(&self, method: &str) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.program.has_method(&r.instance.object, method))
+    }
+
+    /// Call a function of the mission's script, if it has it.
+    pub(super) fn mission_call(
+        &mut self,
+        pos: Vec3,
+        method: &str,
+        args: Vec<Value>,
+    ) -> Option<Value> {
+        if !self.hears(method) {
+            return None;
+        }
+        let mut run = self.run.take()?;
+        let r = self.with_scripts(pos, |_, w| {
+            run.program.call_method(&mut run.instance, method, args, w)
+        });
+        let r = match r {
+            Some(Ok(v)) => Some(v),
+            Some(Err(e)) => {
+                let text = format!("{method}: {e}");
+                if run.errors.insert(text.clone()) {
+                    eprintln!("mission script {text}");
+                }
+                None
+            }
+            None => None,
+        };
+        self.run = Some(run);
+        r
+    }
+
+    fn handle(&self, id: u32) -> Value {
+        let class = if self.vehicles.iter().any(|v| v.id == id) {
+            "Vehicle"
+        } else if self.persons.iter().any(|p| p.id == id) {
+            "Person"
+        } else {
+            "GameObject"
+        };
+        Value::handle(class, id as i64)
+    }
+
+    // ---- one step ---------------------------------------------------------
+
+    /// Everything the mission has to hear about since the last step.
+    pub(super) fn mission_step(&mut self, dt: f32) {
+        if self.run.as_ref().is_none_or(|r| r.outcome.is_some()) {
+            return;
+        }
+        self.state.opened.menu = self.hud.menu.clone();
+        self.state.opened.placing = self.placing.map(|i| self.catalog[i].id.clone());
+        self.state.opened.command = self.targeting.clone();
+        self.state.update(dt);
+        self.state.count_people(&self.persons);
+        self.change_areas();
+        self.fire_news();
+        self.drop_things(dt);
+        self.move_along(dt);
+        self.arrivals();
+        for e in std::mem::take(&mut self.state.events) {
+            self.tell(e);
+        }
+        let run = self.run.as_mut().expect("a mission is running");
+        run.trigger_wait -= dt;
+        run.state_wait -= dt;
+        let (look, judge) = (run.trigger_wait <= 0.0, run.state_wait <= 0.0);
+        if look {
+            run.trigger_wait = 0.1;
+            self.check_triggers();
+            self.mission_call(Vec3::ZERO, "Update", Vec::new());
+        }
+        if judge {
+            if let Some(r) = self.run.as_mut() {
+                r.state_wait = 0.5;
+            }
+            self.judge();
+        }
+        self.take_away();
+        if let (Some(v), Some(w)) = (self.state.view, &self.world) {
+            self.camera = v.camera(&w.map);
+        }
+    }
+
+    /// Whoever comes near something radioactive carries it along; only the
+    /// suits of the ABC firefighters keep it out.
+    fn spread_poison(&mut self) {
+        let sources = self.state.poison.clone();
+        for (id, r) in sources {
+            let Ok(id) = u32::try_from(id) else { continue };
+            let Some(at) = self.place_of(id) else {
+                continue;
+            };
+            for p in &mut self.persons {
+                let near = p.on_foot() && p.position.distance(at.w_axis.truncate().truncate()) < r;
+                let suit = p.asset.prototype.to_lowercase().contains("abc");
+                if near && !suit && !p.health.dead() {
+                    p.health.contaminated = true;
+                }
+            }
+        }
+    }
+
+    fn tell(&mut self, e: Event) {
+        let none = Vec3::ZERO;
+        match e {
+            Event::Timer(name, time) => {
+                let args = vec![Value::str(&name), Value::Float(time as f64)];
+                self.mission_call(none, "OnTimer", args);
+            }
+            Event::CameraDone => {
+                self.mission_call(none, "OnCameraTransitionFinished", Vec::new());
+            }
+            Event::CountDownEnded => {
+                self.mission_call(none, "OnCountDownEnded", Vec::new());
+            }
+            Event::Physics(id) => {
+                let args = vec![self.handle(id)];
+                self.mission_call(none, "OnPhysicsEvent", args);
+            }
+            Event::Collision(a, b) => {
+                let args = vec![self.handle(a), self.handle(b)];
+                self.mission_call(none, "OnCollision", args);
+            }
+            Event::Tag(tag) => {
+                self.mission_call(none, "OnActionTag", vec![Value::str(&tag)]);
+            }
+            Event::Arrived(id) => {
+                let args = vec![Value::handle("Vehicle", id as i64)];
+                self.mission_call(none, "OnSquadVehicleArrived", args);
+                let inside = self.persons.iter().filter(|p| p.rides_in(id));
+                for p in inside.map(|p| p.id).collect::<Vec<_>>() {
+                    let args = vec![Value::handle("Person", p as i64)];
+                    self.mission_call(none, "OnSquadArrived", args);
+                }
+            }
+        }
+    }
+
+    /// Somebody or something is about to leave the map.
+    pub(super) fn mission_left(&mut self, id: u32) {
+        let args = vec![self.handle(id)];
+        self.mission_call(Vec3::ZERO, "OnMissionLeft", args);
+    }
+
+    /// The units ordered from headquarters that got where they were sent.
+    fn arrivals(&mut self) {
+        let mut there = Vec::new();
+        let vehicles = &self.vehicles;
+        self.state.coming.retain(|id| {
+            let Some(v) = vehicles.iter().find(|v| v.id == *id) else {
+                return false;
+            };
+            let on_the_way = v.is_moving() || v.flight.is_some();
+            if !on_the_way {
+                there.push(*id);
+            }
+            on_the_way
+        });
+        let events = there.into_iter().map(Event::Arrived);
+        self.state.events.extend(events);
+    }
+
+    /// What started to burn, and what is about to explode.
+    fn fire_news(&mut self) {
+        for id in std::mem::take(&mut self.fires.started) {
+            let args = vec![self.handle(id)];
+            let r = self.mission_call(Vec3::ZERO, "OnStartBurning", args);
+            if r.is_some_and(|v| matches!(v, Value::Bool(false))) {
+                self.fires.calm(id as i64);
+            }
+        }
+        for i in std::mem::take(&mut self.fires.ready) {
+            let Some(id) = self.fires.owner(i) else {
+                continue;
+            };
+            let args = vec![self.handle(id)];
+            let r = self.mission_call(Vec3::ZERO, "OnExplode", args);
+            let go = r.is_none_or(|v| v.truthy());
+            if let Some(vfs) = self.vfs.clone() {
+                self.fires.decide(&vfs, i, go);
+            }
+        }
+    }
+
+    /// Who is in which trigger? The script hears it as long as they are.
+    fn check_triggers(&mut self) {
+        if !self.hears("OnTrigger") {
+            return;
+        }
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let mut hits = Vec::new();
+        for (i, t) in world.map.triggers.iter().enumerate() {
+            if t.kind == 0 || self.state.quiet.contains(&t.name.to_lowercase()) {
+                continue;
+            }
+            let on = |bit: u32| t.kind & bit != 0;
+            let kinds = t.kind & !Trigger::NAMED;
+            let named = |n: &str| !on(Trigger::NAMED) || n.eq_ignore_ascii_case(&t.only);
+            let inside = |p: Vec3| script_host::mission_host::within(&t.points, t.height, p);
+            for v in &self.vehicles {
+                let fits = kinds == 0
+                    || on(Trigger::VEHICLES)
+                    || on(Trigger::SQUAD_VEHICLES) && v.selectable;
+                if fits && !v.hidden && named(&v.name) && inside(v.transform.w_axis.truncate()) {
+                    hits.push((i, v.id));
+                }
+            }
+            for p in &self.persons {
+                let fits =
+                    kinds == 0 || on(Trigger::PERSONS) || on(Trigger::SQUAD_PERSONS) && p.role == 2;
+                let there = p.in_vehicle.is_none() && !p.hidden;
+                if fits && there && named(&p.name) && inside(p.transform.w_axis.truncate()) {
+                    hits.push((i, p.id));
+                }
+            }
+            if kinds == 0 || on(Trigger::OBJECTS) {
+                for d in &self.dummies {
+                    if named(&d.name) && inside(d.position) {
+                        hits.push((i, d.id));
+                    }
+                }
+            }
+        }
+        for (i, id) in hits {
+            let name = &world.map.triggers[i].name;
+            // an earlier call may have switched it off
+            if self.state.quiet.contains(&name.to_lowercase()) {
+                continue;
+            }
+            let args = vec![Value::str(name), self.handle(id)];
+            self.mission_call(Vec3::ZERO, "OnTrigger", args);
+        }
+    }
+
+    /// Let loose objects fall, and see what they hit.
+    fn drop_things(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let mut events = Vec::new();
+        for i in 0..self.state.bodies.len() {
+            let b = &mut self.state.bodies[i];
+            if b.frozen || b.resting {
+                continue;
+            }
+            let id = b.id;
+            let Some((at, foot, center)) = self
+                .things
+                .get(id as i64)
+                .map(|t| (t.transform, t.foot(&t.transform), t.center()))
+            else {
+                b.resting = true;
+                continue;
+            };
+            let ground = world.map.height_at(center.x, center.y);
+            let new = fall(b, at, foot, ground, dt);
+            if b.resting {
+                self.things.put(id as i64, new);
+            } else {
+                self.things.swing(id as i64, new);
+            }
+            self.fires.carry(id as i64, new * at.inverse());
+            let Some(t) = self.things.get(id as i64) else {
+                continue;
+            };
+            let (low, high) = t.extent(&new);
+            let touches = |a: Vec3, z: Vec3| low.cmple(z).all() && high.cmpge(a).all();
+            for d in &mut self.dummies {
+                if d.id == id {
+                    d.position = new.w_axis.truncate();
+                    continue;
+                }
+                let Some(o) = self.things.get(d.id as i64).filter(|o| !o.hidden) else {
+                    continue;
+                };
+                let (a, z) = o.extent(&o.transform);
+                if touches(a, z) && b.hit.insert(d.id) {
+                    events.push(Event::Collision(id, d.id));
+                }
+            }
+            for p in self.persons.iter().filter(|p| p.on_foot() && !p.hidden) {
+                let a = p.transform.w_axis.truncate();
+                let z = a + Vec3::new(20.0, 20.0, p.asset.height);
+                if touches(a - Vec3::new(20.0, 20.0, 0.0), z) && b.hit.insert(p.id) {
+                    events.push(Event::Collision(id, p.id));
+                }
+            }
+            for v in self.vehicles.iter().filter(|v| !v.hidden) {
+                let r = v.asset.size.y * 0.5;
+                let c = v.center();
+                if touches(c - r, c + r) && b.hit.insert(v.id) {
+                    events.push(Event::Collision(id, v.id));
+                }
+            }
+        }
+        self.state.events.extend(events);
+    }
+
+    /// Parts of the map that became passable, or stopped being so.
+    fn change_areas(&mut self) {
+        if self.state.areas.is_empty() {
+            return;
+        }
+        // only possible while nobody else looks at the world
+        let Some(world) = self.world.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        for (i, class) in std::mem::take(&mut self.state.areas) {
+            let class = class.to_lowercase();
+            let shut = class.contains("water") || class.contains("barricade");
+            let points = world.map.areas[i].points.clone();
+            world.shut_area(&points, shut);
+        }
+    }
+
+    // ---- paths ------------------------------------------------------------
+
+    /// Send somebody or something along a path of the map.
+    pub(super) fn follow_path(&mut self, id: u32, path: usize, speed: Option<f32>) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let Some(points) = world.map.paths.get(path).map(|p| &p.points) else {
+            return;
+        };
+        let points: Vec<Vec3> = points.iter().map(|p| Vec3::from(*p)).collect();
+        // whoever is on it already goes on from there
+        let rest = |me: V2| {
+            let far = |p: &Vec3| p.truncate().distance(me);
+            let first = points.first().map_or(0.0, far);
+            let near =
+                (0..points.len()).min_by(|a, b| far(&points[*a]).total_cmp(&far(&points[*b])));
+            match near {
+                Some(n) if far(&points[n]) < first * 0.5 => n,
+                _ => 0,
+            }
+        };
+        self.state.followers.insert(id, path);
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id && !v.flies) {
+            let from = rest(v.position);
+            v.path = std::iter::once(v.position)
+                .chain(points[from..].iter().map(|p| p.truncate()))
+                .collect();
+            v.next = 1;
+            v.script_speed = speed.map(|s| s * SPEED);
+            return;
+        }
+        if let Some(p) = self.persons.iter_mut().find(|p| p.id == id) {
+            let from = rest(p.position);
+            p.stop();
+            p.path = std::iter::once(p.position)
+                .chain(points[from..].iter().map(|p| p.truncate()))
+                .collect();
+            p.next = 1;
+            p.task = Task::Moving;
+            p.running = speed.map_or(self.state.fleeing.contains(&id), |s| s >= 2.0);
+            return;
+        }
+        if let Some(run) = &mut self.run {
+            let mover = Mover {
+                points,
+                next: 0,
+                speed: speed.unwrap_or(6.0).max(1.0) * SPEED,
+            };
+            run.movers.insert(id, mover);
+        }
+    }
+
+    /// Move what follows a path without wheels of its own, and hear what is
+    /// to happen with those at the end of theirs.
+    fn move_along(&mut self, dt: f32) {
+        let mut done = Vec::new();
+        let mut movers = match &mut self.run {
+            Some(r) => std::mem::take(&mut r.movers),
+            None => return,
+        };
+        movers.retain(|id, m| {
+            if !self.state.followers.contains_key(id) {
+                return false;
+            }
+            let Some(at) = self.place_of(*id) else {
+                return false;
+            };
+            let mut pos = at.w_axis.truncate();
+            let mut step = m.speed * dt;
+            let mut way = Vec3::ZERO;
+            while let Some(to) = m.points.get(m.next).copied() {
+                let d = to - pos;
+                way = d;
+                if d.length() > step {
+                    pos += d.normalize() * step;
+                    break;
+                }
+                step -= d.length();
+                pos = to;
+                m.next += 1;
+            }
+            let turn = if way.truncate().length() > 1.0 {
+                glam::Mat4::from_rotation_z(way.y.atan2(way.x))
+            } else {
+                let mut t = at;
+                t.w_axis = glam::Vec4::W;
+                t
+            };
+            self.set_place(*id, glam::Mat4::from_translation(pos) * turn);
+            if m.next >= m.points.len() {
+                done.push(*id);
+                return false;
+            }
+            true
+        });
+        for id in self.state.followers.keys() {
+            let person = self.persons.iter().find(|p| p.id == *id);
+            let vehicle = self.vehicles.iter().find(|v| v.id == *id && !v.flies);
+            let there = person.is_some_and(|p| !p.is_moving())
+                || vehicle.is_some_and(|v| v.next >= v.path.len());
+            if there {
+                done.push(*id);
+            }
+        }
+        if let Some(run) = &mut self.run {
+            run.movers.extend(movers);
+        }
+        done.sort_unstable();
+        done.dedup();
+        for id in done {
+            self.end_of_path(id);
+        }
+    }
+
+    fn end_of_path(&mut self, id: u32) {
+        let Some(path) = self.state.followers.remove(&id) else {
+            return;
+        };
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+            v.script_speed = None;
+        }
+        let name = &world.map.paths[path].name;
+        let args = vec![Value::str(name), self.handle(id)];
+        let r = self.mission_call(Vec3::ZERO, "OnPathFinished", args);
+        if self.state.followers.contains_key(&id) {
+            // the script had something else for it to do
+            return;
+        }
+        let gone = match r.map_or(0, |v| v.as_int()) {
+            1 => true,
+            2 => {
+                self.follow_path(id, path, None);
+                false
+            }
+            3 => false,
+            _ => {
+                // off the map with them, unless the path ends in the middle
+                let end = self.place_of(id).map(|m| m.w_axis);
+                let inner = world.map.borders.get(1).map(|b| b.bounds);
+                let out = end
+                    .zip(inner)
+                    .is_some_and(|(p, b)| p.x < b[0] || p.x > b[3] || p.y < b[1] || p.y > b[4]);
+                out && !self.state.keep_at_end.contains(&path)
+            }
+        };
+        if gone {
+            self.mission_left(id);
+            self.leaving.push(id as i64);
+        }
+    }
+
+    pub(super) fn place_of(&self, id: u32) -> Option<glam::Mat4> {
+        if let Some(v) = self.vehicles.iter().find(|v| v.id == id) {
+            return Some(v.transform);
+        }
+        if let Some(p) = self.persons.iter().find(|p| p.id == id) {
+            return Some(p.transform);
+        }
+        if let Some(t) = self.things.get(id as i64) {
+            return Some(t.transform);
+        }
+        let d = self.dummies.iter().find(|d| d.id == id)?;
+        Some(glam::Mat4::from_translation(d.position))
+    }
+
+    pub(super) fn set_place(&mut self, id: u32, to: glam::Mat4) {
+        let at = to.w_axis.truncate();
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+            let ahead = to.transform_vector3(Vec3::X);
+            v.position = at.truncate();
+            v.heading = ahead.y.atan2(ahead.x);
+            v.transform = to;
+            if let (true, Some(w)) = (v.flies, &self.world) {
+                v.altitude = (at.z - w.map.height_at(at.x, at.y)).max(0.0);
+            }
+            return;
+        }
+        let before = self.things.get(id as i64).map(|t| t.transform);
+        if let Some(before) = before {
+            self.things.swing(id as i64, to);
+            self.fires.carry(id as i64, to * before.inverse());
+        }
+        self.fires.map_effect(id as i64, |e| e.at = at);
+        if let Some(d) = self.dummies.iter_mut().find(|d| d.id == id) {
+            d.position = at;
+        }
+    }
+
+    /// Take what scripts removed off the map.
+    pub(super) fn take_away(&mut self) {
+        for id in std::mem::take(&mut self.leaving) {
+            let Ok(gone) = u32::try_from(id) else {
+                continue;
+            };
+            self.vehicles.retain(|v| v.id != gone);
+            self.persons
+                .retain(|p| p.id != gone && p.in_vehicle != Some(gone));
+            if self.things.get(id).is_some() {
+                self.things.remove(id);
+            } else {
+                self.things.show(id, false);
+            }
+            self.fires.douse(id);
+            self.fires.map_effect(id, |e| e.hidden = true);
+            self.dummies.retain(|d| d.id != gone);
+            self.state.followers.remove(&gone);
+            self.state.bodies.retain(|b| b.id != gone);
+            self.selected_persons.retain(|p| *p != gone);
+            self.group.retain(|p| *p != gone);
+            self.selected = self.selected.filter(|v| *v != gone);
+        }
+    }
+
+    // ---- actions and commands ----------------------------------------------
+
+    /// What the script gets to know about an action.
+    fn callback(&self, id: u32, a: &Action) -> Value {
+        let thing = |i: u32| Value::Int(i as i64);
+        let house = |h: usize| {
+            let o = self.world.as_ref().map(|w| w.houses[h].object);
+            Value::Int(o.map_or(-1, |o| crate::fire::OBJECT_ID_BASE as i64 + o as i64))
+        };
+        let me = self.persons.iter().find(|p| p.id == id);
+        let mut p: Vec<Value> = match a {
+            Action::MoveToObject(t)
+            | Action::EnterCar(t)
+            | Action::TurnToObject(t)
+            | Action::Lift(t)
+            | Action::Heal(t)
+            | Action::PutInCar(t)
+            | Action::PickUp(t)
+            | Action::Pull(t)
+            | Action::Repair(t)
+            | Action::Shoot(t)
+            | Action::HeliFollow(t)
+            | Action::LiftWithRope(t)
+            | Action::LoadUp(t)
+            | Action::Negotiate(t)
+            | Action::EnterBasket(t)
+            | Action::CraneLift(t)
+            | Action::Flatten(t) => vec![thing(*t)],
+            Action::Arrest(t) => vec![thing(*t), Value::Bool(true)],
+            Action::LeaveCar => vec![Value::Int(
+                me.and_then(|p| p.in_vehicle).map_or(-1, |v| v as i64),
+            )],
+            Action::GetEquipment(v, e) => vec![thing(*v), Value::Int(*e)],
+            Action::Use(t) | Action::Cool(t) | Action::TurnBase(t) => vec![Value::Int(*t)],
+            Action::Extinguish(t, e) | Action::CannonExtinguish(t, e) => {
+                vec![Value::Int(*t), Value::Float(*e as f64)]
+            }
+            Action::UseEquipment(t, child, _) => vec![
+                Value::Int(*t),
+                Value::Int(*child),
+                Value::Int(me.map_or(0, |p| p.equipment)),
+                Value::Int(*t),
+            ],
+            Action::EnterHouse(h) | Action::ScoutHouse(h) | Action::InstallAt(h) => {
+                vec![house(*h)]
+            }
+            Action::Dive(_) => {
+                let at = me.map(|p| p.position);
+                let areas = self.world.iter().flat_map(|w| w.map.areas.iter());
+                let here = areas.enumerate().find(|(_, a)| {
+                    let n = a.name.to_lowercase();
+                    n.contains("dive") && at.is_some_and(|p| crate::audio::inside(&a.points, p))
+                });
+                let area = here.map_or(-1, |h| script_host::VIRTUAL_ID_BASE + h.0 as i64);
+                vec![Value::Int(-1), Value::Int(0), Value::Int(area)]
+            }
+            Action::Glide { speed, .. } => vec![Value::Float(*speed as f64)],
+            Action::Tag(t) => vec![Value::str(t)],
+            _ => Vec::new(),
+        };
+        p.resize(5, Value::Int(0));
+        let p = p.into_iter().map(|v| {
+            let f = Value::Float(v.as_float());
+            Value::new_struct(
+                "ActionParameter",
+                vec![
+                    ("iValue", Value::Int(v.as_int())),
+                    ("fValue", f.clone()),
+                    ("bValue", Value::Bool(v.truthy())),
+                    ("pValue", f),
+                    ("sValue", Value::str(&v.as_str())),
+                ],
+            )
+        });
+        let list = std::rc::Rc::new(std::cell::RefCell::new(p.collect()));
+        Value::new_struct(
+            "ActionCallback",
+            vec![
+                ("Owner", self.handle(id)),
+                ("NumParameters", Value::Int(5)),
+                ("Parameters", Value::Array(list)),
+            ],
+        )
+    }
+
+    /// `OnPreAction`: may this action start?
+    pub(super) fn may_start(&mut self, id: u32, a: &Action) -> Verdict {
+        if let Action::Tag(t) = a {
+            self.state.events.push(Event::Tag(t.clone()));
+        }
+        if !self.hears("OnPreAction") {
+            return Verdict::Go;
+        }
+        let args = vec![Value::str(a.name()), self.callback(id, a)];
+        match self.mission_call(Vec3::ZERO, "OnPreAction", args) {
+            Some(Value::Int(1)) => Verdict::Skip,
+            Some(Value::Int(2)) => Verdict::Clear,
+            _ => Verdict::Go,
+        }
+    }
+
+    /// `OnPostAction`: this action is done.
+    pub(super) fn has_ended(&mut self, id: u32, a: &Action) {
+        if self.hears("OnPostAction") {
+            let args = vec![Value::str(a.name()), self.callback(id, a)];
+            self.mission_call(Vec3::ZERO, "OnPostAction", args);
+        }
+    }
+
+    /// `OnCheckCommand`: may this command be given?
+    pub(super) fn may_command(&mut self, cmd: &str, caller: i64, target: i64, at: Vec3) -> bool {
+        if !self.hears("OnCheckCommand") {
+            return true;
+        }
+        let args = self.command_args(cmd, caller, target);
+        self.mission_call(at, "OnCheckCommand", args)
+            .is_none_or(|v| v.truthy() || matches!(v, Value::Void))
+    }
+
+    pub(super) fn after_command(&mut self, cmd: &str, caller: i64, target: i64, at: Vec3) {
+        if self.hears("OnPostCommand") {
+            let args = self.command_args(cmd, caller, target);
+            self.mission_call(at, "OnPostCommand", args);
+        }
+    }
+
+    fn command_args(&self, cmd: &str, caller: i64, target: i64) -> Vec<Value> {
+        vec![
+            Value::str(cmd),
+            self.handle(caller.max(0) as u32),
+            Value::handle("Actor", target),
+        ]
+    }
+
+    // ---- won or lost --------------------------------------------------------
+
+    fn judge(&mut self) {
+        self.state.recount();
+        self.spread_poison();
+        let state = if self.hears("GetMissionState") {
+            let r = self.mission_call(Vec3::ZERO, "GetMissionState", Vec::new());
+            r.map_or(0, |v| v.as_int())
+        } else {
+            0
+        };
+        match state {
+            1 => self.finish(true),
+            2 => self.finish(false),
+            _ => {}
+        }
+    }
+
+    /// How well it went: our own estimate, the original's sum is not known.
+    fn score(&self) -> (f32, f32, f32) {
+        let died = self.state.counter("civil deaths") + self.state.counter("squad deaths");
+        let people = self.rescued as f32 + died as f32;
+        let persons = if people > 0.0 {
+            1.0 - died as f32 / people
+        } else {
+            1.0
+        };
+        let burnt = self.fires.objects.iter();
+        let burnt = burnt.filter(|o| self.fires.destroyed(o.id() as i64));
+        let things = (1.0 - burnt.count() as f32 * 0.05).clamp(0.0, 1.0);
+        let squad = self.state.counter("squad injuries") as f32 * 0.05;
+        let total = 0.65 * persons + 0.35 * things - squad;
+        (total.clamp(0.0, 1.0), persons, things)
+    }
+
+    pub(super) fn finish(&mut self, won: bool) {
+        let (total, persons, things) = self.score();
+        let rating = match self.hears("GetRating") {
+            true => self.mission_call(Vec3::ZERO, "GetRating", Vec::new()),
+            false => None,
+        };
+        let rating = rating.map_or(1.0, |v| v.as_float()) as f32;
+        let efficiency = if won { total * rating } else { 0.0 };
+        let (mut reason, mut comment) = (String::new(), String::new());
+        let say = |app: &mut App, method: &str, args| {
+            let id = app.mission_call(Vec3::ZERO, method, args)?.as_str();
+            // scripts answer UNKNOWN when they don't know either
+            app.texts.get(&id).cloned()
+        };
+        if won {
+            let scoring = Value::new_struct(
+                "MissionScoring",
+                vec![
+                    ("Efficiency", Value::Float(efficiency as f64)),
+                    ("PersonResult", Value::Float(persons as f64)),
+                    ("ThingsResult", Value::Float(things as f64)),
+                ],
+            );
+            comment = say(self, "GetSuccessComment", vec![scoring]).unwrap_or_default();
+        } else {
+            reason = say(self, "GetFailReason", Vec::new()).unwrap_or_default();
+            comment = say(self, "GetFailComment", Vec::new()).unwrap_or(comment);
+        }
+        println!(
+            "mission {} after {:.0} s: {}% {reason} {comment}",
+            if won { "won" } else { "lost" },
+            self.state.time,
+            (efficiency * 100.0) as i32
+        );
+        self.state.view = None;
+        let Some(run) = &mut self.run else { return };
+        run.outcome = Some(Outcome {
+            won,
+            reason,
+            comment,
+            efficiency,
+            persons,
+            things,
+            time: self.state.time,
+            money: self.hud.money,
+        });
+        if won {
+            self.missions_done.insert(run.info.name.clone());
+        }
+        self.audio.music_level(if won { 0.7 } else { 0.6 });
+    }
+
+    /// Where the player looks from, for scripts.
+    pub(super) fn view(&self) -> View {
+        View::of(&self.camera)
+    }
+
+    /// Injured persons, the dead and so on as the map has them.
+    pub(super) fn person_as_placed(p: &mut Person, start: &oe_formats::e4m::PersonStart) {
+        match start.state {
+            1 | 2 => p.health.injure(start.life.clamp(MAX_LIFE * 0.05, MAX_LIFE)),
+            3 => {
+                p.health.injured = true;
+                p.health.life = 0.0;
+            }
+            _ => {}
+        }
+        // INJUREREASON_CONTAM_…: hurt by something they still carry along
+        p.health.contaminated |= start.state != 0 && (5..=7).contains(&start.reason);
+    }
+
+    // ---- on screen ----------------------------------------------------------
+
+    /// The bars of a cut scene; true when the HUD should stay away.
+    pub(super) fn cut_scene_bars(&self, ui: &egui::Ui, rect: Rect) -> bool {
+        if !self.state.bars && !self.state.cut_scene {
+            return false;
+        }
+        let h = rect.height() * 0.11;
+        let p = ui.painter();
+        for y in [rect.top(), rect.bottom() - h] {
+            let bar = Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), h));
+            p.rect_filled(bar, 0.0, Color32::BLACK);
+        }
+        true
+    }
+
+    /// The order before the mission, and the result after it.
+    pub(super) fn mission_windows(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(run) = &self.run else { return };
+        if run.outcome.is_none() && !run.briefing {
+            if let Some(t) = self.state.count_down {
+                ui.painter().text(
+                    rect.center_top() + Vec2::new(0.0, 64.0),
+                    Align2::CENTER_TOP,
+                    format!("{:02}:{:02}", t as u32 / 60, t as u32 % 60),
+                    FontId::proportional(34.0),
+                    Color32::from_rgb(255, 90, 70),
+                );
+            }
+            return;
+        }
+        let title = self.mission_title(&run.info);
+        let map = run.info.map.clone();
+        let next = self
+            .campaign
+            .iter()
+            .position(|m| m.name == run.info.name)
+            .and_then(|i| self.campaign.get(i + 1))
+            .map(|m| (m.map.clone(), self.mission_title(m)));
+        let order = self.text(&format!("ID_{:02}", run.info.index));
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+        let ctx = ui.ctx().clone();
+        let (mut begin, mut again, mut onward, mut menu) = (false, false, false, false);
+        egui::Area::new(egui::Id::unique("mission"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(8.0)
+                    .inner_margin(24.0)
+                    .show(ui, |ui| {
+                        ui.set_width(560.0);
+                        let Some(o) = &run.outcome else {
+                            ui.label(RichText::new(&title).size(26.0).strong());
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(&order).size(16.0));
+                            ui.add_space(8.0);
+                            let money = hud_game::format_money(run.info.budget);
+                            ui.label(RichText::new(format!("Budget: {money}")).color(WARN));
+                            ui.add_space(14.0);
+                            begin = Self::big_button(ui, "Start", true).clicked();
+                            return;
+                        };
+                        let (head, color) = if o.won {
+                            ("Mission accomplished", Color32::from_rgb(120, 220, 130))
+                        } else {
+                            ("Mission failed", Color32::from_rgb(255, 100, 80))
+                        };
+                        ui.label(RichText::new(head).size(28.0).strong().color(color));
+                        ui.label(RichText::new(&title).size(16.0).color(Color32::GRAY));
+                        ui.add_space(10.0);
+                        if !o.reason.is_empty() {
+                            ui.label(RichText::new(&o.reason).size(17.0).strong());
+                        }
+                        if !o.comment.is_empty() {
+                            ui.label(RichText::new(&o.comment).size(15.0));
+                        }
+                        ui.add_space(10.0);
+                        let (m, s) = (o.time as u32 / 60, o.time as u32 % 60);
+                        ui.label(format!("Time: {m}:{s:02}"));
+                        let money = hud_game::format_money(o.money);
+                        ui.label(format!("Money left: {money}"));
+                        if o.won {
+                            for (what, k) in [
+                                ("People", o.persons),
+                                ("Property", o.things),
+                                ("Total", o.efficiency),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([80.0, 18.0], egui::Label::new(what));
+                                    let bar = egui::ProgressBar::new(k).show_percentage();
+                                    ui.add(bar.desired_width(360.0).fill(ACCENT));
+                                });
+                            }
+                        }
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            let b = |t: &str| egui::Button::new(RichText::new(t).size(17.0));
+                            menu = ui.add(b("Missions")).clicked();
+                            again = ui.add(b("Play again")).clicked();
+                            if o.won && next.is_some() {
+                                onward = ui.add(b("Next mission")).clicked();
+                            }
+                        });
+                    });
+            });
+        if begin {
+            if let Some(r) = &mut self.run {
+                r.briefing = false;
+            }
+        } else if again {
+            self.start_loading(&ctx, &map, &title);
+        } else if let (true, Some((map, title))) = (onward, next) {
+            self.start_loading(&ctx, &map, &title);
+        } else if menu {
+            self.run = None;
+            self.screen = Screen::Campaign;
+        }
+    }
+
+    /// Is the mission waiting for the player to read something?
+    pub(super) fn mission_waits(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.briefing || r.outcome.is_some())
+    }
+
+    pub(super) fn campaign_screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let missions: Vec<(String, String, String, bool)> = self
+            .campaign
+            .iter()
+            .map(|m| {
+                let order = self.text(&format!("ID_{:02}", m.index));
+                let order = order.split('\n').next().unwrap_or_default().to_string();
+                let done = self.missions_done.contains(&m.name);
+                (self.mission_title(m), order, m.map.clone(), done)
+            })
+            .collect();
+        let message = self.message.clone();
+        let (back, choice) = Self::page(ui, "Campaign", |ui| {
+            if missions.is_empty() {
+                ui.label("This game or mod has no missions.");
+            }
+            if let Some((m, c)) = &message {
+                ui.label(RichText::new(m).color(*c));
+            }
+            let mut choice = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.set_width(760.0);
+                for (n, (title, order, map, done)) in missions.iter().enumerate() {
+                    let r = egui::Frame::new()
+                        .fill(Color32::from_rgba_premultiplied(30, 34, 44, 200))
+                        .corner_radius(6.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(720.0);
+                            ui.horizontal(|ui| {
+                                let nr = RichText::new(format!("{n:>2}")).size(18.0).color(ACCENT);
+                                ui.label(nr);
+                                ui.label(RichText::new(title).size(18.0).strong());
+                                if *done {
+                                    let green = Color32::from_rgb(120, 220, 130);
+                                    ui.label(RichText::new("done").color(green));
+                                }
+                            });
+                            ui.label(RichText::new(order).small().color(Color32::GRAY));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if r.clicked() {
+                        choice = Some((map.clone(), title.clone()));
+                    }
+                    ui.add_space(5.0);
+                }
+            });
+            choice
+        });
+        if back {
+            self.screen = Screen::Menu;
+        }
+        if let Some((path, label)) = choice {
+            self.start_loading(&ctx, &path, &label);
+        }
+    }
+
+    /// (test) let every mission run for a while and report what its script
+    /// could not do; `map` alone when one is loaded already.
+    /// `OE_ORDERS=Pull:Plank,…`: everybody who can carries out the command
+    /// on the thing (or person) of that name.
+    fn test_orders(&mut self) {
+        let Ok(orders) = std::env::var("OE_ORDERS") else {
+            return;
+        };
+        let ours = self.vehicles.iter().filter(|v| v.selectable);
+        for v in ours.map(|v| v.id).collect::<Vec<_>>() {
+            self.unload(v);
+        }
+        for _ in 0..90 {
+            self.simulate(1.0 / 30.0);
+        }
+        for order in orders.split(',') {
+            let (command, name) = order.split_once(':').unwrap_or((order, ""));
+            let objects = self.world.as_ref().map(|w| w.map.objects.clone());
+            let place = objects
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .find_map(|(i, o)| {
+                    let id = crate::fire::OBJECT_ID_BASE as i64 + i as i64;
+                    let hit = o.name.eq_ignore_ascii_case(name);
+                    hit.then(|| (id, Vec3::from(o.position)))
+                });
+            let person = self
+                .persons
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name));
+            let person = person.map(|p| (p.id as i64, p.position.extend(0.0)));
+            let Some((id, at)) = person.or(place) else {
+                println!("{order}: nothing with that name");
+                continue;
+            };
+            let on_foot = self.persons.iter().filter(|p| p.on_foot() && p.selectable);
+            let crew: Vec<u32> = on_foot.map(|p| p.id).collect();
+            let able = crew.into_iter().find(|&p| {
+                let all = self.unit_commands(p);
+                all.iter().any(|c| c.eq_ignore_ascii_case(command))
+            });
+            self.selected_persons = able.into_iter().collect();
+            // no time for the walk
+            let nav = self.world.as_ref().map(|w| w.nav_person.clone());
+            let near = nav.map(|n| n.near_road(at.truncate() + glam::Vec2::new(150.0, 150.0)));
+            if let (Some(p), Some(near)) =
+                (self.persons.iter_mut().find(|p| Some(p.id) == able), near)
+            {
+                p.position = near;
+            }
+            let ok = self.run_command(command, Some(id), at);
+            println!("{order}: {ok}");
+            for _ in 0..8 * 30 {
+                self.simulate(1.0 / 30.0);
+            }
+        }
+    }
+
+    pub(super) fn test_mission(&mut self) {
+        let secs: f32 = std::env::var("OE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60.0);
+        self.test_orders();
+        let solved = std::env::var("OE_SOLVED").is_ok_and(|v| v == "1");
+        for n in 0..(secs * 30.0) as usize {
+            self.simulate(1.0 / 30.0);
+            // as if the units did all the work: does the mission end well?
+            if solved && n > 300 && n % 30 == 0 {
+                for id in self
+                    .fires
+                    .objects
+                    .iter()
+                    .map(|o| o.id())
+                    .collect::<Vec<_>>()
+                {
+                    self.fires.quench(id as i64);
+                }
+                let hurt = self
+                    .persons
+                    .iter()
+                    .filter(|p| p.health.injured || p.drowning);
+                let ids: Vec<i64> = hurt.map(|p| p.id as i64).collect();
+                self.leaving.extend(ids);
+                for p in &mut self.persons {
+                    p.health.contaminated = false;
+                }
+            }
+        }
+        let texts: Vec<String> = self
+            .objectives
+            .iter()
+            .map(|o| format!("[{}] {}", if o.1 { "x" } else { " " }, self.text(&o.0)))
+            .collect();
+        println!("objectives: {}", texts.join(" | "));
+        let count = |n: &str| crate::mission::count_persons(n, &self.persons).unwrap_or(0);
+        let burning = self.fires.objects.iter();
+        println!(
+            "after {:.0} s: {} injured, {} dead, {} burning, {} follow a path, timers {:?}",
+            self.state.time,
+            count("injured persons"),
+            count("dead persons"),
+            burning
+                .filter(|o| self.fires.is_burning(o.id() as i64))
+                .count(),
+            self.state.followers.len(),
+            self.state
+                .timers
+                .iter()
+                .map(|t| &t.name)
+                .collect::<HashSet<_>>(),
+        );
+        println!("not known: {:?}", self.unknown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_campaign_in_order() {
+        let all = read_campaign(
+            r#"<campaign>
+            <mission name="B" index="5" order="8" budget="40000" map="mod:Maps/m05.e4m" script="mod:Scripts/5.script"/>
+            <mission name="A" index="17" order="2" budget="0" transevac="1" transevacBudget="25000" map="mod:Maps/m17.e4m" script="mod:Scripts/17.script"/>
+            <mission name="T" index="21" order="99999" tutorial="1" budget="1" map="mod:Maps/tutorial.e4m" script="x"/>
+            </campaign>"#,
+        );
+        let names: Vec<&str> = all.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["T", "A", "B"]);
+        assert_eq!(all[1].budget, 25000);
+        assert_eq!(all[2].map, "maps/m05.e4m");
+    }
+
+    #[test]
+    fn reads_texts() {
+        let mut t = Texts::new();
+        read_strings(
+            "<strings>\n<string name=\"A\">One\\ntwo &amp; three</string>\n<string  name = \"B\"></string></strings>",
+            &mut t,
+        );
+        assert_eq!(t["A"], "One\ntwo & three");
+        assert_eq!(t["B"], "");
+    }
+}

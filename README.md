@@ -80,7 +80,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher, with its scripts and models | ✅ |
-| Campaign missions | ⏳ |
+| Campaign missions: scripts, cut scenes, briefing, win and lose | ✅ (no saving yet) |
 | Installing an unpacked mod folder (Mods → Install mod folder, or `oe install`) | ✅ |
 | `.e4mod` packages | ⏳ |
 

@@ -22,6 +22,8 @@ use aerial::window_in_reach;
 mod audit;
 #[path = "boats.rs"]
 mod boats;
+#[path = "campaign.rs"]
+mod campaign;
 #[path = "crane.rs"]
 pub mod crane;
 #[path = "dozer.rs"]
@@ -80,11 +82,6 @@ struct ScreenshotJob {
     result: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
 }
 
-struct Mission {
-    label: String,
-    path: String,
-}
-
 /// How high a patient lies on the stretcher.
 const STRETCHER_HEIGHT: f32 = 45.0;
 
@@ -95,7 +92,16 @@ pub struct App {
     mods: Vec<InstalledMod>,
     active_mod: Option<String>,
     vfs: Option<Arc<Vfs>>,
-    missions: Vec<Mission>,
+    /// The missions of the campaign, and those that went well before.
+    campaign: Vec<campaign::CampaignMission>,
+    missions_done: std::collections::BTreeSet<String>,
+    /// The mission being played, and what its script keeps.
+    run: Option<campaign::MissionRun>,
+    state: crate::mission::MissionState,
+    /// Everything the game says, by id.
+    texts: Arc<campaign::Texts>,
+    /// Actors a script took off the map.
+    leaving: Vec<i64>,
 
     screen: Screen,
     message: Option<(String, Color32)>,
@@ -241,7 +247,12 @@ impl App {
             mods: Vec::new(),
             active_mod: None,
             vfs: None,
-            missions: Vec::new(),
+            campaign: Vec::new(),
+            missions_done: Default::default(),
+            run: None,
+            state: Default::default(),
+            texts: Default::default(),
+            leaving: Vec::new(),
             screen: Screen::Menu,
             message: None,
             installing: None,
@@ -358,6 +369,10 @@ impl App {
             app.hud.modern = false;
         }
 
+        if let Some(done) = stored("missions_done") {
+            app.missions_done = done.split_whitespace().map(str::to_string).collect();
+        }
+
         let game_dir = args
             .game
             .clone()
@@ -443,40 +458,12 @@ impl App {
             .and_then(|f| self.mods.iter().find(|m| &m.folder == f));
         let vfs = game.vfs(active);
 
-        let mut missions: Vec<Mission> = vfs
-            .files_with_extension("e4m")
+        let specs = vfs.read("Specs/campaign.xml").unwrap_or_default();
+        self.campaign = campaign::read_campaign(&oe_formats::modinfo::decode_text(&specs))
             .into_iter()
-            .filter_map(|(key, _)| {
-                let name = key.strip_prefix("maps/")?.strip_suffix(".e4m")?;
-                let label = if let Some(n) =
-                    name.strip_prefix('m').and_then(|n| n.parse::<u32>().ok())
-                {
-                    format!("Mission {n}")
-                } else if let Some(n) = name.strip_prefix('d').and_then(|n| n.parse::<u32>().ok()) {
-                    format!("Deluxe mission {n}")
-                } else if name == "tutorial" {
-                    "Tutorial".to_string()
-                } else {
-                    return None;
-                };
-                Some(Mission {
-                    label,
-                    path: key.to_string(),
-                })
-            })
+            .filter(|m| vfs.exists(&m.map) && vfs.exists(&m.script))
             .collect();
-        missions.sort_by_key(|m| {
-            let tutorial = m.label != "Tutorial";
-            let deluxe = m.label.starts_with("Deluxe");
-            let n: u32 = m
-                .label
-                .rsplit(' ')
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-            (tutorial, deluxe, n)
-        });
-        self.missions = missions;
+        self.texts = Arc::new(campaign::load_texts(&vfs));
         self.vfs = Some(Arc::new(vfs));
     }
 
@@ -575,6 +562,11 @@ impl App {
                     pitch: 0.95,
                     distance: 4500.0,
                 };
+                if self.mission_of(&self.map_path).is_some() {
+                    if let Some(c) = world.map.camera {
+                        self.camera = crate::mission::View::from(c).camera(&world.map);
+                    }
+                }
                 if let Some([x, y, d, yaw, pitch]) = self.start_camera.take() {
                     self.camera.target = Vec3::new(x, y, world.map.height_at(x, y));
                     self.camera.distance = d;
@@ -821,46 +813,6 @@ impl App {
         (back, r)
     }
 
-    fn campaign_screen(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let missions: Vec<(String, String)> = self
-            .missions
-            .iter()
-            .map(|m| (m.label.clone(), m.path.clone()))
-            .collect();
-        let (back, choice) = Self::page(ui, "Campaign", |ui| {
-            ui.label(
-                RichText::new("Missions don't run yet: you can explore each mission's map.")
-                    .color(Color32::GRAY),
-            );
-            ui.add_space(10.0);
-            let mut choice = None;
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("missions")
-                    .spacing([12.0, 10.0])
-                    .show(ui, |ui| {
-                        for (i, (label, path)) in missions.iter().enumerate() {
-                            let b = egui::Button::new(RichText::new(label).size(17.0))
-                                .min_size(Vec2::new(220.0, 40.0));
-                            if ui.add(b).clicked() {
-                                choice = Some((path.clone(), label.clone()));
-                            }
-                            if i % 4 == 3 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
-            choice
-        });
-        if back {
-            self.screen = Screen::Menu;
-        }
-        if let Some((path, label)) = choice {
-            self.start_loading(&ctx, &path, &label);
-        }
-    }
-
     fn mods_screen(&mut self, ui: &mut egui::Ui) {
         let mods: Vec<(Option<String>, String, String, String)> = std::iter::once((
             None,
@@ -1097,7 +1049,11 @@ impl App {
         self.unit_icons.clear();
         let Some(vfs) = self.vfs.clone() else { return };
         self.vehicle_textures = Some(TextureCache::new(&vfs));
-        self.catalog = unit_catalog(&vfs)
+        self.run = None;
+        self.state = crate::mission::MissionState::new(false);
+        self.leaving.clear();
+        let mission = self.mission_of(&self.map_path).map(|m| m.index);
+        self.catalog = unit_catalog(&vfs, mission)
             .into_iter()
             .filter(|u| vfs.exists(&u.prototype))
             .collect();
@@ -1189,9 +1145,11 @@ impl App {
         self.hud.textures.clear();
         self.name_map_objects();
         self.spawn_map_actors();
+        self.stage_crashes();
         self.groups = Default::default();
         self.help_text = None;
         self.start_mission(&vfs);
+        self.start_campaign_mission(&vfs);
         self.command_icons.clear();
         self.targeting = None;
         self.target_menu = None;
@@ -1333,7 +1291,10 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some((text.into(), 3.5));
+        let text = self.text(&text.into());
+        // long enough to read it
+        let time = 3.5 + text.len() as f32 / 22.0;
+        self.toast = Some((text, time));
     }
 
     /// Order a unit from the menu to drive to `dest`.
@@ -1349,6 +1310,10 @@ impl App {
                 return;
             }
         };
+        if unit.price.unwrap_or(0) as i64 > self.hud.money {
+            self.toast(format!("Not enough money for the {}", unit.name));
+            return;
+        }
         let to = V2::new(dest.x, dest.y);
         let nav = world.nav_for(asset.mover);
         let Some(mut start) = units::entry_point(nav, to) else {
@@ -1417,6 +1382,9 @@ impl App {
         let vid = v.id;
         self.vehicles.push(v);
         self.create_crew(vid);
+        if self.in_mission() {
+            self.state.coming.push(vid);
+        }
     }
 
     /// Run the mission script's `Start()` (freeplay: fp_freeplay.script,
@@ -1468,6 +1436,7 @@ impl App {
                 actions: Default::default(),
                 commands: o.commands.clone().unwrap_or_default(),
                 barrier: None,
+                lamp: None,
             });
         }
         println!("{} named map objects", self.dummies.len());
@@ -1504,6 +1473,9 @@ impl App {
                 }
                 // civilians belong to nobody
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
+                if let Some(start) = &obj.person {
+                    Self::person_as_placed(&mut p, start);
+                }
                 p.place(&world.map);
                 let id = p.id;
                 self.persons.push(p);
@@ -1621,6 +1593,9 @@ impl App {
             selected.push(v as i64);
         }
         let mut fires = std::mem::replace(&mut self.fires, crate::fire::Fires::empty());
+        let view = self.view();
+        let texts = self.texts.clone();
+        let lookup = |id: &str| texts.get(id).cloned().unwrap_or(id.to_string());
         let mut spawner = AssetSpawner {
             vfs: self.vfs.clone(),
             person_assets: &mut self.person_assets,
@@ -1634,7 +1609,10 @@ impl App {
                 spawner: &mut spawner,
                 next_id: &mut self.next_id,
                 hydrants: &self.street.hydrants,
-                open_houses: &self.open_houses,
+                open_houses: &mut self.open_houses,
+                mission: &mut self.state,
+                view: &view,
+                lookup: &lookup,
                 locks: &mut self.locks,
                 dummies: &mut self.dummies,
                 things: &mut self.things,
@@ -1669,7 +1647,24 @@ impl App {
             for s in requests.sounds {
                 self.audio.request(&vfs, s);
             }
+            for (name, at) in requests.effects {
+                self.fires.effect(&vfs, &name, at);
+            }
+            for id in requests.explode {
+                self.blow_up(&vfs, id);
+            }
+            if let Some(m) = requests.music {
+                self.audio.soundtrack(&vfs, &m);
+            }
         }
+        if let Some(l) = requests.music_level {
+            self.audio.music_level(l);
+        }
+        for (id, path, speed) in requests.follow {
+            self.follow_path(id, path, speed);
+        }
+        self.leaving.extend(requests.remove);
+        self.state.quiet_zones.extend(requests.quiet_zones);
         for (id, text, at) in requests.events {
             self.show_event(id, text, at);
         }
@@ -1677,7 +1672,9 @@ impl App {
             self.finish_event(id, good, points);
         }
         for h in requests.help {
-            self.help_text = Some((h, 14.0));
+            // nothing to say: close the window
+            let time = 14.0 + h.len() as f32 / 12.0;
+            self.help_text = (!h.is_empty()).then(|| (self.text(&h), time));
         }
         for (id, g) in requests.groups {
             if id >= 0 && g < self.groups.len() && !self.groups[g].contains(&(id as u32)) {
@@ -1697,6 +1694,22 @@ impl App {
             self.with_scripts(command_pos, |c, w| {
                 c.push_actions(&cmd, caller, target, child, w)
             });
+        }
+    }
+
+    /// Something explodes: an object with its fire, or a vehicle.
+    fn blow_up(&mut self, vfs: &Vfs, id: i64) {
+        if self.fires.explode_object(vfs, id) {
+            return;
+        }
+        let at = u32::try_from(id).ok().and_then(|i| self.place_of(i));
+        if let Some(at) = at {
+            self.fires
+                .effect(vfs, "explosioncar01", at.w_axis.truncate());
+        }
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id as i64 == id) {
+            v.energy = 0.0;
+            v.stop();
         }
     }
 
@@ -1882,13 +1895,16 @@ impl App {
                     if !engine || !c.check_possible(command, caller, w) {
                         return false;
                     }
-                    if !c.check_target(command, caller, target, child, w) {
-                        return false;
-                    }
-                    c.push_actions(command, caller, target, child, w);
-                    true
+                    c.check_target(command, caller, target, child, w)
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && self.may_command(command, caller, target, command_pos);
+            if ok {
+                self.with_scripts(command_pos, |c, w| {
+                    c.push_actions(command, caller, target, child, w)
+                });
+                self.after_command(command, caller, target, command_pos);
+            }
             done |= ok;
         }
         done
@@ -1921,14 +1937,20 @@ impl App {
                             && c.check_possible(name, caller, w)
                             && c.check_target(name, caller, target, child, w)
                         {
-                            c.push_actions(name, caller, target, child, w);
-                            return true;
+                            return Some(name);
                         }
                     }
-                    false
+                    None
                 })
-                .unwrap_or(false);
-            any |= found;
+                .flatten();
+            let Some(name) = found else { continue };
+            if self.may_command(name, caller, target, command_pos) {
+                self.with_scripts(command_pos, |c, w| {
+                    c.push_actions(name, caller, target, child, w)
+                });
+                self.after_command(name, caller, target, command_pos);
+                any = true;
+            }
         }
         any
     }
@@ -1983,6 +2005,8 @@ impl App {
                     to.is_none_or(|p| v.turn_on_the_spot(p, dt))
                 }
                 Some(Action::ReturnToBase) => false,
+                Some(Action::UsePath(_)) => !self.state.followers.contains_key(&v.id),
+                Some(Action::Disappear(t)) => v.actions.elapsed >= *t,
                 Some(Action::FlyTo(..)) => v.flight.is_none(),
                 Some(Action::HeliFollow(_)) => v.follow.is_none(),
                 Some(Action::LetDownEngineer | Action::LiftWithRope(_)) => v.rope.is_none(),
@@ -2030,10 +2054,23 @@ impl App {
                 continue;
             }
             let v = &mut self.vehicles[vi];
-            v.actions.current = None;
+            let (id, before) = (v.id, v.actions.current.take());
+            if let Some(a) = before {
+                self.has_ended(id, &a);
+            }
+            let v = &mut self.vehicles[vi];
             let Some(next) = v.actions.queue.pop_front() else {
                 continue;
             };
+            match self.may_start(id, &next) {
+                campaign::Verdict::Go => {}
+                campaign::Verdict::Skip => continue,
+                campaign::Verdict::Clear => {
+                    self.vehicles[vi].actions.queue.clear();
+                    continue;
+                }
+            }
+            let v = &mut self.vehicles[vi];
             v.actions.elapsed = 0.0;
             match &next {
                 Action::Move(p) if v.flies => v.flight = Some((*p, false)),
@@ -2137,6 +2174,8 @@ impl App {
                         }
                     }
                 }
+                Action::UsePath(p) => self.follow_path(id, *p, None),
+                Action::Disappear(_) => self.vehicles[vi].hidden = true,
                 Action::LightOn(on) => self.vehicles[vi].light_on = *on,
                 Action::ExecuteCommand(cmd, target, child) => {
                     execute.push((cmd.clone(), self.vehicles[vi].id as i64, *target, *child))
@@ -2239,17 +2278,31 @@ impl App {
                 ) => !self.persons[pi].is_moving(),
                 Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
                 Some(Action::Dive(_)) => self.persons[pi].dive.is_none(),
+                Some(Action::UsePath(_)) => {
+                    !self.state.followers.contains_key(&self.persons[pi].id)
+                }
+                Some(Action::Disappear(t)) => self.persons[pi].actions.elapsed >= *t,
                 _ => true,
             };
             if !finished {
                 continue;
             }
-            self.persons[pi].actions.current = None;
+            let pid = self.persons[pi].id;
+            if let Some(a) = self.persons[pi].actions.current.take() {
+                self.has_ended(pid, &a);
+            }
             let Some(next) = self.persons[pi].actions.queue.pop_front() else {
                 continue;
             };
+            match self.may_start(pid, &next) {
+                campaign::Verdict::Go => {}
+                campaign::Verdict::Skip => continue,
+                campaign::Verdict::Clear => {
+                    self.persons[pi].actions.queue.clear();
+                    continue;
+                }
+            }
             self.persons[pi].actions.elapsed = 0.0;
-            let pid = self.persons[pi].id;
             match &next {
                 Action::LeaveCar => {
                     if let Some(vid) = self.persons[pi].in_vehicle {
@@ -2392,6 +2445,8 @@ impl App {
                 Action::SwitchAnim(a) => {
                     self.persons[pi].busy_anim = Some(*a).filter(|a| *a != "none" && *a != "idle");
                 }
+                Action::UsePath(p) => self.follow_path(pid, *p, None),
+                Action::Disappear(_) => self.persons[pi].hidden = true,
                 Action::EquipWeapon(on) => {
                     let pistol = self.consts.as_mut().and_then(|c| c.get("EQUIP_PISTOL"));
                     self.persons[pi].equipment = if *on { pistol.unwrap_or(0) } else { 0 };
@@ -2707,6 +2762,7 @@ impl App {
     }
 
     fn simulate(&mut self, dt: f32) {
+        self.take_away();
         self.settle_ground();
         let Some(world) = self.world.clone() else {
             return;
@@ -2714,6 +2770,7 @@ impl App {
         self.sim_time += dt;
         if let Some(vfs) = self.vfs.clone() {
             self.fires.update(&vfs, dt);
+            self.fires.update_map_effects(&vfs, dt, self.camera.target);
         }
         self.incidents(dt);
         let gaps = units::gaps(&self.vehicles);
@@ -2788,6 +2845,13 @@ impl App {
             .filter(|v| v.leaving && !v.is_moving() && v.flight.is_none())
             .map(|v| v.id)
             .collect();
+        for v in &gone {
+            let inside = self.persons.iter().filter(|p| p.in_vehicle == Some(*v));
+            let all: Vec<u32> = inside.map(|p| p.id).chain([*v]).collect();
+            for id in all {
+                self.mission_left(id);
+            }
+        }
         self.deliver(&gone);
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
@@ -2809,6 +2873,7 @@ impl App {
                 self.toast = None;
             }
         }
+        self.mission_step(dt);
     }
 
     /// (test) send everything ordered at the nearest fire, the game's way:
@@ -3075,7 +3140,9 @@ impl App {
         self.street.score += points;
         if saved > 0 {
             self.rescued += saved;
-            self.hud.money += saved as i64 * self.street.params.reward;
+            if !self.in_mission() {
+                self.hud.money += saved as i64 * self.street.params.reward;
+            }
             self.toast("The patient is on the way to hospital");
         }
         if arrested > 0 {
@@ -3088,43 +3155,88 @@ impl App {
     /// siren follows its vehicle this way).
     fn run_dummies(&mut self, dt: f32) {
         self.dummy_wait -= dt;
-        if self.dummies.is_empty() || self.dummy_wait > 0.0 {
+        if self.dummies.is_empty() || (self.dummy_wait > 0.0 && !self.in_mission()) {
             return;
         }
+        let step = if self.in_mission() { dt } else { 0.2 };
         self.dummy_wait = 0.2;
         let mut execute = Vec::new();
-        self.dummies.retain_mut(|d| {
-            d.actions.elapsed += 0.2;
+        for i in 0..self.dummies.len() {
+            let id = self.dummies[i].id;
+            let l = &mut self.dummies[i].actions;
+            if l.is_idle() {
+                continue;
+            }
+            l.elapsed += step;
             loop {
-                if let Some(Action::Wait(t)) = d.actions.current {
-                    if d.actions.elapsed < t && !d.actions.interrupted {
+                let l = &mut self.dummies[i].actions;
+                let stopped = std::mem::take(&mut l.interrupted);
+                let (elapsed, now) = (l.elapsed, l.current.clone());
+                let busy = !stopped
+                    && match &now {
+                        Some(Action::Wait(t) | Action::Disappear(t)) => elapsed < *t,
+                        Some(Action::UsePath(_)) => self.state.followers.contains_key(&id),
+                        Some(Action::Glide { to, like, speed }) => {
+                            self.glide(id, *to, *like, *speed * step * 100.0)
+                        }
+                        _ => false,
+                    };
+                if busy {
+                    break;
+                }
+                if let Some(a) = now {
+                    self.dummies[i].actions.current = None;
+                    self.has_ended(id, &a);
+                }
+                let Some(a) = self.dummies[i].actions.queue.pop_front() else {
+                    break;
+                };
+                match self.may_start(id, &a) {
+                    campaign::Verdict::Go => {}
+                    campaign::Verdict::Skip => continue,
+                    campaign::Verdict::Clear => {
+                        self.dummies[i].actions.queue.clear();
                         break;
                     }
                 }
-                d.actions.interrupted = false;
-                d.actions.current = None;
-                let Some(a) = d.actions.queue.pop_front() else {
-                    break;
-                };
-                match a {
-                    Action::Wait(_) => {
-                        d.actions.elapsed = 0.0;
-                        d.actions.current = Some(a);
-                    }
-                    Action::DeleteOwner => return false,
+                match &a {
+                    Action::DeleteOwner => self.leaving.push(id as i64),
+                    Action::UsePath(p) => self.follow_path(id, *p, None),
+                    Action::ShowHide(hide) => self.things.show(id as i64, !hide),
                     Action::ExecuteCommand(cmd, target, child) => {
-                        execute.push((cmd, d.id as i64, target, child))
+                        execute.push((cmd.clone(), id as i64, *target, *child))
                     }
                     _ => {}
                 }
+                if let Action::Disappear(_) = a {
+                    self.things.show(id as i64, false);
+                }
+                self.dummies[i].actions.elapsed = 0.0;
+                self.dummies[i].actions.current = Some(a);
             }
-            true
-        });
+        }
         for (cmd, caller, target, child) in execute {
             self.with_scripts(Vec3::ZERO, |c, w| {
                 c.push_actions(&cmd, caller, target, child, w)
             });
         }
+    }
+
+    /// One step of a thing towards `to`; false once it is there.
+    fn glide(&mut self, id: u32, to: Vec3, like: Option<u32>, step: f32) -> bool {
+        let Some(at) = self.place_of(id) else {
+            return false;
+        };
+        let turned = like.and_then(|l| self.place_of(l)).unwrap_or(at);
+        let from = at.w_axis.truncate();
+        let left = from.distance(to);
+        let k = if left > step { step / left } else { 1.0 };
+        let r = glam::Quat::from_mat4(&at).slerp(glam::Quat::from_mat4(&turned), k);
+        self.set_place(
+            id,
+            glam::Mat4::from_rotation_translation(r, from.lerp(to, k)),
+        );
+        k < 1.0
     }
 
     /// The crew answers an order over the radio.
@@ -3147,9 +3259,11 @@ impl App {
             .sounds
             .iter()
             .filter(|z| crate::audio::inside(&z.points, here))
+            .filter(|z| self.state.quiet_zones.get(&z.file) != Some(&0.0))
             .map(|z| z.file.clone())
             .collect();
         self.audio.zones(&vfs, &files);
+        self.audio.play_music(&vfs);
         // mods with their own siren scripts play them themselves
         let scripted = self
             .commands
@@ -3382,7 +3496,28 @@ impl App {
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
         self.things.draw(&mut scene);
-        for v in &self.vehicles {
+        for d in self.dummies.iter().filter(|d| d.lamp == Some(true)) {
+            scene.rings.push(Ring {
+                center: d.position,
+                radius: 30.0 + 6.0 * (self.sim_time * 4.0).sin(),
+                color: [1.0, 0.8, 0.2, 0.9],
+            });
+        }
+        for &id in &self.state.highlighted {
+            let thing = self.things.get(id).map(|t| (t.center(), t.radius()));
+            let at = thing.or_else(|| {
+                let at = self.place_of(u32::try_from(id).ok()?)?;
+                Some((at.w_axis.truncate(), 60.0))
+            });
+            if let (Some((c, r)), Some(w)) = (at, &self.world) {
+                scene.rings.push(Ring {
+                    center: Vec3::new(c.x, c.y, w.map.height_at(c.x, c.y)),
+                    radius: r.max(40.0) * (1.15 + 0.1 * (self.sim_time * 5.0).sin()),
+                    color: [1.0, 0.9, 0.3, 1.0],
+                });
+            }
+        }
+        for v in self.vehicles.iter().filter(|v| !v.hidden) {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
         for p in self
@@ -3425,21 +3560,37 @@ impl App {
         }
         let aspect = rect.width() / rect.height().max(1.0);
         self.ctrl = ui.input(|i| i.modifiers.ctrl);
-        if !self.paused {
-            self.update_camera(ui, &response, rect, &world);
+        // the script has the camera during cut scenes
+        let watching = self.state.cut_scene || self.state.view.is_some();
+        let waits = self.mission_waits();
+        if !self.paused && !waits {
+            if !watching {
+                self.update_camera(ui, &response, rect, &world);
+            }
             let dt = ui.input(|i| i.stable_dt.min(0.1));
             if !self.paused_by_speed {
                 let k = match self.game_speed {
+                    _ if watching => 1.0,
                     2 => 2.0,
                     3 => 4.0,
                     _ => 1.0,
                 };
+                let k = k * self.state.game_speed.unwrap_or(1.0);
+                // the ground may only change while nobody holds the world
+                drop(world);
                 self.simulate(dt * k);
             }
-            self.handle_clicks(ui, &response, rect, aspect, &world);
+            if !watching {
+                if let Some(world) = self.world.clone() {
+                    self.handle_clicks(ui, &response, rect, aspect, &world);
+                }
+            }
         }
+        let Some(world) = self.world.clone() else {
+            return;
+        };
         let dt = ui.input(|i| i.stable_dt.min(0.1));
-        self.update_audio(dt, self.paused || self.paused_by_speed);
+        self.update_audio(dt, self.paused || self.paused_by_speed || waits);
 
         let renderer = self.world_renderer.clone();
         let camera = self.camera;
@@ -3507,51 +3658,61 @@ impl App {
             );
         }
 
-        if self.draw_hud(ui, rect) {
-            // the original HUD; keys for groups still work
-            self.group_keys(ui);
-        } else {
-            self.draw_minimap(ui, rect, &world);
-            self.unit_bar(ui, rect);
-            self.selection_panel(ui, rect);
-            self.persons_panel(ui, rect);
-            self.command_bar(ui, rect);
-            self.group_bar(ui, rect);
-        }
-        self.draw_target_menu(ui, rect);
-        self.help_window(ui, rect);
-        self.objectives_list(ui, rect);
+        let bars = self.cut_scene_bars(ui, rect);
+        if !bars && !waits {
+            if self.draw_hud(ui, rect) {
+                // the original HUD; keys for groups still work
+                self.group_keys(ui);
+            } else {
+                self.draw_minimap(ui, rect, &world);
+                self.unit_bar(ui, rect);
+                self.selection_panel(ui, rect);
+                self.persons_panel(ui, rect);
+                self.command_bar(ui, rect);
+                self.group_bar(ui, rect);
+            }
+            self.draw_target_menu(ui, rect);
+            self.help_window(ui, rect);
+            self.objectives_list(ui, rect);
 
-        let hint = if let Some(i) = self.placing {
-            format!(
-                "Click on the map where the {} should go · right-click or Esc: cancel",
-                self.catalog[i].name
-            )
-        } else if let Some(cmd) = &self.targeting {
-            format!("{cmd}: click the target · right-click or Esc: cancel")
-        } else if !self.selected_persons.is_empty() {
-            "Right-click: walk there or get in · hold right on a vehicle: equipment and other orders · Shift+click: add to selection"
-                .to_string()
-        } else if self.selected.is_some() {
-            "Right-click: drive there · U: crew out · B: blue lights · Del: send home".to_string()
-        } else {
-            "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
-        };
-        painter.text(
-            rect.center_top() + Vec2::new(0.0, 18.0),
-            Align2::CENTER_TOP,
-            hint,
-            FontId::proportional(14.0),
-            Color32::from_gray(240),
-        );
-        if let Some((t, _)) = &self.toast {
+            let hint = if let Some(i) = self.placing {
+                format!(
+                    "Click on the map where the {} should go · right-click or Esc: cancel",
+                    self.catalog[i].name
+                )
+            } else if let Some(cmd) = &self.targeting {
+                format!("{cmd}: click the target · right-click or Esc: cancel")
+            } else if !self.selected_persons.is_empty() {
+                "Right-click: walk there or get in · hold right on a vehicle: equipment and other orders · Shift+click: add to selection"
+                    .to_string()
+            } else if self.selected.is_some() {
+                "Right-click: drive there · U: crew out · B: blue lights · Del: send home"
+                    .to_string()
+            } else {
+                "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
+            };
             painter.text(
-                rect.center_top() + Vec2::new(0.0, 42.0),
+                rect.center_top() + Vec2::new(0.0, 18.0),
                 Align2::CENTER_TOP,
-                t,
-                FontId::proportional(15.0),
-                WARN,
+                hint,
+                FontId::proportional(14.0),
+                Color32::from_gray(240),
             );
+        }
+        if let Some((t, _)) = &self.toast {
+            let galley = painter.layout(t.clone(), FontId::proportional(15.0), WARN, 620.0);
+            let size = galley.size();
+            let y = if bars {
+                rect.height() * 0.89 - size.y - 16.0
+            } else {
+                42.0
+            };
+            let at = rect.center_top() + Vec2::new(-size.x * 0.5, y);
+            if t.len() > 60 {
+                let back = Rect::from_min_size(at, size).expand(8.0);
+                painter.rect_filled(back, 5.0, PANEL);
+            }
+            painter.galley(at, galley, WARN);
         }
         painter.text(
             rect.right_top() + Vec2::new(-14.0, 14.0),
@@ -3566,6 +3727,9 @@ impl App {
             Color32::from_gray(235),
         );
 
+        if !self.paused {
+            self.mission_windows(ui, rect);
+        }
         if self.paused {
             self.pause_menu(ui, rect);
         } else {
@@ -4459,7 +4623,8 @@ impl App {
                                 self.paused = false;
                             }
                             ui.add_space(6.0);
-                            if Self::big_button(ui, "Save game", true).clicked() {
+                            let can_save = !self.in_mission();
+                            if Self::big_button(ui, "Save game", can_save).clicked() {
                                 self.save_new();
                                 self.paused = false;
                             }
@@ -4596,6 +4761,8 @@ impl eframe::App for App {
         }
         storage.set_string("volume", self.audio.volume.to_string());
         storage.set_string("modern_hud", self.hud.modern.to_string());
+        let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();
+        storage.set_string("missions_done", done.join(" "));
         storage.set_string("active_mod", self.active_mod.clone().unwrap_or_default());
     }
 

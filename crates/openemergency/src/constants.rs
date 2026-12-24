@@ -70,6 +70,7 @@ pub const CONSTANTS: &[(&str, i64)] = &[
     ("TARGET_RANDOM", 34),
     ("TARGET_HOUSE_SAFE_DISTANCE", 35),
     ("TARGET_MAX", 36),
+    ("Math::RANDMAX", 32767),
     ("ACTOR_FLOOR", 1),
     ("ACTOR_UNKNOWN", 1),
     ("ACTOR_OBJECT", 2),

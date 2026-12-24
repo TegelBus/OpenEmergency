@@ -26,6 +26,8 @@ pub struct UnitParams {
     /// Crew types this vehicle can carry: (personnel unit id, how many come
     /// with the vehicle).
     pub personnel: Vec<(String, u32)>,
+    /// The missions it can be ordered in, by number.
+    pub missions: Vec<i32>,
     /// Not in the menu; something else brings it (a boat on its trailer).
     pub hidden: bool,
 }
@@ -85,6 +87,13 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
         loadspace: attr_in(block, "loadspace", "value").and_then(|v| v.trim().parse().ok()),
         space: attr_in(block, "space", "value").and_then(|v| v.trim().parse().ok()),
         personnel,
+        missions: attr_in(block, "missions", "value")
+            .map(|v| {
+                v.split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
         hidden: attr_in(block, "hidden", "value").is_some_and(|v| v.trim() == "1"),
     })
 }
@@ -124,6 +133,7 @@ mod tests {
         let u = UnitDef::parse(&data).unwrap();
         assert_eq!(u.id, "ITW");
         assert_eq!(u.campaign.as_ref().unwrap().price, Some(6000));
+        assert_eq!(u.campaign.as_ref().unwrap().missions, [1, 2]);
         let f = u.freeplay.unwrap();
         assert_eq!(f.prototype, "mod:Prototypes/Vehicles/Ambulance/itw2.e4p");
         assert_eq!(f.speed, Some(120.0));

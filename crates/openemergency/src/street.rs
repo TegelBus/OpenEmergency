@@ -50,8 +50,31 @@ pub struct Street {
     /// Points earned.
     pub score: i64,
     pub arrests: usize,
+    /// Crashes the makers of the map laid out in advance, out of sight.
+    staged: Vec<Crash>,
+    /// The ones that have happened, by name.
+    pub crashes: Vec<String>,
     /// Objects on fire through an event: (id, points).
     pub fires: Vec<(u32, i64)>,
+}
+
+/// A crash on the free play map: wrecks and debris (`ccar_3`, `ccard_3`)
+/// and the victims next to them (`ccarp_3a`).
+struct Crash {
+    name: String,
+    at: V2,
+    things: Vec<i64>,
+    people: Vec<Person>,
+}
+
+/// The number in `ccar_3`, `ccard_3` or `ccarp_3a`.
+fn crash_of(name: &str) -> Option<String> {
+    let name = name.to_lowercase();
+    let rest = ["ccar_", "ccard_", "ccarp_"]
+        .iter()
+        .find_map(|p| name.strip_prefix(p))?;
+    let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!n.is_empty()).then_some(n)
 }
 
 impl Street {
@@ -394,8 +417,90 @@ impl App {
         }
     }
 
+    /// Take the crashes of the map out of sight until they happen.
+    pub(super) fn stage_crashes(&mut self) {
+        let Some(world) = self.world.clone().filter(|_| self.freeplay) else {
+            return;
+        };
+        let mut staged: Vec<Crash> = Vec::new();
+        for (i, o) in world.map.objects.iter().enumerate() {
+            let Some(name) = crash_of(&o.name) else {
+                continue;
+            };
+            let k = match staged.iter().position(|c| c.name == name) {
+                Some(k) => k,
+                None => {
+                    staged.push(Crash {
+                        name,
+                        at: V2::new(o.position[0], o.position[1]),
+                        things: Vec::new(),
+                        people: Vec::new(),
+                    });
+                    staged.len() - 1
+                }
+            };
+            if o.name.to_lowercase().starts_with("ccar_") {
+                staged[k].at = V2::new(o.position[0], o.position[1]);
+            }
+            staged[k]
+                .things
+                .push(crate::fire::OBJECT_ID_BASE as i64 + i as i64);
+        }
+        for p in std::mem::take(&mut self.persons) {
+            let crash = crash_of(&p.name);
+            match staged.iter_mut().find(|c| Some(&c.name) == crash.as_ref()) {
+                Some(c) => c.people.push(p),
+                None => self.persons.push(p),
+            }
+        }
+        self.street.staged = staged;
+        self.hide_crashes();
+    }
+
+    /// Those that did not happen yet are not to be seen.
+    pub(super) fn hide_crashes(&mut self) {
+        let done = &self.street.crashes;
+        for c in self
+            .street
+            .staged
+            .iter()
+            .filter(|c| !done.contains(&c.name))
+        {
+            for id in &c.things {
+                self.things.show(*id, false);
+            }
+        }
+    }
+
+    /// One of the map's own crashes happens.
+    fn staged_crash(&mut self, score: i64) -> Option<V2> {
+        let done = &self.street.crashes;
+        let left: Vec<usize> = (0..self.street.staged.len())
+            .filter(|&i| !done.contains(&self.street.staged[i].name))
+            .filter(|&i| !self.street.staged[i].people.is_empty())
+            .collect();
+        let pick = (self.random() * left.len() as f32) as usize;
+        let c = &mut self.street.staged[*left.get(pick)?];
+        let (name, at, things) = (c.name.clone(), c.at, c.things.clone());
+        let people = std::mem::take(&mut c.people);
+        for id in things {
+            self.things.show(id, true);
+        }
+        for mut p in people {
+            p.score = score;
+            self.persons.push(p);
+        }
+        self.street.crashes.push(name);
+        Some(at)
+    }
+
     /// A crashed car on the road with its driver trapped inside.
     fn car_accident(&mut self, score: i64) -> Option<V2> {
+        if self.random() < 0.5 {
+            if let Some(at) = self.staged_crash(score) {
+                return Some(at);
+            }
+        }
         let world = self.world.clone()?;
         let asset = self.civil_car()?;
         let spot = (0..12).find_map(|_| {
@@ -914,6 +1019,7 @@ impl App {
             actions: Default::default(),
             commands: Vec::new(),
             barrier: Some(across.y.atan2(across.x)),
+            lamp: None,
         });
         false
     }
@@ -1108,6 +1214,9 @@ impl App {
 
     /// (test) whole chains the way a player does them.
     pub(super) fn test_scenario_run(&mut self, name: &str) {
+        if name == "mission" {
+            return self.test_mission();
+        }
         let step = |app: &mut App, secs: f32| {
             for _ in 0..(secs * 30.0) as usize {
                 app.simulate(1.0 / 30.0);
@@ -1265,7 +1374,17 @@ impl App {
                     self.persons.iter().filter(|p| p.hose.is_some()).count()
                 );
             }
+            "crash" => {
+                let at = self.staged_crash(1000);
+                println!(
+                    "crash at {at:?}, {} staged, {} injured",
+                    self.street.staged.len(),
+                    self.persons.iter().filter(|p| p.health.injured).count()
+                );
+                self.test_look = at;
+            }
             "accident" => {
+                self.street.staged.clear();
                 let Some(spot) = self.start_event(Kind::CarAccident, 2000) else {
                     println!("no accident possible");
                     return;

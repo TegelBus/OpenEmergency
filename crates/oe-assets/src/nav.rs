@@ -189,6 +189,30 @@ impl NavGrid {
         self.regions = Default::default();
     }
 
+    /// An area nobody can enter any more, or everybody can now.
+    pub fn set_area(&mut self, points: &[[f32; 3]], shut: bool) {
+        if self.bare.is_empty() {
+            self.bare = self.cost.iter().map(|c| (*c, 0)).collect();
+        }
+        if points.len() < 3 {
+            return;
+        }
+        for i in 0..self.cost.len() {
+            let c = self.center(i % self.width, i / self.width);
+            if !point_in_polygon(c, points) {
+                continue;
+            }
+            let (bare, n) = &mut self.bare[i];
+            *bare = match (shut, *bare) {
+                (true, _) => BLOCKED,
+                (false, BLOCKED) => 10,
+                (false, c) => c,
+            };
+            self.cost[i] = if *n > 0 { BLOCKED } else { *bare };
+        }
+        self.regions = Default::default();
+    }
+
     /// Build the grid for `map`. `blockers` are footprints of solid objects;
     /// `clearance` is half the width of the vehicles that will use the grid.
     pub fn build(map: &Map, blockers: &[Footprint], cell: f32, clearance: f32) -> NavGrid {

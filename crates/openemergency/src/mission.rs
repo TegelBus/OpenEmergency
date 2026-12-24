@@ -1,0 +1,509 @@
+//! What a mission script keeps in the engine: timers, counters, cut scenes,
+//! the camera's flights, falling objects and the weather.
+
+use std::collections::{HashMap, HashSet};
+
+use glam::{Mat4, Quat, Vec3};
+use oe_formats::e4m::{Map, MapCamera};
+
+use crate::persons::Person;
+use crate::world_renderer::RtsCamera;
+
+/// Triggers of the map have ids from here on …
+pub const TRIGGER_ID_BASE: i64 = 2_500_000;
+/// … its paths, and all fire points.
+pub const PATH_ID_BASE: i64 = 3_000_000;
+pub const FIRE_ID_BASE: i64 = 4_000_000;
+
+pub struct Timer {
+    pub name: String,
+    pub every: f32,
+    pub left: f32,
+    pub again: bool,
+    pub paused: bool,
+}
+
+/// Something the script wants to hear about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Timer(String, f32),
+    CameraDone,
+    CountDownEnded,
+    Physics(u32),
+    Collision(u32, u32),
+    Tag(String),
+    /// A unit that was ordered is there.
+    Arrived(u32),
+}
+
+/// Where the camera is: angles in degrees, as scripts give them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub eye: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl From<MapCamera> for View {
+    fn from(c: MapCamera) -> View {
+        View {
+            eye: Vec3::from(c.eye),
+            yaw: c.yaw,
+            pitch: c.pitch,
+        }
+    }
+}
+
+impl View {
+    pub fn of(c: &RtsCamera) -> View {
+        View {
+            eye: c.eye(),
+            yaw: c.yaw.to_degrees() - 180.0,
+            pitch: c.pitch.to_degrees(),
+        }
+    }
+
+    pub fn direction(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.to_radians().sin_cos();
+        let (sp, cp) = self.pitch.to_radians().sin_cos();
+        Vec3::new(cp * cy, cp * sy, -sp)
+    }
+
+    /// The same view, turning around a point on the ground.
+    pub fn camera(&self, map: &Map) -> RtsCamera {
+        let pitch = self.pitch.to_radians();
+        let ground = map.height_at(self.eye.x, self.eye.y);
+        let far = (self.eye.z - ground) / pitch.sin().max(0.05);
+        let distance = far.clamp(200.0, RtsCamera::MAX_DISTANCE);
+        RtsCamera {
+            target: self.eye + self.direction() * distance,
+            yaw: (self.yaw + 180.0).to_radians(),
+            pitch,
+            distance,
+        }
+    }
+
+    fn between(&self, to: &View, k: f32) -> View {
+        let turn = (to.yaw - self.yaw + 180.0).rem_euclid(360.0) - 180.0;
+        View {
+            eye: self.eye.lerp(to.eye, k),
+            yaw: self.yaw + turn * k,
+            pitch: self.pitch + (to.pitch - self.pitch) * k,
+        }
+    }
+}
+
+/// The camera on its way.
+pub struct Flight {
+    from: View,
+    to: View,
+    time: f32,
+    takes: f32,
+}
+
+/// An object that falls, or would if it were let go.
+pub struct Body {
+    pub id: u32,
+    pub frozen: bool,
+    pub velocity: Vec3,
+    /// Axis times radians per second.
+    pub spin: Vec3,
+    pub resting: bool,
+    pub hit: HashSet<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Level {
+    pub amount: f32,
+    pub visible: bool,
+}
+
+impl Default for Level {
+    fn default() -> Level {
+        Level {
+            amount: 0.0,
+            visible: true,
+        }
+    }
+}
+
+impl Level {
+    /// How much of it there is to see.
+    #[allow(dead_code)] // for the weather that is still to be drawn
+    pub fn shown(&self) -> f32 {
+        if self.visible {
+            self.amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Weather {
+    pub rain: Level,
+    pub snow: Level,
+    pub fog: Level,
+    pub flash: Level,
+    pub storm: Level,
+    /// 0..255, if a script chose one.
+    pub fog_color: Option<[f32; 3]>,
+}
+
+/// What the player has open, for scripts that teach how to play.
+#[derive(Default)]
+pub struct Opened {
+    /// The department of the vehicle menu.
+    pub menu: Option<String>,
+    /// The vehicle about to be ordered.
+    pub placing: Option<String>,
+    /// The command waiting for a target.
+    pub command: Option<String>,
+}
+
+#[derive(Default)]
+pub struct MissionState {
+    /// A mission of the campaign, not free play.
+    pub running: bool,
+    pub timers: Vec<Timer>,
+    /// Counters by lower case name: the script's own, and what adds up
+    /// during the mission.
+    counters: HashMap<String, i64>,
+    /// Injured or dead already, so nobody counts twice.
+    known: HashMap<u32, (bool, bool)>,
+    counted: bool,
+    pub cut_scene: bool,
+    pub bars: bool,
+    /// Triggers that were switched off.
+    pub quiet: HashSet<String>,
+    pub view: Option<View>,
+    pub flight: Option<Flight>,
+    /// Where the camera was before the cut scene.
+    pub before: Option<View>,
+    /// Comments for when an objective is reached.
+    pub praise: HashMap<String, String>,
+    pub count_down: Option<f32>,
+    /// Seconds since midnight, and how fast they go by.
+    pub clock: f32,
+    pub clock_speed: Option<f32>,
+    pub game_speed: Option<f32>,
+    pub weather: Weather,
+    pub talk_group: String,
+    pub bodies: Vec<Body>,
+    /// Seconds until these physics events.
+    pub physics: Vec<(u32, f32)>,
+    pub events: Vec<Event>,
+    pub highlighted: HashSet<i64>,
+    /// Paths whose followers stay when they get to the end.
+    pub keep_at_end: HashSet<usize>,
+    /// Who follows which path.
+    pub followers: HashMap<u32, usize>,
+    /// Paths to run away along.
+    pub escape: HashMap<u32, usize>,
+    pub fleeing: HashSet<u32>,
+    pub opened: Opened,
+    /// Units on their way after being ordered.
+    pub coming: Vec<u32>,
+    /// Things that contaminate whoever comes this near.
+    pub poison: HashMap<i64, f32>,
+    /// Areas that got another terrain class: number and class.
+    pub areas: Vec<(usize, String)>,
+    /// Sound zones that were turned down, and how far.
+    pub quiet_zones: HashMap<String, f32>,
+    pub time: f32,
+}
+
+impl MissionState {
+    pub fn new(running: bool) -> MissionState {
+        MissionState {
+            running,
+            clock: 12.0 * 3600.0,
+            ..Default::default()
+        }
+    }
+
+    pub fn start_timer(&mut self, name: &str, time: f32, again: bool) {
+        self.stop_timer(name);
+        self.timers.push(Timer {
+            name: name.to_string(),
+            every: time,
+            left: time,
+            again,
+            paused: false,
+        });
+    }
+
+    pub fn stop_timer(&mut self, name: &str) {
+        self.timers.retain(|t| t.name != name);
+    }
+
+    pub fn timer(&mut self, name: &str) -> Option<&mut Timer> {
+        self.timers.iter_mut().find(|t| t.name == name)
+    }
+
+    pub fn body(&mut self, id: u32) -> &mut Body {
+        let i = self.bodies.iter().position(|b| b.id == id);
+        let i = i.unwrap_or_else(|| {
+            self.bodies.push(Body {
+                id,
+                frozen: true,
+                velocity: Vec3::ZERO,
+                spin: Vec3::ZERO,
+                resting: false,
+                hit: HashSet::new(),
+            });
+            self.bodies.len() - 1
+        });
+        &mut self.bodies[i]
+    }
+
+    pub fn fly(&mut self, from: View, to: View, takes: f32) {
+        self.view = Some(from);
+        self.flight = Some(Flight {
+            from,
+            to,
+            time: 0.0,
+            takes: takes.max(0.01),
+        });
+    }
+
+    /// Let time pass; what happened is in `events`.
+    pub fn update(&mut self, dt: f32) {
+        self.time += dt;
+        self.clock = (self.clock + dt * self.clock_speed.unwrap_or(0.0)).rem_euclid(86400.0);
+        for t in self.timers.iter_mut().filter(|t| !t.paused) {
+            t.left -= dt;
+            if t.left <= 0.0 {
+                self.events.push(Event::Timer(t.name.clone(), t.every));
+                t.left += t.every.max(0.01);
+                // no backlog after a long step
+                t.left = t.left.max(0.0);
+            }
+        }
+        let done: Vec<String> = self
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Timer(n, _) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        self.timers.retain(|t| t.again || !done.contains(&t.name));
+        if let Some(c) = &mut self.count_down {
+            *c -= dt;
+            if *c <= 0.0 {
+                self.count_down = None;
+                self.events.push(Event::CountDownEnded);
+            }
+        }
+        for p in &mut self.physics {
+            p.1 -= dt;
+            if p.1 <= 0.0 {
+                self.events.push(Event::Physics(p.0));
+            }
+        }
+        self.physics.retain(|p| p.1 > 0.0);
+        if let Some(f) = &mut self.flight {
+            f.time += dt;
+            let k = (f.time / f.takes).clamp(0.0, 1.0);
+            // slowly off, slowly there
+            self.view = Some(f.from.between(&f.to, k * k * (3.0 - 2.0 * k)));
+            if k >= 1.0 {
+                self.flight = None;
+                self.events.push(Event::CameraDone);
+                if !self.cut_scene {
+                    // the player has the camera again
+                    self.view = None;
+                }
+            }
+        }
+    }
+
+    pub fn add(&mut self, name: &str, n: i64) {
+        *self.counters.entry(name.to_lowercase()).or_insert(0) += n;
+    }
+
+    pub fn set(&mut self, name: &str, n: i64) {
+        self.counters.insert(name.to_lowercase(), n);
+    }
+
+    /// Who got hurt or died since the last time?
+    pub fn count_people(&mut self, persons: &[Person]) {
+        let first = !std::mem::replace(&mut self.counted, true);
+        for p in persons {
+            let now = (p.health.injured, p.health.dead());
+            // whoever the map has lying there did not get hurt during the mission
+            let old = self.known.insert(p.id, now).unwrap_or(match first {
+                true => now,
+                false => (false, false),
+            });
+            let group = match p.role {
+                2 => "squad",
+                3 => "gangster",
+                _ => "civil",
+            };
+            for (what, new) in [("injuries", now.0 && !old.0), ("deaths", now.1 && !old.1)] {
+                if new {
+                    self.add(&format!("person {what}"), 1);
+                    self.add(&format!("{group} {what}"), 1);
+                }
+            }
+        }
+    }
+
+    /// What a script adds to a count of what there is (somebody who still
+    /// has to be saved) holds until the next count.
+    pub fn recount(&mut self) {
+        self.counters.retain(|name, _| {
+            let count = ["burning ", "burnt ", "drowning"];
+            !count.iter().any(|c| name.starts_with(c)) && count_persons(name, &[]).is_none()
+        });
+    }
+
+    /// A counter that is not simply a count of what there is right now.
+    pub fn counter(&self, name: &str) -> i64 {
+        self.counters
+            .get(&name.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// How many of these there are at the moment, for the counters the game
+/// keeps itself; nothing for other names.
+pub fn count_persons(name: &str, persons: &[Person]) -> Option<i64> {
+    let name = name.to_lowercase();
+    let (state, group) = name.split_once(' ').unwrap_or((&name, "persons"));
+    let role = match group {
+        "persons" => None,
+        "civils" => Some(1),
+        "squads" => Some(2),
+        "gangsters" => Some(3),
+        _ => return None,
+    };
+    let fits = |p: &&Person| match state {
+        "injured" => p.health.injured && !p.health.dead(),
+        "dead" => p.health.dead(),
+        "contaminated" => p.health.contaminated,
+        "drowning" => p.drowning && !p.health.dead(),
+        _ => false,
+    };
+    if !["injured", "dead", "contaminated", "drowning"].contains(&state) {
+        return None;
+    }
+    let group = |p: &&Person| match role {
+        None => p.role != 4,
+        Some(r) => p.role == r,
+    };
+    Some(persons.iter().filter(fits).filter(group).count() as i64)
+}
+
+/// One step of falling: the new place, and whether it lies on the ground.
+/// `low` is how far below its origin the object reaches.
+pub fn fall(body: &mut Body, at: Mat4, foot: f32, ground: f32, dt: f32) -> Mat4 {
+    const GRAVITY: f32 = 981.0;
+    body.velocity.z -= GRAVITY * dt;
+    let step = body.velocity * dt;
+    let turn = body.spin * dt;
+    let (_, rotation, place) = at.to_scale_rotation_translation();
+    let spun = if turn.length() > 1e-5 {
+        Quat::from_axis_angle(turn.normalize(), turn.length()) * rotation
+    } else {
+        rotation
+    };
+    let mut place = place + step;
+    if foot + step.z <= ground {
+        place.z += ground - (foot + step.z);
+        if body.velocity.z.abs() < 150.0 {
+            body.resting = true;
+            body.velocity = Vec3::ZERO;
+            body.spin = Vec3::ZERO;
+        } else {
+            body.velocity *= Vec3::new(0.5, 0.5, -0.25);
+            body.spin *= 0.4;
+        }
+    }
+    Mat4::from_rotation_translation(spun.normalize(), place)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timers_fire_once_or_again() {
+        let mut m = MissionState::new(true);
+        m.start_timer("once", 1.0, false);
+        m.start_timer("often", 0.5, true);
+        let mut fired = Vec::new();
+        for _ in 0..21 {
+            m.update(0.1);
+            fired.append(&mut m.events);
+        }
+        let n = |x: &str| {
+            fired
+                .iter()
+                .filter(|e| matches!(e, Event::Timer(n, _) if n == x))
+                .count()
+        };
+        assert_eq!(n("once"), 1);
+        assert_eq!(n("often"), 4);
+        assert!(m.timer("once").is_none());
+        assert!(m.timer("often").is_some());
+    }
+
+    #[test]
+    fn a_paused_timer_waits() {
+        let mut m = MissionState::new(true);
+        m.start_timer("t", 1.0, false);
+        m.timer("t").unwrap().paused = true;
+        m.update(5.0);
+        assert!(m.events.is_empty());
+        m.timer("t").unwrap().paused = false;
+        m.update(1.1);
+        assert_eq!(m.events.len(), 1);
+    }
+
+    #[test]
+    fn the_camera_gets_there_and_says_so() {
+        let mut m = MissionState::new(true);
+        let a = View {
+            eye: Vec3::ZERO,
+            yaw: 170.0,
+            pitch: 30.0,
+        };
+        let b = View {
+            eye: Vec3::new(100.0, 0.0, 50.0),
+            yaw: -170.0,
+            pitch: 50.0,
+        };
+        m.cut_scene = true;
+        m.fly(a, b, 2.0);
+        m.update(1.0);
+        let half = m.view.unwrap();
+        // the short way around
+        assert!((half.yaw - 180.0).abs() < 0.1, "{half:?}");
+        assert!((half.eye.x - 50.0).abs() < 0.1);
+        m.update(1.1);
+        assert_eq!(m.events, vec![Event::CameraDone]);
+        assert_eq!(m.view.unwrap().eye, b.eye);
+    }
+
+    #[test]
+    fn what_falls_comes_to_rest_on_the_ground() {
+        let mut m = MissionState::new(true);
+        let b = m.body(5);
+        b.velocity = Vec3::new(100.0, 0.0, 0.0);
+        let mut at = Mat4::from_translation(Vec3::new(0.0, 0.0, 500.0));
+        for _ in 0..200 {
+            if b.resting {
+                break;
+            }
+            let foot = at.w_axis.z - 20.0;
+            at = fall(b, at, foot, 0.0, 1.0 / 30.0);
+        }
+        assert!(b.resting);
+        assert!((at.w_axis.z - 20.0).abs() < 0.5);
+        assert!(at.w_axis.x > 50.0);
+    }
+}

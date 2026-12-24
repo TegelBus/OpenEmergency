@@ -648,7 +648,8 @@ fn name_before(b: &[u8], pos: usize, lo: usize) -> Option<String> {
         }
         if (0..6).all(|q| {
             let v = f32_at(b, e + 2 + 4 * q);
-            v.is_finite() && v.abs() < 1.0e6
+            // particles have no size: an endless box
+            v.is_finite() && (v.abs() < 1.0e6 || v.abs() == f32::MAX)
         }) {
             best = Some(utf16(s));
         }

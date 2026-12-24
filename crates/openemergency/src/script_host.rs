@@ -423,9 +423,25 @@ fn actor_value(id: i64, _host: &mut dyn Host) -> Value {
     Value::handle("Actor", id)
 }
 
+#[path = "mission_host.rs"]
+pub mod mission_host;
+
 /// Things scripts asked for that the app has to do afterwards.
 #[derive(Default)]
 pub struct Requests {
+    /// `Game::PlayEmitter`: effect and place.
+    pub effects: Vec<(String, Vec3)>,
+    /// Actors to take off the map.
+    pub remove: Vec<i64>,
+    pub explode: Vec<i64>,
+    /// Who has to follow which path of the map.
+    pub follow: Vec<(u32, usize, Option<f32>)>,
+    /// Sound zones and how loud they are now.
+    pub quiet_zones: Vec<(String, f32)>,
+    /// The music of a mission.
+    pub music: Option<String>,
+    /// Calm or exciting, 0 to 1.
+    pub music_level: Option<f32>,
     pub messages: Vec<String>,
     /// `Game::AddToGroup(object, group)`
     pub groups: Vec<(i64, usize)>,
@@ -459,7 +475,12 @@ pub struct ScriptWorld<'a> {
     pub spawner: &'a mut dyn Spawner,
     pub next_id: &'a mut u32,
     pub hydrants: &'a [(u32, Vec3)],
-    pub open_houses: &'a HashSet<usize>,
+    pub open_houses: &'a mut HashSet<usize>,
+    pub mission: &'a mut crate::mission::MissionState,
+    /// Where the player looks from.
+    pub view: &'a crate::mission::View,
+    /// The text that belongs to an id, in the game's language.
+    pub lookup: &'a dyn Fn(&str) -> String,
     pub locks: &'a mut crate::app::houses::Locks,
     pub dummies: &'a mut Vec<Dummy>,
     pub things: &'a mut crate::things::Things,
@@ -481,6 +502,8 @@ pub struct Dummy {
     pub commands: Vec<String>,
     /// A road block, and which way it stands.
     pub barrier: Option<f32>,
+    /// A lamp that marks a place, on or off.
+    pub lamp: Option<bool>,
 }
 
 /// Map areas (virtual objects) get ids from here on.
@@ -633,6 +656,12 @@ impl ScriptWorld<'_> {
         self.consts.patient_places(task_type)
     }
 
+    /// A vehicle that stands in the map as scenery: still a vehicle.
+    pub fn is_wreck(&self, id: i64) -> bool {
+        let proto = self.object_prototype(id).to_lowercase();
+        proto.contains("prototypes/vehicles/")
+    }
+
     /// The type of `id` as an `ACTOR_…` bit.
     pub fn actor_type(&mut self, id: i64) -> i64 {
         let t = match self.find(id) {
@@ -641,8 +670,10 @@ impl ScriptWorld<'_> {
             Ent::Object => {
                 if self.house_of(id).is_some() {
                     "ACTOR_OPEN_HOUSE"
-                } else if self.fires.object(id).is_some_and(|o| o.house) {
+                } else if self.object_prototype(id).to_lowercase().contains("houses/") {
                     "ACTOR_HOUSE"
+                } else if self.is_wreck(id) {
+                    "ACTOR_VEHICLE"
                 } else {
                     "ACTOR_OBJECT"
                 }
@@ -1176,10 +1207,16 @@ impl Host for ScriptWorld<'_> {
     fn construct(&mut self, ty: &str, args: &[Value]) -> Option<Value> {
         // ActorList list("name"): every actor with that name
         if ty.ends_with("List") {
-            if let Some(Value::Str(n)) = args.first() {
-                let n = n.to_string();
-                return Some(Value::list(ty, self.named(&n, false, true)));
-            }
+            return self.mission_list(ty, args);
+        }
+        // Path p("name")
+        if ty == "Path" {
+            let list = self.mission_list("PathList", args)?;
+            let Value::List(_, items) = list else {
+                return None;
+            };
+            let first = items.borrow().first().cloned();
+            return first;
         }
         None
     }
@@ -1194,6 +1231,9 @@ impl Host for ScriptWorld<'_> {
         name: &str,
         args: &mut [Value],
     ) -> Result<Value, String> {
+        if let Some(v) = self.mission_static(scope, name, args) {
+            return Ok(v);
+        }
         Ok(match (scope, name) {
             ("", "StrCompare") | ("", "strcmp") => {
                 let (a, b) = (args[0].as_str(), args[1].as_str());
@@ -1207,7 +1247,10 @@ impl Host for ScriptWorld<'_> {
                 Value::Bool(args[0].as_str().contains(&args[1].as_str()))
             }
             ("", "StrLen") | ("", "strlen") => Value::Int(args[0].as_str().chars().count() as i64),
-            ("", "StrCopy") | ("", "strcpy") => args.get(1).cloned().unwrap_or(Value::Void),
+            ("", "StrCopy") | ("", "strcpy") if args.len() > 1 => {
+                args[0] = args[1].clone();
+                args[1].clone()
+            }
             ("System", "Print") | ("System", "Log") => {
                 let text = format_printf(args);
                 eprintln!("[script] {text}");
@@ -1265,13 +1308,6 @@ impl Host for ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            ("Mission", "AddObjective") => {
-                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
-                if !self.objectives.iter().any(|o| o.0 == t) {
-                    self.objectives.push((t, false));
-                }
-                Value::Void
-            }
             ("Mission", "RemoveObjective") => {
                 let t = args.first().map(|v| v.as_str()).unwrap_or_default();
                 self.objectives.retain(|o| o.0 != t);
@@ -1280,14 +1316,6 @@ impl Host for ScriptWorld<'_> {
             ("Mission", "HasObjective") => {
                 let t = args.first().map(|v| v.as_str()).unwrap_or_default();
                 Value::Bool(self.objectives.iter().any(|o| o.0 == t))
-            }
-            ("Mission", "SetObjectiveAccomplished") => {
-                let t = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let done = args.get(1).is_none_or(|v| v.truthy());
-                if let Some(o) = self.objectives.iter_mut().find(|o| o.0 == t) {
-                    o.1 = done;
-                }
-                Value::Void
             }
             ("Mission", "RemoveAllObjectives") => {
                 self.objectives.clear();
@@ -1388,18 +1416,19 @@ impl Host for ScriptWorld<'_> {
                 Value::Bool(self.ctrl)
             }
             // graphics card questions; the game's own settings decide here
+            // the detail setting: everything on
+            ("System", "GetEnvInt") => Value::Int(2),
             ("System", "SetGFXFeatureFlag") | ("Game", "ActivateSceneLens") => Value::Void,
             ("System", n) if n.starts_with("GetGFX") => Value::str("OpenEmergency"),
             // the mission is over; the game itself goes on
             ("Process", "Kill") => Value::Void,
             ("", "int") => Value::Int(args.first().map_or(0, |v| v.as_int())),
             ("", "float") => Value::Float(args.first().map_or(0.0, |v| v.as_float())),
-            ("Mission", "IsDefaultLogicNegative" | "IsDefaultLogicPositive") => Value::Bool(false),
+            ("Mission", "IsDefaultLogicNegative") => Value::Bool(false),
             ("System", "Error") => {
                 eprintln!("[script] {}", format_printf(args));
                 Value::Void
             }
-            ("Game", "IsFreeplay") => Value::Bool(true),
             ("Game", "IsMultiplayer") => Value::Bool(false),
             ("Game", "GetCommandPos") => vec3_value(self.command_pos),
             ("Game", "GetGroundHeight") | ("Game", "GetFloorHeight") => {
@@ -1493,7 +1522,6 @@ impl Host for ScriptWorld<'_> {
                 self.requests.groups.push((id, g));
                 Value::Void
             }
-            ("Game", "IsInTrigger") => Value::Bool(false),
             ("Game", "ShowHelpTextWindow") | ("Mission", "ShowHelpText") => {
                 if let Some(t) = args.first() {
                     self.requests.help.push(t.as_str());
@@ -1605,6 +1633,7 @@ impl Host for ScriptWorld<'_> {
                     actions: Default::default(),
                     commands: Vec::new(),
                     barrier: None,
+                    lamp: None,
                 });
                 Value::handle("GameObject", id as i64)
             }
@@ -1653,8 +1682,17 @@ impl Host for ScriptWorld<'_> {
         let id = match target {
             Value::Handle { id, .. } => *id,
             Value::Null => return Err(format!("{name} on a null object")),
+            Value::List(_, items) if name.starts_with("Contains") => {
+                let ids: Vec<i64> = items.borrow().iter().map(|v| v.handle_id()).collect();
+                return Ok(Value::Bool(self.contains(&ids, name)));
+            }
             _ => return Ok(self.unknown(name)),
         };
+        if id >= 0 {
+            if let Some(v) = self.mission_method(id, name, args) {
+                return Ok(v);
+            }
+        }
         let ent = self.find(id);
         // shared by every kind of object
         match name {
@@ -2013,17 +2051,12 @@ impl Host for ScriptWorld<'_> {
             | "EnableAutoTarget"
             | "SetPlacement"
             | "SetShootPower"
-            | "SetFleeing"
             | "PlaceObjectInRightHand"
             | "RemoveObjectInRightHand"
             | "SetUpgradeLevel" => return Ok(Value::Void),
-            "IsPhysicsSimulationEnabled"
-            | "IsSmoking"
-            | "IsDoor"
-            | "IsDoorLocked"
-            | "IsBridge"
-            | "IsWoundedSquad"
-            | "IsDecontaminating" => return Ok(Value::Bool(false)),
+            "IsDoor" | "IsDoorLocked" | "IsBridge" | "IsWoundedSquad" | "IsDecontaminating" => {
+                return Ok(Value::Bool(false))
+            }
             "IsInsideWater" => {
                 return Ok(Value::Bool(
                     matches!(ent, Ent::Person(i) if self.persons[i].in_water),
@@ -2043,7 +2076,7 @@ impl Host for ScriptWorld<'_> {
             "PushActionDrop" if matches!(ent, Ent::Vehicle(_)) => {
                 return Ok(self.push(id, args, Action::Drop))
             }
-            "IsPhysicsFreezed" | "IsAnimationFinished" => return Ok(Value::Bool(true)),
+            "IsAnimationFinished" => return Ok(Value::Bool(true)),
             "GetPhysicsLinearVelocity" | "GetPhysicsAngularVelocity" => {
                 return Ok(vec3_value(Vec3::ZERO))
             }
@@ -2285,7 +2318,6 @@ impl Host for ScriptWorld<'_> {
                 let child = args.get(3).map_or(0, |v| v.as_int());
                 return Ok(self.push(id, args, Action::ExecuteCommand(cmd, target, child)));
             }
-            "PushActionTag" => return Ok(self.push(id, args, Action::Wait(0.0))),
             "PushActionHeal" | "PushActionLift" | "PushActionPutInCar" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
                 let a = match name {
@@ -2399,24 +2431,22 @@ impl Host for ScriptWorld<'_> {
                 let on = self.things.get(id).is_some_and(|t| t.on.is_some());
                 return Ok(Value::Bool(on));
             }
-            "SetPosition" if self.things.get(id).is_some() => {
-                if let (Some(Value::Vec3(p)), Some(t)) = (args.first(), self.things.get(id)) {
-                    let mut at = t.transform;
-                    at.w_axis = glam::Vec4::new(p[0] as f32, p[1] as f32, p[2] as f32, 1.0);
-                    self.things.put(id, at);
+            "SetPosition" if matches!(ent, Ent::Object | Ent::Dummy(_)) => {
+                self.place_thing(id, args.first());
+                return Ok(Value::Void);
+            }
+            "SetPosition" if matches!(ent, Ent::Vehicle(_)) => {
+                let to = args.first().and_then(|a| {
+                    vec2(a).or_else(|| Some(self.position_of(a.handle_id())?.truncate()))
+                });
+                if let (Ent::Vehicle(i), Some(p)) = (&ent, to) {
+                    self.vehicles[*i].position = p;
+                    self.vehicles[*i].update_transform(&self.world.map);
                 }
                 return Ok(Value::Void);
             }
-            "SetPosition" if matches!(ent, Ent::Dummy(_)) => {
-                if let (Ent::Dummy(i), Some(Value::Vec3(p))) = (&ent, args.first()) {
-                    self.dummies[*i].position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                }
-                return Ok(Value::Void);
-            }
-            "IsDead" | "IsInjured" | "IsHidden" if matches!(ent, Ent::Person(_)) => {}
-            "IsDead" | "IsInjured" | "IsContaminated" | "IsHidden" => {
-                return Ok(Value::Bool(false))
-            }
+            "IsDead" | "IsInjured" if matches!(ent, Ent::Person(_)) => {}
+            "IsDead" | "IsInjured" | "IsContaminated" => return Ok(Value::Bool(false)),
             "GetPlayerMP" => return Ok(Value::Int(0)),
             "GetUserData" => {
                 return Ok(Value::Int(self.script_state(id).map_or(0, |s| s.user_data)))
@@ -2703,7 +2733,7 @@ impl ScriptWorld<'_> {
                     .clamp(0.0, crate::units::MAX_ENERGY);
                 Value::Void
             }
-            "AddPassenger" => {
+            "AddPassenger" | "AddSquad" => {
                 let p = args.first().map_or(-1, |v| v.handle_id());
                 if let Some(person) = self.persons.iter_mut().find(|x| x.id as i64 == p) {
                     person.in_vehicle = Some(vid);
@@ -2736,8 +2766,7 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "PlayAnimOpenDoor" | "PlayAnimCloseDoor" | "AttachSound" | "UnattachSound"
-            | "SetSelectable" | "SetCommandable" | "Hide" | "SetUpgradeLevel"
-            | "UpdatePlacement" => Value::Void,
+            | "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
             _ => {
                 let _ = id;
                 self.unknown(name)
@@ -2830,15 +2859,6 @@ impl ScriptWorld<'_> {
             }
             "IsDead" => Value::Bool(self.persons[i].health.dead()),
             "IsHealing" => Value::Bool(self.persons[i].health.healing),
-            "IsHidden" => Value::Bool(self.persons[i].hidden),
-            "Hide" => {
-                self.persons[i].hidden = true;
-                Value::Void
-            }
-            "Show" => {
-                self.persons[i].hidden = false;
-                Value::Void
-            }
             "SetClassified" => {
                 self.persons[i].health.classified = args.first().is_none_or(|v| v.truthy());
                 Value::Void
@@ -2899,8 +2919,12 @@ impl ScriptWorld<'_> {
             }
             "CanEnterDekonP" => Value::Bool(true),
             "SetPosition" => {
-                if let Some(p) = args.first().and_then(vec2) {
+                let to = args.first().and_then(|a| {
+                    vec2(a).or_else(|| Some(self.position_of(a.handle_id())?.truncate()))
+                });
+                if let Some(p) = to {
                     self.persons[i].position = p;
+                    self.persons[i].place(&self.world.map);
                 }
                 Value::Void
             }

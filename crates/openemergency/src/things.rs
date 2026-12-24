@@ -39,6 +39,8 @@ pub struct Thing {
     /// How it is turned on whatever carries it.
     pub turned: Mat4,
     pub gone: bool,
+    /// Taken out of sight by a script; it is still there.
+    pub hidden: bool,
     /// Not where the map has it any more: drawn on its own.
     pub moved: bool,
     /// How full of air it is, for jump pads: 0 to 1.
@@ -165,6 +167,9 @@ pub struct Things {
     by_id: HashMap<u32, usize>,
     /// Instances of the map that are not where they were.
     hidden: Arc<HashSet<usize>>,
+    /// The models of houses, by id, and which houses are out of sight.
+    houses: HashMap<u32, Range<usize>>,
+    unseen: HashSet<u32>,
     /// Changes for the route grids: what, and whether it is there now.
     pub changes: Vec<(Vec<Footprint>, bool)>,
 }
@@ -172,6 +177,10 @@ pub struct Things {
 impl Things {
     pub fn of(world: &WorldAsset) -> Things {
         let mut things = Things::default();
+        for (object, models) in &world.buildings {
+            let id = OBJECT_ID_BASE + *object as u32;
+            things.houses.insert(id, models.clone());
+        }
         for s in &world.scenery {
             let o = &world.map.objects[s.object];
             let at = Mat4::from_translation(Vec3::from(o.position))
@@ -193,6 +202,7 @@ impl Things {
                 on: None,
                 turned: Mat4::IDENTITY,
                 gone: false,
+                hidden: false,
                 moved: false,
                 blown: 1.0,
                 models,
@@ -221,6 +231,7 @@ impl Things {
             on: None,
             turned: Mat4::IDENTITY,
             gone: false,
+            hidden: false,
             moved: true,
             blown: 1.0,
             models: asset
@@ -293,6 +304,67 @@ impl Things {
         }
     }
 
+    /// Out of sight and out of the way, or back again (`Hide`, `Show`).
+    pub fn show(&mut self, id: i64, on: bool) {
+        if let Some(i) = self.index(id) {
+            let t = &mut self.list[i];
+            if t.hidden != on {
+                return;
+            }
+            t.hidden = !on;
+            if !t.moved {
+                let all = Arc::make_mut(&mut self.hidden);
+                for n in t.instances.clone() {
+                    if on {
+                        all.remove(&n);
+                    } else {
+                        all.insert(n);
+                    }
+                }
+            }
+            if t.on.is_none() && !t.blocks.is_empty() {
+                self.changes.push((t.blocks.clone(), on));
+            }
+            return;
+        }
+        let Some(house) = u32::try_from(id)
+            .ok()
+            .filter(|i| self.houses.contains_key(i))
+        else {
+            return;
+        };
+        let all = Arc::make_mut(&mut self.hidden);
+        for n in self.houses[&house].clone() {
+            if on {
+                all.remove(&n);
+            } else {
+                all.insert(n);
+            }
+        }
+        if on {
+            self.unseen.remove(&house);
+        } else {
+            self.unseen.insert(house);
+        }
+    }
+
+    pub fn is_hidden(&self, id: i64) -> bool {
+        self.get(id).is_some_and(|t| t.hidden)
+            || u32::try_from(id).is_ok_and(|i| self.unseen.contains(&i))
+    }
+
+    /// It has fallen or slid to `at`; what it blocks stays as it is until
+    /// it is put down.
+    pub fn swing(&mut self, id: i64, at: Mat4) {
+        if let Some(i) = self.index(id) {
+            if !self.list[i].moved {
+                self.loosen(i);
+                self.list[i].blocks.clear();
+            }
+            self.list[i].transform = at;
+        }
+    }
+
     /// Don't draw these models of the map any more.
     pub fn hide(&mut self, instances: &[usize]) {
         Arc::make_mut(&mut self.hidden).extend(instances.iter().copied());
@@ -311,7 +383,7 @@ impl Things {
         let mask = FLAG_BITS.iter().fold(0, |m, f| m | 1 << f.1);
         self.list
             .iter()
-            .filter(|t| !t.gone)
+            .filter(|t| !t.gone && !t.hidden)
             .filter(|t| t.flags & mask != 0 || !t.script.flags.is_empty() || t.is_jumppad())
             .filter_map(|t| Some((t.hit(origin, dir)?, t.id)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -319,7 +391,7 @@ impl Things {
 
     pub fn draw(&self, scene: &mut FrameScene) {
         scene.hidden = self.hidden.clone();
-        for t in self.list.iter().filter(|t| t.moved && !t.gone) {
+        for t in self.list.iter().filter(|t| t.moved && !t.gone && !t.hidden) {
             let air = Mat4::from_scale(Vec3::new(1.0, 1.0, t.blown));
             for (model, local) in &t.models {
                 scene.dynamic.push(DynamicModel {
@@ -401,6 +473,7 @@ mod tests {
             on: None,
             turned: Mat4::IDENTITY,
             gone: false,
+            hidden: false,
             moved: false,
             blown: 1.0,
             models: Vec::new(),

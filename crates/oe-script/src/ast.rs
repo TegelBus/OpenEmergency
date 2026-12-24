@@ -23,6 +23,8 @@ pub struct Decl {
     pub name: String,
     /// `Some(size)` for arrays; size `None` for `[]`
     pub array: Option<Option<Expr>>,
+    /// The sizes behind the first one: `Path p[4][6]`.
+    pub inner: Vec<Expr>,
     pub init: Option<Init>,
 }
 

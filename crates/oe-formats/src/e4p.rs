@@ -72,6 +72,9 @@ impl Node {
     pub fn attr_f32(&self, name: &str) -> Option<f32> {
         self.attr(name)?.as_f32()
     }
+    pub fn attr_i32(&self, name: &str) -> Option<i32> {
+        self.attr_f32(name).map(|v| v as i32)
+    }
     pub fn child(&self, name: &str) -> Option<&Node> {
         self.children
             .iter()

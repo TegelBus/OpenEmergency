@@ -27,6 +27,8 @@ pub struct Save {
     money: i64,
     score: i64,
     arrests: usize,
+    #[serde(default)]
+    crashes: Vec<String>,
     rescued: usize,
     camera: [f32; 5],
     vehicles: Vec<SavedVehicle>,
@@ -333,6 +335,7 @@ impl App {
             money: self.hud.money,
             score: self.street.score,
             arrests: self.street.arrests,
+            crashes: self.street.crashes.clone(),
             rescued: self.rescued,
             camera: [c.target.x, c.target.y, c.distance, c.yaw, c.pitch],
             vehicles: vehicles.collect(),
@@ -369,6 +372,10 @@ impl App {
     }
 
     pub(super) fn quick_save(&mut self) {
+        if self.in_mission() {
+            self.toast("A mission can't be saved yet");
+            return;
+        }
         self.save_game(QUICK);
     }
 
@@ -578,6 +585,8 @@ impl App {
             }
         }
         self.things = things::Things::of(&world);
+        self.street.crashes = save.crashes.clone();
+        self.hide_crashes();
         for t in &save.things {
             let made = t
                 .prototype
@@ -599,6 +608,7 @@ impl App {
                 actions: Default::default(),
                 commands: o.commands,
                 barrier: o.barrier,
+                lamp: None,
             });
         }
         if let Some(vfs) = self.vfs.clone() {

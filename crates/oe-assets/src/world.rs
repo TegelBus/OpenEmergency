@@ -73,6 +73,8 @@ pub struct WorldAsset {
     pub instances: Vec<Instance>,
     /// One for every map object that is not a house or an actor.
     pub scenery: Vec<Scenery>,
+    /// Houses: index into `map.objects`, and their models in `instances`.
+    pub buildings: Vec<(usize, std::ops::Range<usize>)>,
     /// Map objects that are actors in the game (named vehicles, persons):
     /// indices into `map.objects`. They are not part of `instances`.
     pub actors: Vec<usize>,
@@ -117,6 +119,13 @@ impl WorldAsset {
             } else {
                 nav.take(footprints);
             }
+        }
+    }
+
+    /// Close or open an area for whoever drives or walks.
+    pub fn shut_area(&mut self, points: &[[f32; 3]], shut: bool) {
+        for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
+            nav.set_area(points, shut);
         }
     }
 
@@ -526,6 +535,7 @@ pub fn load_world(
     let mut instances = Vec::new();
     let mut blockers = Vec::new();
     let mut scenery = Vec::new();
+    let mut buildings = Vec::new();
     let total = map.objects.len().max(1);
     let mut actors = Vec::new();
     let mut houses = Vec::new();
@@ -547,6 +557,7 @@ pub fn load_world(
                 let n = houses.len();
                 houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
             }
+            buildings.push((i, first..instances.len()));
             continue;
         }
         let mut blocks = Vec::new();
@@ -686,6 +697,7 @@ pub fn load_world(
         models: loader.models,
         instances,
         scenery,
+        buildings,
         actors,
         houses,
         stats,

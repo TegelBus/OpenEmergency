@@ -393,7 +393,7 @@ impl App {
             };
             let mark = if *done { "[x]" } else { "[ ]" };
             let galley = painter.layout(
-                format!("{mark} {text}"),
+                format!("{mark} {}", self.text(text)),
                 FontId::proportional(14.0),
                 color,
                 360.0,

@@ -386,6 +386,7 @@ impl Parser {
         let mut this_ty = ty.clone();
         loop {
             let mut array = None;
+            let mut inner = Vec::new();
             if self.eat("[") {
                 let size = if self.is("]") {
                     None
@@ -394,11 +395,9 @@ impl Parser {
                 };
                 self.expect("]")?;
                 array = Some(size);
-                // multi-dimensional: ignore further sizes
                 while self.eat("[") {
-                    while !self.eat("]") {
-                        self.next();
-                    }
+                    inner.push(self.expr()?);
+                    self.expect("]")?;
                 }
             }
             let init = if self.eat("=") {
@@ -428,6 +427,7 @@ impl Parser {
                 ty: this_ty.clone(),
                 name,
                 array,
+                inner,
                 init,
             });
             if self.eat(",") {

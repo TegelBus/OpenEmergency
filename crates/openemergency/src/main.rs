@@ -10,6 +10,7 @@ mod events;
 mod fire;
 mod hud;
 mod ladder;
+mod mission;
 mod particles;
 mod persons;
 mod post;

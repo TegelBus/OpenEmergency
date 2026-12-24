@@ -30,6 +30,41 @@ pub enum SoundRequest {
     Attach(i64, i64),
 }
 
+/// A piece of music: `Audio/Soundtracks/soundtracks.xml`.
+#[derive(Debug, Clone, PartialEq)]
+struct Piece {
+    track: String,
+    id: String,
+    file: String,
+    level: f32,
+    /// What follows it: an id, "prev" or "stop".
+    next: String,
+}
+
+/// The pieces of every soundtrack, in order.
+fn read_tracks(text: &str) -> Vec<Piece> {
+    let mut track = String::new();
+    let mut all = Vec::new();
+    for t in oe_formats::emitter::xml_tags(text) {
+        let get = |k: &str| t.attrs.get(k).cloned().unwrap_or_default();
+        match t.name.to_lowercase().as_str() {
+            "soundtrack" => track = get("name"),
+            "music" => all.push(Piece {
+                track: track.clone(),
+                id: get("id").trim().to_string(),
+                file: get("file"),
+                level: get("level").trim().parse().unwrap_or(0.0),
+                next: get("next").trim().to_string(),
+            }),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The voice the music has.
+const MUSIC: i64 = -1;
+
 struct Voice {
     sink: Sink,
     at: Option<Vec3>,
@@ -56,6 +91,11 @@ pub struct Audio {
     /// Vehicle to its siren voice.
     siren_of: HashMap<u32, i64>,
     zone_voices: HashMap<String, i64>,
+    tracks: Vec<Piece>,
+    /// Which piece plays, which came before it, and which one has to start.
+    music: Option<usize>,
+    music_before: Option<usize>,
+    music_wanted: Option<usize>,
     next: i64,
     missing: HashSet<String>,
     /// 0..1, from the options.
@@ -91,10 +131,15 @@ pub fn siren_for(sirens: &[String], prototype: &str) -> Option<String> {
 /// Decode, to check a file or to play it.
 fn decode(data: Arc<[u8]>) -> Result<impl Source<Item = f32> + Send, String> {
     let len = data.len() as u64;
+    let hint = if data.starts_with(b"OggS") {
+        "ogg"
+    } else {
+        "wav"
+    };
     Decoder::builder()
         .with_data(Cursor::new(data))
         .with_byte_len(len)
-        .with_hint("wav")
+        .with_hint(hint)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -123,6 +168,10 @@ impl Audio {
         self.index.clear();
         self.sirens.clear();
         self.calls.clear();
+        self.tracks = vfs
+            .read("Audio/Soundtracks/soundtracks.xml")
+            .map(|d| read_tracks(&oe_formats::modinfo::decode_text(&d)))
+            .unwrap_or_default();
         for key in vfs.files().into_keys() {
             let key = key.to_string();
             if !key.starts_with("audio/") || !key.ends_with(".wav") {
@@ -287,7 +336,52 @@ impl Audio {
         }
     }
 
+    /// Play this soundtrack, from its quietest piece.
+    pub fn soundtrack(&mut self, vfs: &Vfs, name: &str) {
+        self.music_wanted = self.tracks.iter().position(|p| p.track == name);
+        self.play_music(vfs);
+    }
+
+    /// The piece of the same soundtrack that goes with this excitement.
+    pub fn music_level(&mut self, level: f32) {
+        let Some(track) = self.music.map(|i| self.tracks[i].track.clone()) else {
+            return;
+        };
+        let fits = |p: &Piece| p.track == track && (p.level - level).abs() < 0.05;
+        let i = self.tracks.iter().position(fits);
+        if i.is_some() && i != self.music {
+            self.music_wanted = i;
+        }
+    }
+
+    /// Start what is wanted, or what follows when a piece has ended.
+    pub fn play_music(&mut self, vfs: &Vfs) {
+        if self.music_wanted.is_none() && !self.voices.contains_key(&MUSIC) {
+            if let Some(now) = self.music {
+                let p = &self.tracks[now];
+                let all = &self.tracks;
+                self.music_wanted = match p.next.as_str() {
+                    "prev" => self.music_before,
+                    n => all.iter().position(|q| q.track == p.track && q.id == n),
+                };
+            }
+        }
+        let Some(i) = self.music_wanted.take() else {
+            return;
+        };
+        self.voices.remove(&MUSIC);
+        let p = self.tracks[i].clone();
+        if self.start(vfs, MUSIC, &p.file, None, p.next == p.id, 0.4) {
+            self.music_before = self.music.filter(|m| *m != i);
+            self.music = Some(i);
+        } else {
+            self.music = None;
+        }
+    }
+
     pub fn stop_all(&mut self) {
+        self.music = None;
+        self.music_wanted = None;
         self.voices.clear();
         self.siren_of.clear();
         self.zone_voices.clear();

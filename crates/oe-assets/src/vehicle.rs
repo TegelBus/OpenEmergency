@@ -222,13 +222,23 @@ pub struct UnitEntry {
     pub hidden: bool,
 }
 
-/// All vehicle units of the game (and active mod) available in free play.
-pub fn unit_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
-    scan_units(
-        vfs,
-        "units/vehicles/",
-        &["big.dds", "icon_on.dds", "icon.dds"],
-    )
+/// All vehicle units of the game (and active mod) available in free play, or
+/// in the mission with this number.
+pub fn unit_catalog(vfs: &Vfs, mission: Option<i32>) -> Vec<UnitEntry> {
+    let scan = |mission| {
+        scan_units(
+            vfs,
+            "units/vehicles/",
+            &["big.dds", "icon_on.dds", "icon.dds"],
+            mission,
+        )
+    };
+    let units = scan(mission);
+    // a mod may only have thought of free play
+    if units.is_empty() && mission.is_some() {
+        return scan(None);
+    }
+    units
 }
 
 /// Every kind of crew member (`Units/Personnel`), e.g. FIREFIGHTER, DOCTOR.
@@ -242,10 +252,11 @@ pub fn personnel_catalog(vfs: &Vfs) -> Vec<UnitEntry> {
             "big_norm.dds",
             "big_male.dds",
         ],
+        None,
     )
 }
 
-fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str]) -> Vec<UnitEntry> {
+fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> Vec<UnitEntry> {
     let mut out = Vec::new();
     let roots: Vec<_> = vfs
         .layer_roots()
@@ -262,7 +273,11 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str]) -> Vec<UnitEntry> {
         let Some(def) = std::fs::read(real).ok().and_then(|d| UnitDef::parse(&d)) else {
             continue;
         };
-        let Some(params) = def.freeplay.or(def.campaign) else {
+        let params = match mission {
+            Some(n) => def.campaign.filter(|c| c.missions.contains(&n)),
+            None => def.freeplay.or(def.campaign),
+        };
+        let Some(params) = params else {
             continue;
         };
         // Display names come from the real (cased) folder names.

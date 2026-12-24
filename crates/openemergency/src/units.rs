@@ -81,6 +81,10 @@ pub struct Vehicle {
     pub script: crate::persons::ScriptState,
     /// Other traffic, moved by the game.
     pub ambient: bool,
+    /// Taken out of sight by a script.
+    pub hidden: bool,
+    /// How fast a script wants it to go.
+    pub script_speed: Option<f32>,
     /// Crashed: does not drive any more.
     pub wreck: bool,
     /// Seconds spent waiting (traffic) or cleared (wreck).
@@ -224,6 +228,8 @@ impl Vehicle {
             transports: 0,
             script: Default::default(),
             ambient: false,
+            hidden: false,
+            script_speed: None,
             wreck: false,
             waiting: 0.0,
             held: 0.0,
@@ -347,7 +353,8 @@ impl Vehicle {
             }
             let diff = wrap_angle(to.y.atan2(to.x) - self.heading);
             steer_target = (diff * 1.6).clamp(-MAX_STEER, MAX_STEER);
-            target_speed = self.max_speed * (1.0 - (diff.abs() / 1.4).min(0.75));
+            target_speed =
+                self.script_speed.unwrap_or(self.max_speed) * (1.0 - (diff.abs() / 1.4).min(0.75));
             // slow down before the end of the route
             let remaining = dist
                 + self.path[self.next..]
@@ -604,7 +611,7 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
             vehicles
                 .iter()
                 // crews on a call find their way through the traffic
-                .filter(|b| b.id != a.id && (a.ambient || !b.ambient))
+                .filter(|b| b.id != a.id && !b.hidden && (a.ambient || !b.ambient))
                 .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
                 .filter(|b| a.squeeze <= 0.0 || b.is_moving())
                 .filter_map(|b| {
@@ -803,7 +810,7 @@ pub fn pick_ground(map: &Map, origin: Vec3, dir: Vec3) -> Option<Vec3> {
 /// The vehicle under a ray, if any (closest to the camera).
 pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32> {
     let mut best: Option<(f32, u32)> = None;
-    for v in vehicles {
+    for v in vehicles.iter().filter(|v| !v.hidden) {
         let c = v.center();
         let r = v.asset.size.x * 0.45;
         let t = (c - origin).dot(dir);

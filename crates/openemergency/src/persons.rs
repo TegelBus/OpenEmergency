@@ -153,6 +153,10 @@ pub struct Health {
     pub classified: bool,
     /// Being treated right now.
     pub healing: bool,
+    /// Strength of somebody who is well; without any left they collapse.
+    pub energy: f32,
+    /// Got something dangerous on them.
+    pub contaminated: bool,
 }
 
 impl Default for Health {
@@ -164,6 +168,8 @@ impl Default for Health {
             gain: 60.0,
             classified: false,
             healing: false,
+            energy: MAX_LIFE,
+            contaminated: false,
         }
     }
 }
@@ -177,6 +183,19 @@ impl Health {
         self.life = life.clamp(1.0, MAX_LIFE);
         self.injured = true;
         self.classified = false;
+    }
+
+    /// Smoke, heat or a blow; true when that is too much.
+    pub fn hurt(&mut self, amount: f32) -> bool {
+        if self.injured || self.dead() {
+            return false;
+        }
+        self.energy = (self.energy - amount).max(0.0);
+        if self.energy <= 0.0 {
+            self.injure(MAX_LIFE * 0.8);
+            return true;
+        }
+        false
     }
 
     /// One step; true when the person dies in it.
@@ -649,7 +668,7 @@ pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, 
     let mut best: Option<(f32, u32)> = None;
     for p in persons
         .iter()
-        .filter(|p| p.on_foot() && !p.unseen && !p.is_buried())
+        .filter(|p| p.on_foot() && !p.unseen && !p.hidden && !p.is_buried())
     {
         let c = p.center();
         let mut c = c;

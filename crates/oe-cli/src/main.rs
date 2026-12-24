@@ -434,6 +434,12 @@ fn cmd_map(path: &Path) -> Result<()> {
     if std::env::var_os("OE_LIST_NAMES").is_some() {
         for o in &named {
             println!("    {:<20} {}", o.name, o.prototype);
+            if let Some(p) = o.person.filter(|p| p.state != 0) {
+                println!(
+                    "      state {}, life {}, reason {}",
+                    p.state, p.life, p.reason
+                );
+            }
         }
         for a in map.areas.iter().filter(|a| !a.name.is_empty()) {
             println!("    area {:<15} {}", a.name, a.class);
@@ -528,7 +534,7 @@ fn cmd_scripts(args: &GameArgs) -> Result<()> {
 
 fn cmd_units(args: &GameArgs) -> Result<()> {
     let (vfs, label) = open_vfs(args)?;
-    let units = oe_assets::unit_catalog(&vfs);
+    let units = oe_assets::unit_catalog(&vfs, None);
     println!("{} units ({label})", units.len());
     for u in &units {
         println!(

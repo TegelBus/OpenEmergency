@@ -379,17 +379,19 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
             }
             if let Some(n) = size {
                 let n = self.eval(frame, n)?.as_int().clamp(0, 100_000) as usize;
-                let elem = if d.ty.name == "char" && d.ty.pointer == 0 {
+                let mut inner = Vec::new();
+                for e in &d.inner {
+                    inner.push(self.eval(frame, e)?.as_int().clamp(0, 10_000) as usize);
+                }
+                if d.ty.name == "char" && d.ty.pointer == 0 {
                     // char buffer[N] holds a string
-                    return Ok(Value::Str(Rc::from("")));
-                } else {
-                    TypeRef {
-                        pointer: d.ty.pointer,
-                        ..d.ty.clone()
+                    match inner.pop() {
+                        None => return Ok(Value::Str(Rc::from(""))),
+                        Some(_) => inner.push(0),
                     }
-                };
+                }
                 while items.len() < n {
-                    items.push(default_for(&elem).unwrap_or(Value::Null));
+                    items.push(self.element(&d.ty, &inner)?);
                 }
             }
             return Ok(Value::Array(Rc::new(RefCell::new(items))));
@@ -427,6 +429,24 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
         }
     }
 
+    /// An empty element of an array, itself an array for each further size.
+    fn element(&mut self, ty: &TypeRef, inner: &[usize]) -> Result<Value, ScriptError> {
+        if ty.name == "char" && ty.pointer == 0 && inner == [0] {
+            return Ok(Value::Str(Rc::from("")));
+        }
+        if let Some((n, rest)) = inner.split_first() {
+            let mut items = Vec::new();
+            for _ in 0..*n {
+                items.push(self.element(ty, rest)?);
+            }
+            return Ok(Value::Array(Rc::new(RefCell::new(items))));
+        }
+        match default_for(ty) {
+            Some(v) => Ok(v),
+            None => self.construct(ty, &[]),
+        }
+    }
+
     fn construct(&mut self, ty: &TypeRef, args: &[Value]) -> Result<Value, ScriptError> {
         if ty.pointer > 0 {
             return Ok(args.first().cloned().unwrap_or(Value::Null));
@@ -443,6 +463,17 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
         }
         if let Some(v) = self.host.construct(&ty.name, args) {
             return Ok(v);
+        }
+        // a struct of the script itself
+        if self.prog.objects.contains_key(&ty.name) {
+            if let Some(v @ Value::Struct(..)) = args.first() {
+                return Ok(v.clone());
+            }
+            let inst = self.prog.instantiate(&ty.name, &mut *self.host)?;
+            return Ok(Value::Struct(
+                Rc::from(ty.name.as_str()),
+                Rc::new(RefCell::new(inst.fields.into_iter().collect())),
+            ));
         }
         // wrapper classes: `Vehicle v(Caller)` looks at the same object
         match args.first() {
@@ -642,6 +673,7 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                 (Value::Int(a), Value::Int(b)) => a == b,
                 (Value::Float(a), Value::Float(b)) => a == b,
                 (Value::Vec3(a), Value::Vec3(b)) => a == b,
+                (Value::Str(a), Value::Str(b)) => a == b,
                 // everything else is shared or never changed by the engine
                 (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
             };
@@ -931,9 +963,12 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     }
                     // anything else is a free function (StrCompare, …)
                 }
+                // the same for the game's classes: Person(list.GetActor(i))
+                if is_engine_class(name) {
+                    return self.construct(&as_type, &argv);
+                }
                 if self.prog.objects.contains_key(name) {
-                    // constructing a script object as a value is not supported
-                    return Ok(Value::Null);
+                    return self.construct(&as_type, &argv);
                 }
                 let before = argv.clone();
                 let r = self
@@ -977,6 +1012,28 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                                 self.store(frame, obj, Value::Vec3(n))?;
                                 return Ok(Value::Vec3(n));
                             }
+                            "GetNormal" => {
+                                let l = if len > 0.0 { len } else { 1.0 };
+                                return Ok(Value::Vec3([v[0] / l, v[1] / l, v[2] / l]));
+                            }
+                            "Set" => {
+                                let n = match argv.first() {
+                                    Some(Value::Vec3(n)) => *n,
+                                    _ => std::array::from_fn(|i| {
+                                        argv.get(i).map_or(0.0, |a| a.as_float())
+                                    }),
+                                };
+                                self.store(frame, obj, Value::Vec3(n))?;
+                                return Ok(Value::Void);
+                            }
+                            "GetDistance" | "Distance" | "DistanceXY" | "GetDistanceXY" => {
+                                if let Some(Value::Vec3(o)) = argv.first() {
+                                    let flat = name.ends_with("XY");
+                                    let z = if flat { 0.0 } else { v[2] - o[2] };
+                                    let (x, y) = (v[0] - o[0], v[1] - o[1]);
+                                    return Ok(Value::Float((x * x + y * y + z * z).sqrt()));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -999,6 +1056,23 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
             }
         }
     }
+}
+
+/// The classes of the game a script can wrap an actor in.
+fn is_engine_class(name: &str) -> bool {
+    name.ends_with("List")
+        || matches!(
+            name,
+            "Actor"
+                | "GameObject"
+                | "Person"
+                | "Vehicle"
+                | "House"
+                | "OpenHouse"
+                | "FireObject"
+                | "VirtualObject"
+                | "Path"
+        )
 }
 
 fn coerce_like(old: &Value, new: Value) -> Value {
