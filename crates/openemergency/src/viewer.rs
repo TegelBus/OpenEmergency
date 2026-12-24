@@ -92,6 +92,7 @@ pub struct StartupArgs {
     pub rescue: u8,
     /// (test) "police", "hose" or "accident".
     pub scenario: Option<String>,
+    pub time: Option<String>,
     /// (test) give this alarm command from whoever has it (mods)
     pub alarm: Option<String>,
     /// start with the original look (no enhanced graphics)

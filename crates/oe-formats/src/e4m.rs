@@ -244,6 +244,22 @@ pub struct Map {
     pub cameras: Vec<(String, MapCamera)>,
     /// What people say when asked: name of the group, and the texts.
     pub talks: Vec<(String, Vec<String>)>,
+    pub atmosphere: Option<Atmosphere>,
+}
+
+/// The light and the weather ("Map Properties" of the editor).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Atmosphere {
+    /// Picture with the light by time of day (down) and by how much a
+    /// surface faces the sun (across).
+    pub gradient: String,
+    pub fog_color: [u8; 3],
+    /// All 0..1.
+    pub rain: f32,
+    pub fog: f32,
+    pub storm: f32,
+    pub snow: f32,
+    pub flash: f32,
 }
 
 /// The surface of a stretch of water.
@@ -403,6 +419,31 @@ fn utf16(b: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Five floats, the fog colour and then the name of the light picture.
+fn find_atmosphere(b: &[u8], start: usize) -> Option<Atmosphere> {
+    let folder = b"timegradients/";
+    let at = (start..b.len().checked_sub(folder.len())?)
+        .find(|&i| b[i..i + folder.len()].eq_ignore_ascii_case(folder))?;
+    let text = b[start..at].iter().rposition(|&c| c < 32)? + start + 1;
+    let end = at + b[at..].iter().position(|&c| c == 0)?;
+    // the length has at most two bytes that are not 0, so `text` is right
+    // after it
+    let len = text.checked_sub(4)?;
+    if len < start + 23 || f32_at(b, len).to_bits() as usize != end - text {
+        return None;
+    }
+    let amount = |i: usize| Some(f32_at(b, len - 23 + i * 4)).filter(|v| (0.0..=1.0).contains(v));
+    Some(Atmosphere {
+        gradient: String::from_utf8_lossy(&b[text..end]).into_owned(),
+        fog_color: [b[len - 3], b[len - 2], b[len - 1]],
+        rain: amount(0)?,
+        fog: amount(1)?,
+        storm: amount(2)?,
+        snow: amount(3)?,
+        flash: amount(4)?,
+    })
+}
+
 fn f32_at(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
@@ -538,6 +579,7 @@ impl Map {
             camera,
             cameras,
             talks,
+            atmosphere: find_atmosphere(data, r.o),
         })
     }
 
@@ -1211,6 +1253,24 @@ mod tests {
     #[test]
     fn bad_magic() {
         assert!(matches!(Map::parse(b"NOPE"), Err(E4mError::BadMagic)));
+    }
+
+    #[test]
+    fn finds_the_weather() {
+        let mut b = sample_map(292);
+        assert_eq!(Map::parse(&b).unwrap().atmosphere, None);
+        for v in [1.0f32, 0.1, 0.3, 0.0, 0.38] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[120, 170, 160]);
+        let name = b"Textures/Timegradients/timegradient_cloudy.tga";
+        b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        b.extend_from_slice(name);
+        b.push(0);
+        let a = Map::parse(&b).unwrap().atmosphere.unwrap();
+        assert_eq!(a.gradient.as_bytes(), name);
+        assert_eq!((a.rain, a.storm, a.flash), (1.0, 0.3, 0.38));
+        assert_eq!(a.fog_color, [120, 170, 160]);
     }
 
     #[test]

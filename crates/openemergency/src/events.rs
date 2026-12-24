@@ -36,6 +36,8 @@ pub struct Params {
     pub budget: i64,
     /// Minutes after midnight.
     pub start_time: f32,
+    /// How fast the clock runs.
+    pub time_speed: f32,
     pub first_wait: f32,
     pub min_gap: f32,
     /// Money for every patient brought to hospital.
@@ -134,6 +136,7 @@ impl Default for Params {
         Params {
             budget: 75_000,
             start_time: 7.5 * 60.0,
+            time_speed: 1.0,
             first_wait: 5.0,
             min_gap: 30.0,
             reward: 100,
@@ -224,6 +227,7 @@ impl Params {
                 }
                 let Some(v) = number else { continue };
                 match name.as_str() {
+                    "timespeedfactor" => p.time_speed = v,
                     "startbudget" => p.budget = v as i64,
                     "injuredsavedreward" => p.reward = v as i64,
                     "initialeventwaitduration" => p.first_wait = v,

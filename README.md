@@ -38,7 +38,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Particles (`Emitters/*.xml`): fire, smoke, water jets | ✅ |
 | Fire: fire points, materials, spreading, burning out, explosions, extinguishing | ✅ |
 | Freeplay fires reported every few minutes, shown on the minimap | ✅ |
-| Night and weather | ⏳ |
+| Night and weather: street lamps, windows, headlights, rain, snow, fog, lightning | ✅ |
 | Script engine: reads every base and mod `.script` (EM4's C++ dialect) | ✅ |
 | Command scripts drive the units: command bar, right-click default, EmptyCar, EnterCar, MoveTo, … | ✅ |
 | Equipment (extinguisher) and extinguishing commands | ✅ |

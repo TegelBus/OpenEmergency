@@ -22,6 +22,8 @@ pub struct Save {
     map: String,
     title: String,
     time: f32,
+    #[serde(default)]
+    clock: Option<f32>,
     next_id: u32,
     next_incident: f32,
     money: i64,
@@ -330,6 +332,7 @@ impl App {
             map: self.map_path.clone(),
             title: self.map_title.clone(),
             time: self.sim_time,
+            clock: Some(self.state.clock),
             next_id: self.next_id,
             next_incident: self.next_incident,
             money: self.hud.money,
@@ -629,6 +632,9 @@ impl App {
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
         self.sim_time = save.time;
+        if let Some(c) = save.clock {
+            self.state.clock = c;
+        }
         self.toast(match missing {
             0 => "Game loaded".to_string(),
             n => format!("Game loaded; {n} units could not be placed"),

@@ -465,6 +465,32 @@ impl Vehicle {
         }
     }
 
+    /// The light a lamp throws on the road.
+    fn shine(&self, scene: &mut FrameScene, l: &oe_assets::VehicleLight, time: f32, night: bool) {
+        let (Some(corners), Some((map, _))) = (l.corners, &l.light.pool) else {
+            return;
+        };
+        let light = &l.light;
+        let on = match light.kind {
+            _ if light.is_emergency() => self.blue_lights,
+            1 => self.braking || night,
+            3 => night,
+            0 => night && light.shines != oe_formats::e4p::Shines::SomeNights,
+            4 => self.light_on,
+            _ => false,
+        };
+        let flashes = crate::daylight::flashes(light.flash_frequency, light.flash_offset, time);
+        let Some(map) = scene.lightmaps.get(map).filter(|_| on && flashes) else {
+            return;
+        };
+        let map = map.clone();
+        scene.pools.push(crate::world_renderer::Pool {
+            corners: corners.map(|c| self.transform.transform_point3(c)),
+            color: crate::daylight::rgb(light.color),
+            map,
+        });
+    }
+
     /// Add the vehicle's models, lights and rings to the frame.
     pub fn draw(&self, scene: &mut FrameScene, time: f32, selected: bool) {
         for part in &self.asset.parts {
@@ -536,7 +562,12 @@ impl Vehicle {
                 color: [0.08, 0.08, 0.08],
             });
         }
+        let dark = scene.sky.lamps_on;
+        // somebody is driving it
+        let awake = !self.wreck && (self.path.len() > self.next || self.speed.abs() > 1.0)
+            || self.selectable && self.blue_lights;
         for l in &self.asset.lights {
+            self.shine(scene, l, time, dark && awake);
             if l.position.length_squared() < 1.0 {
                 continue;
             }
@@ -563,16 +594,17 @@ impl Vehicle {
                     color: [rgb[0] * k, rgb[1] * k, rgb[2] * k],
                     size: 42.0,
                 });
-            } else if l.light.kind == 3 {
+            } else if l.light.kind == 3 && dark && awake {
                 scene.coronas.push(Corona {
                     position: pos,
-                    color: [0.42, 0.40, 0.34],
-                    size: 16.0,
+                    color: [0.62, 0.59, 0.50],
+                    size: 26.0,
                 });
-            } else if l.light.kind == 1 && self.braking {
+            } else if l.light.kind == 1 && (self.braking || dark && awake) {
+                let k = if self.braking { 1.0 } else { 0.45 };
                 scene.coronas.push(Corona {
                     position: pos,
-                    color: [0.9, 0.08, 0.05],
+                    color: [0.9 * k, 0.08 * k, 0.05 * k],
                     size: 18.0,
                 });
             }

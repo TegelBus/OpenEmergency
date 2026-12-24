@@ -199,7 +199,9 @@ impl App {
             eprintln!("{} has no mission", info.script);
             return;
         };
-        self.state = MissionState::new(true);
+        let mut state = MissionState::new(true);
+        self.set_sky(&mut state);
+        self.state = state;
         self.fires.ask = program.has_method(&object, "OnExplode");
         let started = self.with_scripts(Vec3::ZERO, |_, w| program.instantiate(&object, w));
         let instance = match started {

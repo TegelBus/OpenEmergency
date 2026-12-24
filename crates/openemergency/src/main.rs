@@ -5,6 +5,7 @@ mod actions;
 mod app;
 mod audio;
 mod constants;
+mod daylight;
 mod detect;
 mod events;
 mod fire;
@@ -41,6 +42,7 @@ Usage: OpenEmergency [options]
   --unload             (test) then let the crews get out
   --ignite             (test) set something near the camera on fire
   --rescue N           (test) a casualty: 1 treat, 2 lift, 3 load, 4 drive home
+  --time HH:MM         (test) time of day to start at
   --scenario NAME      (test) police, hose, accident, boat, diver or fireboat
                        with the ordered units;
                        audit: which engine functions the scripts miss
@@ -98,6 +100,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--unload" => args.unload = true,
             "--ignite" => args.ignite = true,
             "--load" => args.load = Some(value("--load")?),
+            "--time" => args.time = Some(value("--time")?),
             "--scenario" => args.scenario = Some(value("--scenario")?),
             "--extinguish" => args.extinguish = true,
             "--rescue" => {

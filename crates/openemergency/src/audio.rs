@@ -336,6 +336,14 @@ impl Audio {
         }
     }
 
+    /// Play a file once, by its name alone.
+    pub fn play(&mut self, vfs: &Vfs, file: &str, gain: f32) {
+        if let Some(path) = self.index.get(file).cloned() {
+            let id = self.new_id();
+            self.start(vfs, id, &path, None, false, gain);
+        }
+    }
+
     /// Play this soundtrack, from its quietest piece.
     pub fn soundtrack(&mut self, vfs: &Vfs, name: &str) {
         self.music_wanted = self.tracks.iter().position(|p| p.track == name);

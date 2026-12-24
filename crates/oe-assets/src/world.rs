@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use oe_formats::e4m::{Map, MapObject};
-use oe_formats::e4p::Prototype;
+use oe_formats::e4p::{Light, Prototype};
 use oe_formats::eft::GroundTexture;
 use oe_formats::modinfo::decode_text;
 use oe_formats::terrain::Terrains;
@@ -80,7 +80,21 @@ pub struct WorldAsset {
     pub actors: Vec<usize>,
     /// Houses that can be entered.
     pub houses: Vec<House>,
+    pub lamps: Vec<Lamp>,
+    /// `Textures/Lightmaps`, by lower case file name.
+    pub lightmaps: Arc<HashMap<String, Arc<Texture>>>,
+    /// The light by time of day.
+    pub gradient: Option<Arc<Texture>>,
     pub stats: WorldStats,
+}
+
+/// A light that is part of the map: street lamps, windows.
+#[derive(Debug, Clone)]
+pub struct Lamp {
+    pub light: Arc<Light>,
+    pub transform: Mat4,
+    /// What it hangs on, in [`WorldAsset::instances`]: no lamp without it.
+    pub instance: Option<usize>,
 }
 
 /// Something on the map that a crane or a bulldozer may move.
@@ -228,6 +242,7 @@ struct ProtoInfo {
     flags: i32,
     model: Option<usize>,
     parts: Vec<PartInfo>,
+    lights: Vec<Arc<Light>>,
 }
 
 struct PartInfo {
@@ -244,6 +259,7 @@ struct Loader<'a> {
     protos: HashMap<String, Option<Arc<ProtoInfo>>>,
     model_index: HashMap<String, Option<usize>>,
     models: Vec<Arc<ModelAsset>>,
+    lamps: Vec<Lamp>,
     stats: WorldStats,
 }
 
@@ -321,6 +337,7 @@ impl Loader<'_> {
                     flags: proto.int("Flags").unwrap_or(0),
                     model,
                     parts,
+                    lights: proto.lights().into_iter().map(Arc::new).collect(),
                 }))
             }
             None => {
@@ -385,6 +402,12 @@ impl Loader<'_> {
         } else if depth == 0 {
             self.stats.invisible += 1;
         }
+        let instance = info.model.map(|_| out.len() - 1);
+        self.lamps.extend(info.lights.iter().map(|light| Lamp {
+            light: light.clone(),
+            transform,
+            instance,
+        }));
         for part in &info.parts {
             self.place(
                 &part.prototype,
@@ -415,6 +438,8 @@ impl Loader<'_> {
         }
         let floor = self.models[info.model?].clone();
         let old = out.split_off(first);
+        // the parts are placed anew
+        self.lamps.retain(|l| l.instance.is_none_or(|i| i <= first));
         let mut blockers = Vec::new();
         // the floor and what stands on it
         let mut furniture = Vec::new();
@@ -530,6 +555,7 @@ pub fn load_world(
         protos: HashMap::new(),
         model_index: HashMap::new(),
         models: Vec::new(),
+        lamps: Vec::new(),
         stats: WorldStats::default(),
     };
     let mut instances = Vec::new();
@@ -666,6 +692,19 @@ pub fn load_world(
         }
     }
     let decals = decal_batches(vfs, &mut loader.textures, &map);
+    let mut lightmaps = HashMap::new();
+    let files = vfs.files();
+    for f in files.keys().filter(|f| f.contains("textures/lightmaps/")) {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        if let Some(t) = loader.textures.load(vfs, f) {
+            lightmaps.insert(name.to_lowercase(), t);
+        }
+    }
+    let gradient = map.atmosphere.as_ref().and_then(|a| {
+        let any = "Textures/Timegradients/timegradient.tga";
+        let mut load = |p: &str| loader.textures.load(vfs, p);
+        load(&a.gradient).or_else(|| load(any))
+    });
     progress(1.0, "Done");
 
     let mut stats = loader.stats;
@@ -700,6 +739,9 @@ pub fn load_world(
         buildings,
         actors,
         houses,
+        lamps: loader.lamps,
+        lightmaps: Arc::new(lightmaps),
+        gradient,
         stats,
     })
 }

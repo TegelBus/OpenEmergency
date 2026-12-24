@@ -237,8 +237,8 @@ impl App {
         };
         let injured = self.injured_count();
         let clock = {
-            let minutes = (self.street.params.start_time + self.sim_time / 2.0) as i64;
-            format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
+            let minutes = (self.state.clock / 60.0) as i64;
+            format!("{:02}:{:02}", minutes / 60, minutes % 60)
         };
         let money = format_money(self.hud.money);
         let groups_filled: Vec<bool> = self.groups.iter().map(|g| !g.is_empty()).collect();

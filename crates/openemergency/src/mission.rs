@@ -129,7 +129,6 @@ impl Default for Level {
 
 impl Level {
     /// How much of it there is to see.
-    #[allow(dead_code)] // for the weather that is still to be drawn
     pub fn shown(&self) -> f32 {
         if self.visible {
             self.amount.clamp(0.0, 1.0)
@@ -188,6 +187,8 @@ pub struct MissionState {
     pub clock_speed: Option<f32>,
     pub game_speed: Option<f32>,
     pub weather: Weather,
+    /// A script wants lightning now.
+    pub strike: bool,
     pub talk_group: String,
     pub bodies: Vec<Body>,
     /// Seconds until these physics events.
@@ -267,10 +268,14 @@ impl MissionState {
         });
     }
 
+    pub fn pass_time(&mut self, dt: f32) {
+        self.clock = (self.clock + dt * self.clock_speed.unwrap_or(0.0)).rem_euclid(86400.0);
+    }
+
     /// Let time pass; what happened is in `events`.
     pub fn update(&mut self, dt: f32) {
         self.time += dt;
-        self.clock = (self.clock + dt * self.clock_speed.unwrap_or(0.0)).rem_euclid(86400.0);
+        self.pass_time(dt);
         for t in self.timers.iter_mut().filter(|t| !t.paused) {
             t.left -= dt;
             if t.left <= 0.0 {

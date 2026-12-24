@@ -348,6 +348,11 @@ impl Things {
         }
     }
 
+    /// Models of the map that are no longer where they were.
+    pub fn gone(&self) -> &Arc<HashSet<usize>> {
+        &self.hidden
+    }
+
     pub fn is_hidden(&self, id: i64) -> bool {
         self.get(id).is_some_and(|t| t.hidden)
             || u32::try_from(id).is_ok_and(|i| self.unseen.contains(&i))

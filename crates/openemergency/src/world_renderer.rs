@@ -2,9 +2,10 @@
 //! the player's vehicles, sun shadows, water, selection rings and the
 //! flashing emergency lights.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
+use crate::daylight::{falling, Sky};
 use eframe::egui_glow::ShaderVersion;
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
@@ -83,6 +84,15 @@ pub struct Corona {
     pub size: f32,
 }
 
+/// Light that a lamp throws on whatever is below it.
+#[derive(Clone)]
+pub struct Pool {
+    /// The first two are the side where the lamp is.
+    pub corners: [Vec3; 4],
+    pub color: Vec3,
+    pub map: Arc<Texture>,
+}
+
 /// One particle: a camera-facing textured quad.
 #[derive(Clone, Copy)]
 pub struct Sprite {
@@ -123,6 +133,12 @@ pub struct FrameScene {
     pub dynamic: Vec<DynamicModel>,
     pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
+    pub pools: Vec<Pool>,
+    /// Lit windows: colour and corners.
+    pub panes: Arc<Vec<(Vec3, Vec<Vec3>)>>,
+    /// Pictures for the pools, by file name.
+    pub lightmaps: Arc<HashMap<String, Arc<Texture>>>,
+    pub sky: Sky,
     pub rings: Vec<Ring>,
     /// Fire hoses and barrier tape.
     pub ribbons: Vec<Ribbon>,
@@ -159,6 +175,12 @@ struct TerrainCell {
     texture: Option<glow::Texture>,
 }
 
+struct LightMap {
+    fbo: glow::Framebuffer,
+    light: glow::Texture,
+    size: i32,
+}
+
 struct ShadowMap {
     fbo: glow::Framebuffer,
     depth: glow::Texture,
@@ -185,6 +207,11 @@ pub struct WorldRenderer {
     decals: Vec<(Mesh, glow::Texture)>,
     shadow: Option<ShadowMap>,
     shadow_tried: bool,
+    /// Seen from above: how much light the lamps give, and up to what height.
+    lamplight: Option<LightMap>,
+    lamplight_tried: bool,
+    /// Lit windows, and the list they were made from.
+    panes: Option<(usize, Option<Mesh>)>,
     post: Option<crate::post::PostFx>,
     post_tried: bool,
     anisotropy: Option<f32>,
@@ -254,6 +281,19 @@ uniform vec3 u_amb_ground;
 uniform vec3 u_zenith;
 uniform float u_glow;
 uniform int u_blend;        // 1: decals, the texture's alpha counts
+uniform sampler2D u_lamps;  // light of the lamps, seen from above
+uniform vec4 u_lamp_area;   // middle, half size, 1 if there are any
+uniform float u_curve;      // from screen values to light
+
+vec3 lamplight(vec3 w, vec3 n) {
+  if (u_lamp_area.w == 0.0) return vec3(0.0);
+  vec2 p = (w.xy - u_lamp_area.xy) / u_lamp_area.z;
+  vec4 l = texture2D(u_lamps, p * 0.5 + 0.5);
+  float edge = 1.0 - smoothstep(0.85, 1.0, max(abs(p.x), abs(p.y)));
+  // the lamp hangs at height l.a and shines down
+  float below = 1.0 - smoothstep(l.a + 40.0, l.a + 160.0, w.z);
+  return l.rgb * edge * below * (0.6 + 0.4 * n.z);
+}
 
 vec3 lin(vec3 c) {
   return u_linear == 1 ? pow(c, vec3(2.2)) : c;
@@ -282,6 +322,25 @@ void main() {
   if (u_pass == 1) {
     if (u_use_tex == 1 && u_alpha_test == 1 && texture2D(u_tex, v_uv).a < 0.5) discard;
     gl_FragColor = vec4(1.0);
+    return;
+  }
+  if (u_use_tex == 8) {
+    // the light of one lamp, drawn from above
+    gl_FragColor = vec4(v_normal * pow(texture2D(u_tex, v_uv).rgb, vec3(u_curve)), v_world.z);
+    return;
+  }
+  if (u_use_tex == 9) {
+    // a lit window
+    float d = distance(v_world, u_eye);
+    float f = clamp((d - u_fog_start) / max(u_fog_end - u_fog_start, 1.0), 0.0, 1.0);
+    gl_FragColor = vec4(mix(lin(v_normal) * u_glow, u_fog_color, f * f), 1.0);
+    return;
+  }
+  if (u_use_tex == 10) {
+    // rain (thin streaks) or snow (round flakes)
+    vec2 q = abs(v_uv * 2.0 - 1.0);
+    float a = u_color.r > 0.5 ? 1.0 - smoothstep(0.3, 1.0, length(q)) : (1.0 - q.x) * (1.0 - q.y * q.y);
+    gl_FragColor = vec4(v_normal, a * u_color.a);
     return;
   }
   if (u_use_tex == 5) {
@@ -328,7 +387,7 @@ void main() {
   if (u_use_tex == 2) {
     // water: darker straight down, brighter (sky reflection) at grazing angles
     vec3 view = normalize(u_eye - v_world);
-    float fresnel = pow(1.0 - max(view.z, 0.0), 3.0);
+    float fresnel = pow(1.0 - clamp(view.z, 0.0, 1.0), 3.0);
     vec3 h = normalize(view + u_sun);
     float glint = pow(max(h.z, 0.0), 120.0) * sun_visible(v_world, 1.0);
     vec3 w = mix(lin(u_color.rgb), mix(u_fog_color, u_zenith, 0.4), fresnel * 0.7) + u_sun_color * glint * 0.8;
@@ -338,12 +397,14 @@ void main() {
   vec4 base = u_use_tex == 1 ? texture2D(u_tex, v_uv) : vec4(0.62, 0.62, 0.6, 1.0);
   if (u_alpha_test == 1 && base.a < 0.5) discard;
   base.rgb = lin(base.rgb);
-  vec3 n = normalize(v_normal);
+  // some models have corners without a direction
+  float len = length(v_normal);
+  vec3 n = len > 0.0001 ? v_normal / len : vec3(0.0, 0.0, 1.0);
   if (!gl_FrontFacing) n = -n;
   float ndl = max(dot(n, u_sun), 0.0);
   float sun = sun_visible(v_world, ndl);
   vec3 ambient = mix(u_amb_ground, u_amb_sky, n.z * 0.5 + 0.5);
-  vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun);
+  vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun + lamplight(v_world, n));
   if (u_spec > 0.0) {
     vec3 view = normalize(u_eye - v_world);
     vec3 h = normalize(view + u_sun);
@@ -352,7 +413,7 @@ void main() {
       // glossy paint: reflect the sky, more at grazing angles
       vec3 r = reflect(-view, n);
       vec3 sky = mix(u_amb_ground * 0.6, mix(u_fog_color, u_zenith, clamp(r.z, 0.0, 1.0)), smoothstep(-0.2, 0.1, r.z));
-      float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
+      float fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
       color = mix(color, sky, fresnel * u_spec * 1.6);
     }
   }
@@ -360,7 +421,6 @@ void main() {
 }
 "#;
 
-const SUN: Vec3 = Vec3::new(0.42, -0.38, 0.82);
 const SUN_COLOR: Vec3 = Vec3::new(0.80, 0.74, 0.62);
 const HORIZON: Vec3 = Vec3::new(0.74, 0.81, 0.89);
 
@@ -646,6 +706,101 @@ fn quad(
         .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
+/// How screen values of light turn into light in the enhanced look; the
+/// real 2.2 makes the game's nights too dark to play in.
+const LIGHT_CURVE: f32 = 1.5;
+
+/// Streaks of rain or flakes of snow around the middle of the view.
+fn precipitation(
+    out: &mut (Vec<[f32; 8]>, Vec<u32>),
+    camera: &RtsCamera,
+    sky: &Sky,
+    snow: bool,
+    light: Vec3,
+) {
+    let amount = if snow { sky.snow } else { sky.rain };
+    if amount <= 0.0 {
+        return;
+    }
+    let eye = camera.eye();
+    let size = (camera.distance * 1.3).clamp(1200.0, 6000.0);
+    let middle = eye.lerp(camera.target, 0.5);
+    let wind = Vec3::new(0.8, 0.6, 0.0) * sky.storm;
+    let velocity = match snow {
+        true => wind * 500.0 - Vec3::Z * 130.0,
+        false => wind * 1300.0 - Vec3::Z * 2600.0,
+    };
+    let most = if snow { 5000 } else { 4000 };
+    let color = light.to_array();
+    for (i, mut p) in falling(amount, most, middle, size, velocity, sky.time) {
+        let to_eye = eye - p;
+        let far = to_eye.length().max(1.0);
+        if far < 120.0 {
+            continue;
+        }
+        // about as wide on the screen at any distance
+        let width = far * if snow { 0.0022 } else { 0.0009 } + 0.3;
+        let along = if snow {
+            let turn = sky.time * 1.3 + i as f32;
+            p += Vec3::new(turn.sin(), turn.cos(), 0.0) * 25.0;
+            camera.ground_axes().1.cross(to_eye).normalize_or_zero() * width
+        } else {
+            velocity * 0.012 * (far / 1500.0).max(0.6)
+        };
+        let across = along.cross(to_eye).normalize_or_zero() * width;
+        let corners = [
+            p - across - along,
+            p + across - along,
+            p + across + along,
+            p - across + along,
+        ];
+        quad(out, corners, color, UV_QUAD);
+    }
+}
+
+/// An off-screen picture that can hold bright light and heights.
+unsafe fn create_light_map(gl: &glow::Context, size: i32) -> Option<LightMap> {
+    let light = gl.create_texture().ok()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(light));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA16F as i32,
+        size,
+        size,
+        0,
+        glow::RGBA,
+        glow::HALF_FLOAT,
+        glow::PixelUnpackData::Slice(None),
+    );
+    for (p, v) in [
+        (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+    }
+    let previous = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+    let fbo = gl.create_framebuffer().ok()?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::TEXTURE_2D,
+        Some(light),
+        0,
+    );
+    let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, previous);
+    if !ok {
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(light);
+        return None;
+    }
+    Some(LightMap { fbo, light, size })
+}
+
 const UV_QUAD: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
 unsafe fn create_shadow_map(gl: &glow::Context, size: i32) -> Option<ShadowMap> {
@@ -720,6 +875,9 @@ impl WorldRenderer {
             decals: Vec::new(),
             shadow: None,
             shadow_tried: false,
+            lamplight: None,
+            lamplight_tried: false,
+            panes: None,
             post: None,
             post_tried: false,
             anisotropy,
@@ -955,9 +1113,8 @@ impl WorldRenderer {
         drawn
     }
 
-    fn light_view_proj(camera: &RtsCamera) -> (Mat4, f32) {
+    fn light_view_proj(camera: &RtsCamera, sun: Vec3) -> (Mat4, f32) {
         let half = (camera.distance * 1.15).clamp(1500.0, 9000.0);
-        let sun = SUN.normalize();
         let view = Mat4::look_at_rh(camera.target + sun * 30000.0, camera.target, Vec3::Z);
         // snap to whole shadow-map texels so shadows don't shimmer while
         // the camera moves
@@ -971,6 +1128,147 @@ impl WorldRenderer {
         let view = Mat4::from_translation(snap) * view;
         let proj = Mat4::orthographic_rh_gl(-half, half, -half, half, 20000.0, 42000.0);
         (proj * view, half)
+    }
+
+    /// Draw the light of all lamps from above into a picture of its own.
+    /// Returns half its size in the world, or None without lamps.
+    unsafe fn draw_lamplight(
+        &mut self,
+        gl: &glow::Context,
+        camera: &RtsCamera,
+        scene: &FrameScene,
+        enhanced: bool,
+    ) -> Option<f32> {
+        gl.uniform_1_i32(gl.get_uniform_location(self.program, "u_lamps").as_ref(), 2);
+        let half = (camera.distance * 1.8).clamp(2500.0, 14000.0);
+        let near: Vec<&Pool> = scene
+            .pools
+            .iter()
+            .filter(|p| {
+                let c = (p.corners[0] + p.corners[2]) * 0.5 - camera.target;
+                c.x.abs().max(c.y.abs()) < half + 600.0
+            })
+            .collect();
+        if near.is_empty() {
+            return None;
+        }
+        if !self.lamplight_tried {
+            self.lamplight_tried = true;
+            self.lamplight = create_light_map(gl, 1536);
+        }
+        let (fbo, light, size) = self.lamplight.as_ref().map(|l| (l.fbo, l.light, l.size))?;
+        let mut maps: Vec<&Arc<Texture>> = Vec::new();
+        for p in &near {
+            if !maps.iter().any(|m| Arc::ptr_eq(m, &p.map)) {
+                maps.push(&p.map);
+            }
+        }
+        for m in &maps {
+            let key = Arc::as_ptr(m) as usize;
+            if let Entry::Vacant(e) = self.textures.entry(key) {
+                if let Some(t) = upload_rgba(gl, m, glow::CLAMP_TO_EDGE, None) {
+                    e.insert(t);
+                    self.particle_textures.push((*m).clone());
+                }
+            }
+        }
+
+        let screen = crate::post::Screen::capture(gl);
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::DEPTH_TEST);
+        gl.viewport(0, 0, size, size);
+        gl.clear_color(0.0, 0.0, 0.0, -30000.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::ONE, glow::ONE);
+        gl.blend_equation_separate(glow::FUNC_ADD, glow::MAX);
+
+        let loc = |name: &str| gl.get_uniform_location(self.program, name);
+        let c = camera.target;
+        let vp = Mat4::from_cols(
+            Vec4::new(1.0 / half, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0 / half, 0.0, 0.0),
+            Vec4::ZERO,
+            Vec4::new(-c.x / half, -c.y / half, 0.0, 1.0),
+        );
+        gl.uniform_matrix_4_f32_slice(loc("u_vp").as_ref(), false, &vp.to_cols_array());
+        let id = Mat4::IDENTITY.to_cols_array();
+        gl.uniform_matrix_4_f32_slice(loc("u_model").as_ref(), false, &id);
+        gl.uniform_1_i32(loc("u_pass").as_ref(), 0);
+        gl.uniform_1_i32(loc("u_use_tex").as_ref(), 8);
+        let curve = if enhanced { LIGHT_CURVE } else { 1.0 };
+        gl.uniform_1_f32(loc("u_curve").as_ref(), curve);
+        // by day one hardly sees them; at night they must stand out
+        let strength = if scene.sky.lamps_on { 2.4 } else { 0.35 };
+        for m in maps {
+            let mut q = (Vec::new(), Vec::new());
+            for p in near.iter().filter(|p| Arc::ptr_eq(&p.map, m)) {
+                // the pictures have the lamp at the right or at the top
+                let light = (p.color * 255.0 / 179.0).powf(curve) * strength;
+                let uvs = [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+                quad(&mut q, p.corners, light.to_array(), uvs);
+            }
+            let tex = self.textures.get(&(Arc::as_ptr(m) as usize)).copied();
+            gl.bind_texture(glow::TEXTURE_2D, tex);
+            if let Some(count) = update_mesh(gl, &mut self.scratch, &q.0, &q.1) {
+                gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+            }
+        }
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.disable(glow::BLEND);
+        gl.enable(glow::DEPTH_TEST);
+        screen.restore(gl);
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(light));
+        gl.active_texture(glow::TEXTURE0);
+        Some(half)
+    }
+
+    unsafe fn draw_panes(&mut self, gl: &glow::Context, scene: &FrameScene, glow: f32) {
+        let key = Arc::as_ptr(&scene.panes) as usize;
+        if self.panes.as_ref().is_none_or(|p| p.0 != key) {
+            if let Some((_, Some(m))) = self.panes.take() {
+                delete_mesh(gl, &m);
+            }
+            let mut q: (Vec<[f32; 8]>, Vec<u32>) = Default::default();
+            for (c, points) in scene.panes.iter() {
+                let base = q.0.len() as u32;
+                q.0.extend(
+                    points
+                        .iter()
+                        .map(|p| [p.x, p.y, p.z, c.x, c.y, c.z, 0.0, 0.0]),
+                );
+                let n = points.len() as u32;
+                q.1.extend((2..n).flat_map(|i| [base, base + i - 1, base + i]));
+            }
+            let mesh = match q.1.is_empty() {
+                true => None,
+                false => upload_mesh(gl, &q.0, &q.1),
+            };
+            self.panes = Some((key, mesh));
+        }
+        let Some((_, Some(m))) = &self.panes else {
+            return;
+        };
+        let loc = |name: &str| gl.get_uniform_location(self.program, name);
+        let id = Mat4::IDENTITY.to_cols_array();
+        gl.uniform_matrix_4_f32_slice(loc("u_model").as_ref(), false, &id);
+        gl.uniform_1_i32(loc("u_use_tex").as_ref(), 9);
+        gl.uniform_1_f32(loc("u_glow").as_ref(), glow);
+        gl.enable(glow::POLYGON_OFFSET_FILL);
+        gl.polygon_offset(-2.0, -4.0);
+        // black panes are to be seen through
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_COLOR);
+        gl.bind_vertex_array(Some(m.vao));
+        gl.draw_elements(glow::TRIANGLES, m.count, glow::UNSIGNED_INT, 0);
+        gl.disable(glow::BLEND);
+        gl.disable(glow::POLYGON_OFFSET_FILL);
     }
 
     pub fn paint(
@@ -993,7 +1291,8 @@ impl WorldRenderer {
             }
 
             gl.use_program(Some(self.program));
-            let loc = |name: &str| gl.get_uniform_location(self.program, name);
+            let program = self.program;
+            let loc = |name: &str| gl.get_uniform_location(program, name);
             let (u_model, u_use_tex, u_alpha, u_vp, u_pass) = (
                 loc("u_model"),
                 loc("u_use_tex"),
@@ -1010,7 +1309,7 @@ impl WorldRenderer {
             gl.depth_mask(true);
 
             // ---- shadow map ------------------------------------------------
-            let (light_vp, _) = Self::light_view_proj(camera);
+            let (light_vp, _) = Self::light_view_proj(camera, scene.sky.sun_dir);
             let shadows = opts.shadows && self.shadow.is_some();
             if let Some(sm) = self.shadow.as_ref().filter(|_| opts.shadows) {
                 let mut viewport = [0i32; 4];
@@ -1046,6 +1345,8 @@ impl WorldRenderer {
                 gl.active_texture(glow::TEXTURE0);
             }
 
+            let lamps = self.draw_lamplight(gl, camera, scene, opts.enhanced);
+
             // ---- main view -------------------------------------------------
             let screen = crate::post::Screen::capture(gl);
             if opts.enhanced && !self.post_tried {
@@ -1065,14 +1366,17 @@ impl WorldRenderer {
             }
             gl.use_program(Some(self.program));
             let lin = |c: Vec3| if enhanced { c.powf(2.2) } else { c };
-            let fog = lin(HORIZON);
+            let sky = &scene.sky;
+            let lightning = Vec3::new(0.8, 0.88, 1.0) * sky.flash;
+            let haze = HORIZON.lerp(sky.fog_color, (sky.fog * 3.0).min(1.0));
+            let fog = lin(haze * (sky.level.powf(1.4) + lightning * 0.4));
             gl.clear_color(fog.x, fog.y, fog.z, 1.0);
             gl.clear_depth_f32(1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 
             let vp = camera.view_proj(aspect);
             let eye = camera.eye();
-            let sun = SUN.normalize();
+            let sun = sky.sun_dir;
             gl.uniform_1_i32(u_pass.as_ref(), 0);
             gl.uniform_1_i32(loc("u_shadow_on").as_ref(), shadows as i32);
             gl.uniform_matrix_4_f32_slice(
@@ -1099,6 +1403,20 @@ impl WorldRenderer {
                     1.0,
                 )
             };
+            // the picks above are for noon
+            let curve = if enhanced { LIGHT_CURVE } else { 1.0 };
+            let sun_color = sun_color * sky.sun.powf(curve);
+            let shade = sky.shade.powf(curve) + lightning * 2.0;
+            let (amb_sky, amb_ground) = (amb_sky * shade, amb_ground * shade);
+            let zenith = lin(sky.level) * zenith;
+            let zenith = zenith.lerp(fog, (sky.fog + sky.rain + sky.snow).min(1.0));
+            gl.uniform_4_f32(
+                loc("u_lamp_area").as_ref(),
+                camera.target.x,
+                camera.target.y,
+                lamps.unwrap_or(1.0),
+                lamps.is_some() as i32 as f32,
+            );
             for (name, v) in [
                 ("u_amb_sky", amb_sky),
                 ("u_amb_ground", amb_ground),
@@ -1120,6 +1438,12 @@ impl WorldRenderer {
                 camera.distance * 2.2 + 18000.0
             } else {
                 1.0e9
+            };
+            // thick fog leaves only what is near the middle of the view
+            let thick = camera.distance * 1.7 + 1500.0;
+            let fog_end = match opts.fog {
+                true => fog_end * (thick / fog_end).powf(sky.fog.sqrt()),
+                false => fog_end,
             };
             gl.uniform_1_f32(loc("u_fog_start").as_ref(), fog_end * 0.45);
             gl.uniform_1_f32(loc("u_fog_end").as_ref(), fog_end);
@@ -1195,6 +1519,9 @@ impl WorldRenderer {
 
             // objects and vehicles
             self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
+
+            self.draw_panes(gl, scene, if enhanced { 1.3 } else { 1.0 });
+            gl.uniform_1_f32(loc("u_glow").as_ref(), glow);
 
             // water, blended over everything below it
             gl.enable(glow::BLEND);
@@ -1358,11 +1685,31 @@ impl WorldRenderer {
                 }
             }
 
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            for snow in [false, true] {
+                let mut q = (Vec::new(), Vec::new());
+                let light = lin(sky.level * 0.75 + 0.12) + lightning;
+                precipitation(&mut q, camera, sky, snow, light);
+                if q.1.is_empty() {
+                    continue;
+                }
+                if let Some(count) = update_mesh(gl, &mut self.scratch, &q.0, &q.1) {
+                    let strong = if snow { 0.9 } else { 0.4 };
+                    let kind = snow as i32 as f32;
+                    gl.uniform_4_f32(loc("u_color").as_ref(), kind, 0.0, 0.0, strong);
+                    gl.uniform_1_i32(u_use_tex.as_ref(), 10);
+                    gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
+                    gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, 0);
+                }
+            }
+
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(None);
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            for unit in [glow::TEXTURE1, glow::TEXTURE2] {
+                gl.active_texture(unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             if enhanced {
                 if let Some(post) = self.post.as_mut() {
                     post.finish(gl, &screen, camera.proj(aspect), 45.0);
@@ -1383,6 +1730,13 @@ impl WorldRenderer {
             }
             if let Some(mut p) = self.post.take() {
                 p.destroy(gl);
+            }
+            if let Some((_, Some(m))) = self.panes.take() {
+                delete_mesh(gl, &m);
+            }
+            if let Some(l) = self.lamplight.take() {
+                gl.delete_framebuffer(l.fbo);
+                gl.delete_texture(l.light);
             }
             if let Some(s) = self.shadow.take() {
                 gl.delete_framebuffer(s.fbo);

@@ -38,6 +38,8 @@ pub struct VehicleLight {
     pub light: Light,
     /// Position in vehicle space.
     pub position: Vec3,
+    /// The corners of its [`Light::pool`] in vehicle space.
+    pub corners: Option<[Vec3; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +127,13 @@ impl Builder<'_> {
         }
         for light in proto.lights() {
             let position = transform.transform_point3(Vec3::from(light.offset));
-            self.lights.push(VehicleLight { light, position });
+            let corners = light.pool.as_ref();
+            let corners = corners.map(|p| p.1.map(|c| transform.transform_point3(Vec3::from(c))));
+            self.lights.push(VehicleLight {
+                light,
+                position,
+                corners,
+            });
         }
         for part in proto.parts() {
             let local = Mat4::from_translation(Vec3::from(part.position))

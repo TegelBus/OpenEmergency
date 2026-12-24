@@ -134,6 +134,29 @@ pub struct Light {
     /// 1 = rear light, 8/9 = indicators). Not fully mapped yet.
     pub kind: i32,
     pub corona: bool,
+    pub shines: Shines,
+    /// Light that falls on what is below: the picture in
+    /// `Textures/Lightmaps` and the corners it is stretched between.
+    pub pool: Option<(String, [[f32; 3]; 4])>,
+    /// Faces that light up (windows), each with an ARGB colour.
+    pub panes: Vec<(u32, Vec<[f32; 3]>)>,
+}
+
+/// `lightvis`: when a light is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shines {
+    Always,
+    AtNight,
+    /// On some nights, some of the time.
+    SomeNights,
+}
+
+fn points(n: &Node) -> Vec<[f32; 3]> {
+    n.children
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("point"))
+        .map(|p| ["x", "y", "z"].map(|a| p.attr_f32(a).unwrap_or(0.0)))
+        .collect()
 }
 
 impl Light {
@@ -358,7 +381,34 @@ impl Prototype {
                         *o = v;
                     }
                 }
+                let on = |n: &str| l.attr_f32(n).unwrap_or(0.0) != 0.0;
+                let corners: Option<[[f32; 3]; 4]> = l
+                    .child("points")
+                    .and_then(|p| points(p).try_into().ok())
+                    .filter(|_| on("radiate"));
+                let map = l.attr_str("lightmap").unwrap_or("").to_lowercase();
+                let group = l
+                    .child("polydata")
+                    .filter(|p| p.attr_f32("polygon").unwrap_or(0.0) != 0.0);
+                let faces = group.iter().flat_map(|g| &g.children);
                 Light {
+                    shines: match l.attr_f32("lightvis").unwrap_or(0.0) as i32 {
+                        1 => Shines::AtNight,
+                        2 => Shines::SomeNights,
+                        _ => Shines::Always,
+                    },
+                    pool: corners.map(|c| (map, c)),
+                    panes: faces
+                        .filter(|p| p.name.eq_ignore_ascii_case("litpolygon"))
+                        .map(|p| {
+                            let color = match p.attr("litpolycolor") {
+                                Some(Value::Int(c)) => *c as u32,
+                                _ => 0xFFFF_FFFF,
+                            };
+                            (color, points(p))
+                        })
+                        .filter(|p| p.1.len() >= 3)
+                        .collect(),
                     offset,
                     color: match l.attr("color") {
                         Some(Value::Int(c)) => *c as u32,
@@ -449,6 +499,9 @@ pub(crate) mod tests {
             corona_size: 70.0,
             kind: 2,
             corona: true,
+            shines: Shines::Always,
+            pool: None,
+            panes: Vec::new(),
         };
         assert!(blue.is_emergency());
         let indicator = Light {

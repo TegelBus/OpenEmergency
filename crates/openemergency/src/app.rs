@@ -38,6 +38,8 @@ mod hud_game;
 pub mod rope;
 #[path = "save.rs"]
 mod save;
+#[path = "sky.rs"]
+mod sky;
 #[path = "street.rs"]
 mod street;
 #[path = "tactics.rs"]
@@ -146,6 +148,10 @@ pub struct App {
     test_stage: u8,
     /// (test) "police", "hose" or "accident".
     test_scenario: Option<String>,
+    /// (test) start at this time of day.
+    test_time: Option<f32>,
+    lamps: crate::daylight::Lamps,
+    lightning: crate::daylight::Lightning,
     test_look: Option<V2>,
     /// Patients brought to hospital.
     rescued: usize,
@@ -293,6 +299,9 @@ impl App {
             test_ignite: args.ignite,
             test_stage: args.rescue,
             test_scenario: args.scenario.clone(),
+            test_time: args.time.as_deref().and_then(sky::time_of_day),
+            lamps: Default::default(),
+            lightning: Default::default(),
             test_look: None,
             rescued: 0,
             street: Default::default(),
@@ -1118,6 +1127,9 @@ impl App {
             Some(world) => street::Street::new(&vfs, world),
             None => Default::default(),
         };
+        let mut state = crate::mission::MissionState::new(false);
+        self.set_sky(&mut state);
+        self.state = state;
         self.hud.money = self.street.params.budget;
         self.things = match &self.world {
             Some(world) => things::Things::of(world),
@@ -2768,6 +2780,7 @@ impl App {
             return;
         };
         self.sim_time += dt;
+        self.sky_step(dt);
         if let Some(vfs) = self.vfs.clone() {
             self.fires.update(&vfs, dt);
             self.fires.update_map_effects(&vfs, dt, self.camera.target);
@@ -3254,7 +3267,7 @@ impl App {
         };
         let target = self.camera.target;
         let here = V2::new(target.x, target.y);
-        let files: Vec<String> = world
+        let mut files: Vec<String> = world
             .map
             .sounds
             .iter()
@@ -3262,6 +3275,7 @@ impl App {
             .filter(|z| self.state.quiet_zones.get(&z.file) != Some(&0.0))
             .map(|z| z.file.clone())
             .collect();
+        files.extend(self.weather_sounds());
         self.audio.zones(&vfs, &files);
         self.audio.play_music(&vfs);
         // mods with their own siren scripts play them themselves
@@ -3487,11 +3501,18 @@ impl App {
         self.street_events(dt);
     }
 
-    fn frame_scene(&self) -> FrameScene {
+    fn frame_scene(&mut self) -> FrameScene {
         let mut scene = FrameScene {
             open_houses: self.open_houses.clone(),
+            sky: self.sky(),
             ..Default::default()
         };
+        if let Some(w) = &self.world {
+            scene.lightmaps = w.lightmaps.clone();
+        }
+        scene.panes = self.lamps.panes.clone();
+        self.lamps
+            .draw(self.sim_time, &mut scene.pools, &mut scene.coronas);
         self.fires.draw(&mut scene.particles);
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);

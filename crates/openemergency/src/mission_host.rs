@@ -254,6 +254,10 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
+            ("Weather", "SetFlashNow") => {
+                self.mission.strike = true;
+                Value::Void
+            }
             ("Weather", n) => {
                 let w = &mut self.mission.weather;
                 let kinds: [(&str, &mut Level); 5] = [

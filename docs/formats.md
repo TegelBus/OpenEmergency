@@ -277,6 +277,22 @@ Vehicles placed on the map with a name, and all persons, are actors: the
 game and its scripts move them (Egmond's fire stations hold vehicles named
 "tas", "ovd", … that the alarm scripts send out).
 
+## Light and weather ✅
+
+Near the end of an `.e4m`, without a header: five floats 0..1 (rain, fog,
+storm, snow, lightning), the fog colour as three bytes RGB, and the light
+picture as `u32 len`, ASCII, 0 (`Textures/Timegradients/….tga`).
+
+Such a picture is 64x128: from top to bottom one day, midnight to midnight;
+from left (shade) to right (full sun) how much light a surface gets. A clear
+noon is about 68 to 179.
+
+The editor also has a time of day for each map; where it is stored is not
+known yet. Free play uses `starttime` of `fp_params_*.xml`, missions the
+`StartTime` in `campaign_params.xml` (of the free play before them), or noon.
+`TimeSpeedFactor` 1 is a minute per second here, which is a guess;
+`Game::SetTimeSpeed` counts in times real time, as the scripts' comments show.
+
 ## Fire ✅
 
 - `Specs/materials.xml` (UTF-16): `<material name combustion maxtemp burntime
@@ -330,6 +346,11 @@ Vehicles are modelled facing +X; the steering wheels are the ones whose
 `flashoffs` (phase), `coronasize`, `lighttype`: 1 = rear/brake light,
 2 = blue light, 3 = headlight, 8/9 = indicators (left/right). Mods put
 light bars on vehicles as `Children` prototypes with their own lights.
+`lightvis` says when a light is on: 0 always, 1 at night, 2 on some nights
+(windows). With `radiate` the picture `lightmap` (`Textures/Lightmaps`) is
+thrown on what is below, stretched between the four `[points]`; the first two
+are the side of the lamp. `[polydata]` with `polygon = 1` holds
+`[litpolygon]`s: faces that light up in `litpolycolor`.
 
 Note: the `Rotation` of a `Child` in a prototype is stored transposed
 compared to the rotation of an object in a map (`.e4m`). With the wrong
