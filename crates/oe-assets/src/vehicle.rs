@@ -31,6 +31,20 @@ pub struct VehiclePart {
     pub local: Mat4,
     pub kind: PartKind,
     pub name: String,
+    /// The door it is, or hangs on ([`VehicleAsset::doors`]).
+    pub door: Option<usize>,
+}
+
+/// A door, shutter or mast.
+#[derive(Debug, Clone)]
+pub struct VehicleDoor {
+    pub door: oe_formats::e4p::Door,
+    /// Door-to-vehicle transform when closed; it turns around its origin.
+    pub hinge: Mat4,
+    /// Its middle in vehicle space.
+    pub center: Vec3,
+    /// Bounds of the model in its own space.
+    pub bounds: [f32; 6],
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +54,11 @@ pub struct VehicleLight {
     pub position: Vec3,
     /// The corners of its [`Light::pool`] in vehicle space.
     pub corners: Option<[Vec3; 4]>,
+    /// The part it is on, and its door.
+    pub part: String,
+    pub door: Option<usize>,
+    /// Colour of its glow, the strongest channel 1.
+    pub glow: [f32; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +67,7 @@ pub struct VehicleAsset {
     pub name: String,
     pub parts: Vec<VehiclePart>,
     pub lights: Vec<VehicleLight>,
+    pub doors: Vec<VehicleDoor>,
     /// Size of the body (x = length, y = width, z = height), cm.
     pub size: Vec3,
     /// Centre of the body's bounds in vehicle space.
@@ -88,15 +108,56 @@ impl VehicleAsset {
     }
 }
 
+/// The colour of a glow: of the picture where that is bright.
+pub fn glow_colour(vfs: &Vfs, textures: &mut TextureCache, light: &Light) -> [f32; 3] {
+    if let Some(c) = textures.glows.get(&light.corona_picture) {
+        return *c;
+    }
+    let picture = textures
+        .find(vfs, "textures/coronas/x", &light.corona_picture)
+        .and_then(|p| textures.load(vfs, &p));
+    let mut sum = [0.0f32; 3];
+    if let Some(t) = picture {
+        for p in t.rgba.as_chunks::<4>().0 {
+            for (s, c) in sum.iter_mut().zip(p) {
+                *s += *c as f32 * p[3] as f32;
+            }
+        }
+    }
+    let known = sum.iter().sum::<f32>() > 0.0;
+    if !known {
+        sum = [16, 8, 0].map(|s| ((light.color >> s) & 255) as f32);
+    }
+    let top = sum.iter().cloned().fold(0.0, f32::max);
+    let glow = if top > 0.0 {
+        sum.map(|c| c / top)
+    } else {
+        [1.0; 3]
+    };
+    if known {
+        textures.glows.insert(light.corona_picture.clone(), glow);
+    }
+    glow
+}
+
 struct Builder<'a> {
     vfs: &'a Vfs,
     textures: &'a mut TextureCache,
     parts: Vec<VehiclePart>,
     lights: Vec<VehicleLight>,
+    doors: Vec<VehicleDoor>,
 }
 
 impl Builder<'_> {
-    fn add(&mut self, proto_path: &str, transform: Mat4, kind: PartKind, name: &str, depth: usize) {
+    fn add(
+        &mut self,
+        proto_path: &str,
+        transform: Mat4,
+        kind: PartKind,
+        name: &str,
+        door: Option<usize>,
+        depth: usize,
+    ) {
         if depth > 4 {
             return;
         }
@@ -116,11 +177,18 @@ impl Builder<'_> {
             };
             if let Some(model) = model {
                 if !model.skinned {
+                    if let Some(d) = door.filter(|_| kind == PartKind::Door) {
+                        let b = model.bounds;
+                        self.doors[d].bounds = b;
+                        let mid = Vec3::new(b[0] + b[3], b[1] + b[4], b[2] + b[5]) * 0.5;
+                        self.doors[d].center = transform.transform_point3(mid);
+                    }
                     self.parts.push(VehiclePart {
                         model: Arc::new(model),
                         local: transform,
                         kind,
                         name: name.to_string(),
+                        door,
                     });
                 }
             }
@@ -129,15 +197,19 @@ impl Builder<'_> {
             let position = transform.transform_point3(Vec3::from(light.offset));
             let corners = light.pool.as_ref();
             let corners = corners.map(|p| p.1.map(|c| transform.transform_point3(Vec3::from(c))));
+            let glow = glow_colour(self.vfs, self.textures, &light);
             self.lights.push(VehicleLight {
                 light,
                 position,
                 corners,
+                part: name.to_string(),
+                door,
+                glow,
             });
         }
         for part in proto.parts() {
             let local = Mat4::from_translation(Vec3::from(part.position))
-                * Mat4::from_mat3(rotation_from_rows(&part.rotation).transpose());
+                * Mat4::from_mat3(rotation_from_rows(&part.rotation));
             let above_kind = kind;
             let kind = match part.group.as_str() {
                 "Wheels" => PartKind::Wheel {
@@ -153,7 +225,27 @@ impl Builder<'_> {
             } else {
                 (kind, part.name.clone())
             };
-            self.add(&part.prototype, transform * local, kind, &name, depth + 1);
+            let door = match (part.door, door) {
+                (Some(d), None) if kind == PartKind::Door => {
+                    let hinge = transform * local;
+                    self.doors.push(VehicleDoor {
+                        door: d,
+                        hinge,
+                        center: hinge.w_axis.truncate(),
+                        bounds: [0.0; 6],
+                    });
+                    Some(self.doors.len() - 1)
+                }
+                _ => door,
+            };
+            self.add(
+                &part.prototype,
+                transform * local,
+                kind,
+                &name,
+                door,
+                depth + 1,
+            );
         }
     }
 }
@@ -178,8 +270,9 @@ pub fn load_vehicle(
         textures,
         parts: Vec::new(),
         lights: Vec::new(),
+        doors: Vec::new(),
     };
-    b.add(prototype, Mat4::IDENTITY, PartKind::Body, "", 0);
+    b.add(prototype, Mat4::IDENTITY, PartKind::Body, "", None, 0);
     if b.parts.is_empty() {
         return Err(format!("{prototype}: no visible model"));
     }
@@ -201,6 +294,7 @@ pub fn load_vehicle(
         name,
         parts: b.parts,
         lights: b.lights,
+        doors: b.doors,
         size,
         center,
     })

@@ -246,6 +246,16 @@ pub fn content_of(t: &oe_assets::Texture) -> Vec2 {
     }
 }
 
+/// What the game shows of the large pictures of units: mods often leave
+/// something in the rest.
+pub fn portrait_part(t: &oe_assets::Texture) -> Vec2 {
+    let shown = Vec2::new(110.0, 95.0) * (t.width as f32 / 128.0);
+    match content_of(t) {
+        c if t.width == t.height => c.min(shown),
+        c => c,
+    }
+}
+
 impl UiTextures {
     pub fn get(
         &mut self,

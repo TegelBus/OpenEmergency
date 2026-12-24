@@ -18,8 +18,8 @@ use thiserror::Error;
 pub use person::{load_person, PersonAsset, Pose};
 pub use texture::{decode_dxt1, decode_texture, dxt1_mip_chain, encode_dxt1, Texture};
 pub use vehicle::{
-    load_vehicle, personnel_catalog, unit_catalog, Mover, PartKind, UnitEntry, VehicleAsset,
-    VehicleLight, VehiclePart,
+    glow_colour, load_vehicle, personnel_catalog, unit_catalog, Mover, PartKind, UnitEntry,
+    VehicleAsset, VehicleDoor, VehicleLight, VehiclePart,
 };
 pub use world::{load_world, Instance, WorldAsset};
 
@@ -121,6 +121,8 @@ impl ModelAsset {
 pub struct TextureCache {
     by_file_name: HashMap<String, Vec<String>>,
     loaded: HashMap<String, Option<Arc<Texture>>>,
+    /// Colour of the glow in each corona picture.
+    glows: HashMap<String, [f32; 3]>,
     /// Textures larger than this are scaled down when loaded.
     pub max_size: u32,
 }
@@ -147,6 +149,7 @@ impl TextureCache {
         TextureCache {
             by_file_name,
             loaded: HashMap::new(),
+            glows: HashMap::new(),
             max_size: 4096,
         }
     }

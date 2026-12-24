@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3};
+use oe_assets::nav::NavGrid;
 use oe_assets::world::WorldAsset;
 use oe_assets::PersonAsset;
 use oe_formats::e4m::Map;
@@ -44,7 +45,7 @@ pub struct Person {
     pub next: usize,
     pub running: bool,
     pub task: Task,
-    anim: &'static str,
+    pub anim: &'static str,
     anim_time: f32,
     moving: bool,
     pub transform: Mat4,
@@ -697,6 +698,44 @@ pub fn formation(center: Vec2, count: usize, spacing: f32) -> Vec<Vec2> {
             center + Vec2::new((x - off) * spacing, (y - off) * spacing)
         })
         .collect()
+}
+
+/// Units with nothing to do make room for each other.
+pub fn spread(persons: &mut [Person], nav: &NavGrid, dt: f32) {
+    /// Room for one, cm.
+    const ROOM: f32 = 45.0;
+    let idle = |p: &Person| {
+        p.selectable
+            && p.on_foot()
+            && !p.is_down()
+            && !p.is_moving()
+            && p.actions.is_idle()
+            && p.house.is_none()
+            && p.basket.is_none()
+            && p.aloft.is_none()
+            && p.jump.is_none()
+            && p.arrested_by.is_none()
+    };
+    let who: Vec<usize> = (0..persons.len()).filter(|i| idle(&persons[*i])).collect();
+    for (n, &i) in who.iter().enumerate() {
+        for &k in &who[n + 1..] {
+            let d = persons[k].position - persons[i].position;
+            let far = d.length();
+            if far >= ROOM {
+                continue;
+            }
+            // on the very same spot: each its own way
+            let way = d.try_normalize();
+            let way = way.unwrap_or_else(|| Vec2::from_angle(persons[k].id as f32 * 2.4));
+            let step = way * ((ROOM - far) * 0.5).min(35.0 * dt);
+            for (p, s) in [(i, -step), (k, step)] {
+                let to = persons[p].position + s;
+                if nav.is_free(to) || !nav.is_free(persons[p].position) {
+                    persons[p].position = to;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

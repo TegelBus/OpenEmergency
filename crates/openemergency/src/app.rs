@@ -17,6 +17,8 @@ use std::collections::HashMap;
 
 #[path = "aerial.rs"]
 mod aerial;
+#[path = "bridge.rs"]
+pub mod bridge;
 use aerial::window_in_reach;
 #[path = "audit.rs"]
 mod audit;
@@ -34,6 +36,8 @@ pub mod helpers;
 pub mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "play.rs"]
+mod play;
 #[path = "rope.rs"]
 pub mod rope;
 #[path = "save.rs"]
@@ -1075,7 +1079,7 @@ impl App {
                 let key = format!("{}/{}", u.department, u.key);
                 let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
                 self.icon_content
-                    .insert(tex.id(), crate::hud::content_of(icon));
+                    .insert(tex.id(), crate::hud::portrait_part(icon));
                 self.unit_icons.insert(key, tex);
             }
         }
@@ -1100,7 +1104,7 @@ impl App {
                 );
                 let tex = ctx.load_texture(&u.id, img, egui::TextureOptions::LINEAR);
                 self.icon_content
-                    .insert(tex.id(), crate::hud::content_of(icon));
+                    .insert(tex.id(), crate::hud::portrait_part(icon));
                 self.portraits.insert(u.id.to_uppercase(), tex);
             }
         }
@@ -1374,11 +1378,6 @@ impl App {
             .max(v.crew.len())
             .max(1);
         v.update_transform(&world.map);
-        let flying: Vec<i64> = ["VT_POLICE_PHC", "VT_AMBULANCE_RHC", "VT_THW_FGRT_BH"]
-            .iter()
-            .filter_map(|n| self.consts.as_mut()?.get(n))
-            .collect();
-        v.flies = flying.contains(&(v.asset.task_type as i64));
         if v.flies {
             v.blue_lights = true;
             v.altitude = 700.0;
@@ -2060,6 +2059,10 @@ impl App {
                         .is_some_and(|c| c.goal.is_none() && !c.at_rest());
                     v.actions.elapsed >= 3.0 && !busy
                 }
+                Some(Action::LayBridge(site)) => {
+                    let site = *site;
+                    !self.lay_bridge(vi, site, dt)
+                }
                 Some(Action::BasketUp) | Some(Action::BasketDown(_)) => {
                     !v.ladder.as_ref().is_some_and(|l| l.moving())
                 }
@@ -2384,6 +2387,7 @@ impl App {
                             let wet = v.is_boat()
                                 && world.map.water_at(spot.x, spot.y).is_some()
                                 && world.can_dive(spot);
+                            self.use_door(vid, crate::vdoors::PERSON, spot);
                             let p = &mut self.persons[pi];
                             p.in_vehicle = None;
                             p.in_water = wet;
@@ -2474,6 +2478,8 @@ impl App {
                         let close = self.persons[pi].position.distance(v.position) < reach;
                         if close && used < v.capacity {
                             self.dog_in(pid, *vid);
+                            let from = self.persons[pi].position;
+                            self.use_door(*vid, crate::vdoors::PERSON, from);
                             self.load_patient(pid, *vid);
                             self.persons[pi].in_vehicle = Some(*vid);
                             self.persons[pi].outdoors();
@@ -2483,7 +2489,9 @@ impl App {
                         }
                     }
                 }
-                Action::GetEquipment(_, equip) => {
+                Action::GetEquipment(vid, equip) => {
+                    let from = self.persons[pi].position;
+                    self.use_door(*vid, crate::vdoors::EQUIPMENT, from);
                     self.persons[pi].equipment = *equip;
                 }
                 Action::SwitchAnim(a) => {
@@ -2789,7 +2797,10 @@ impl App {
     /// Routes take into account what was moved. Only possible while nobody
     /// else looks at the world; otherwise a moment later.
     fn settle_ground(&mut self) {
-        if self.things.changes.is_empty() && self.locks.opened.is_empty() {
+        if self.things.changes.is_empty()
+            && self.locks.opened.is_empty()
+            && self.things.new_bridges.is_empty()
+        {
             return;
         }
         if let Some(world) = self.world.as_mut().and_then(Arc::get_mut) {
@@ -2801,6 +2812,9 @@ impl App {
             }
             for (what, there) in self.things.changes.drain(..) {
                 world.block(&what, there);
+            }
+            for site in self.things.new_bridges.drain(..) {
+                world.lay_bridge(site);
             }
         }
     }
@@ -2829,6 +2843,15 @@ impl App {
         self.fly(dt);
         self.ropes(dt);
         self.vehicles.iter_mut().for_each(|v| v.animate(dt));
+        let shut: Vec<Vec3> = self
+            .vehicles
+            .iter()
+            .filter(|v| v.door_shut)
+            .map(|v| v.transform.w_axis.truncate())
+            .collect();
+        for at in shut {
+            self.sound_at("mod:Audio/FX/Vehicles/CarDoorClose.wav", at);
+        }
         self.crane_step(dt);
         self.carry_loads();
         self.water_cannons(dt);
@@ -2844,6 +2867,7 @@ impl App {
         self.hold_equipment();
         self.look_inside();
         self.drag_along();
+        persons::spread(&mut self.persons, &world.nav_person, dt);
         let mut boarded = Vec::new();
         for p in &mut self.persons {
             if p.in_vehicle.is_some() || p.carried_by.is_some() {
@@ -2876,6 +2900,8 @@ impl App {
             let used = self.persons.iter().filter(|p| p.rides_in(vid)).count();
             if used < v.capacity && self.persons[pi].position.distance(v.position) < v.asset.size.x
             {
+                let from = self.persons[pi].position;
+                self.use_door(vid, crate::vdoors::PERSON, from);
                 self.persons[pi].in_vehicle = Some(vid);
                 self.persons[pi].task = Task::Idle;
                 self.selected_persons.retain(|id| *id != pid);
@@ -2900,7 +2926,7 @@ impl App {
         self.deliver(&gone);
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
-        self.vehicles.retain(|v| !(v.leaving && !v.is_moving()));
+        self.vehicles.retain(|v| !gone.contains(&v.id));
         if self.vehicles.len() != before
             && !self.vehicles.iter().any(|v| Some(v.id) == self.selected)
         {
@@ -3114,6 +3140,10 @@ impl App {
         let room = self.vehicles.iter().any(|v| {
             v.id == vehicle && used < v.transports.max(v.asset.transports.max(0) as usize)
         });
+        let carrying = self.persons.iter().find(|p| p.carried_by == Some(carrier));
+        if let Some(at) = carrying.map(|p| p.position).filter(|_| room) {
+            self.use_door(vehicle, crate::vdoors::SPECIAL, at);
+        }
         for p in &mut self.persons {
             let mine = p.carried_by == Some(carrier)
                 || (p.arrested_by == Some(carrier) && p.in_vehicle.is_none());
@@ -3125,6 +3155,14 @@ impl App {
                 p.in_vehicle = Some(vehicle);
                 p.patient = true;
             }
+        }
+    }
+
+    /// Somebody at `from` opens a door of a vehicle.
+    fn use_door(&mut self, vehicle: u32, kind: i32, from: V2) {
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle) {
+            let near = v.transform.inverse().transform_point3(from.extend(0.0));
+            v.doors.use_near(&v.asset, kind, near.truncate());
         }
     }
 
@@ -3548,6 +3586,7 @@ impl App {
         self.fires.draw(&mut scene.particles);
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
+        self.draw_bridges(&mut scene);
         self.show_hydrants(&mut scene);
         self.things.draw(&mut scene);
         for d in self.dummies.iter().filter(|d| d.lamp == Some(true)) {

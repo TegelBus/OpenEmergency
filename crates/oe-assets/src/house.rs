@@ -213,6 +213,8 @@ pub fn outline(p: &Placed, height: f32) -> Vec<Footprint> {
                 axis_x: along,
                 axis_y: along.perp(),
                 half: Vec2::new(a.distance(b) * 0.5, 2.0),
+                span: crate::nav::FULL_HEIGHT,
+                ground: 0.0,
             }
         })
         .collect()

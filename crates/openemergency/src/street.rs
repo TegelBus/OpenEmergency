@@ -1307,6 +1307,9 @@ impl App {
         if name == "mission" {
             return self.test_mission();
         }
+        if name == "play" {
+            return self.test_play();
+        }
         let step = |app: &mut App, secs: f32| {
             for _ in 0..(secs * 30.0) as usize {
                 app.simulate(1.0 / 30.0);

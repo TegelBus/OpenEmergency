@@ -8,6 +8,8 @@ use glam::Vec2;
 pub enum Action {
     /// Go to a point.
     Move(Vec2),
+    /// Lay a pontoon bridge at this place of the map.
+    LayBridge(usize),
     /// Go next to another object (`TARGET_PASSENGERDOOR` etc.).
     MoveToObject(u32),
     /// Get into this vehicle.
@@ -275,7 +277,7 @@ impl Action {
                     "EActionDeinstall"
                 }
             }
-            Action::InstallAt(_) => "EActionInstall",
+            Action::InstallAt(_) | Action::LayBridge(_) => "EActionInstall",
             Action::Cool(_) => "EActionCool",
             Action::Throw(_) => "EActionThrow",
             Action::Negotiate(_) => "EActionNegotiate",

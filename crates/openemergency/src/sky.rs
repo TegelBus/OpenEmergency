@@ -110,6 +110,7 @@ impl App {
                 self.state.clock,
                 self.things.gone(),
                 &self.open_houses,
+                &self.things.lit,
             );
         }
         sky

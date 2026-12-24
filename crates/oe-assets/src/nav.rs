@@ -20,7 +20,14 @@ pub struct Footprint {
     pub axis_x: Vec2,
     pub axis_y: Vec2,
     pub half: Vec2,
+    /// Lower and upper side above the ground there.
+    pub span: (f32, f32),
+    /// Height of that ground.
+    pub ground: f32,
 }
+
+/// From the ground to the sky.
+pub const FULL_HEIGHT: (f32, f32) = (0.0, f32::MAX);
 
 impl Footprint {
     /// Footprint of a model's bounds placed with `transform`.
@@ -38,6 +45,69 @@ impl Footprint {
             axis_x: Vec2::new(ax.x, ax.y).normalize_or_zero(),
             axis_y: Vec2::new(ay.x, ay.y).normalize_or_zero(),
             half: Vec2::new((bounds[3] - bounds[0]) / 2.0, (bounds[4] - bounds[1]) / 2.0),
+            span: FULL_HEIGHT,
+            ground: 0.0,
+        }
+    }
+
+    /// What a solid shape of an object placed with `transform` covers;
+    /// `span` is in world heights until [`Footprint::settle`].
+    pub fn from_solid(s: &oe_formats::e4p::Solid, transform: &Mat4) -> Footprint {
+        let m = *transform
+            * Mat4::from_translation(Vec3::from(s.center))
+            * Mat4::from_rotation_z(s.turn[2])
+            * Mat4::from_rotation_y(s.turn[1])
+            * Mat4::from_rotation_x(s.turn[0]);
+        let half = Vec3::from(s.half)
+            * if s.round {
+                Vec3::new(0.9, 0.9, 1.0)
+            } else {
+                Vec3::ONE
+            };
+        // along its longest side as seen from above
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| m.transform_vector3(a).truncate());
+        let long = (0..3)
+            .max_by(|a, b| {
+                let l = |i: usize| axes[i].length() * half[i];
+                l(*a).total_cmp(&l(*b))
+            })
+            .unwrap_or(0);
+        let axis_x = axes[long].normalize_or(Vec2::X);
+        let axis_y = axis_x.perp();
+        let c = m.w_axis.truncate();
+        let reach = |a: Vec2| {
+            (0..3)
+                .map(|i| (axes[i].dot(a) * half[i]).abs())
+                .sum::<f32>()
+        };
+        let up: f32 = [Vec3::X, Vec3::Y, Vec3::Z]
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (m.transform_vector3(*a).z * half[i]).abs())
+            .sum();
+        Footprint {
+            center: c.truncate(),
+            axis_x,
+            axis_y,
+            half: Vec2::new(reach(axis_x), reach(axis_y)),
+            span: (c.z - up, c.z + up),
+            ground: 0.0,
+        }
+    }
+
+    /// Measure its height from the ground.
+    pub fn settle(&mut self, map: &Map) {
+        let z = map.height_at(self.center.x, self.center.y);
+        self.span = (self.span.0 - z, self.span.1 - z);
+        self.ground = z;
+    }
+
+    /// Does it stand in the way of somebody `tall` where the ground is at
+    /// `z`? Not a wall that holds up the road, for one.
+    fn stands_above(&self, z: f32, tall: f32) -> bool {
+        self.span == FULL_HEIGHT || {
+            let up = self.ground - z;
+            self.span.1 + up >= STEP && self.span.0 + up <= tall
         }
     }
 
@@ -70,7 +140,17 @@ pub struct NavGrid {
     bare: Vec<(u8, u8)>,
     /// How far around a thing the units of this grid keep.
     clearance: f32,
+    /// How high they are: they pass below what hangs higher.
+    tall: f32,
+    /// Height of the ground in every cell, if known.
+    ground: std::sync::Arc<Vec<f32>>,
+    /// The outer border of the map (min x, min y, max x, max y). Mods park
+    /// what waits for a call behind it, so the grid goes on there.
+    border: [f32; 4],
 }
+
+/// What one steps or drives over.
+const STEP: f32 = 25.0;
 
 /// Which cells are connected, and how many each area has.
 type Regions = (Vec<u32>, Vec<usize>);
@@ -84,8 +164,28 @@ impl Clone for RegionCache {
     }
 }
 
+/// Cost of a cell behind the border: no way through, only a place to be.
+pub const OUTSIDE: u8 = 40;
+
+/// Around what is parked behind the border one can drive this far there, cm.
+const PARKING: f32 = 1200.0;
+
 /// Cost of a cell on one of the map's streets.
 const STREET: u8 = 4;
+
+/// How far units keep from it; `None` if it is not in their way.
+fn margin(f: &Footprint, clearance: f32, tall: f32) -> Option<f32> {
+    if f.span.1 < STEP || f.span.0 > tall {
+        return None;
+    }
+    // vehicles pass close by posts and low things
+    let small = f.half.max_element() < 45.0 || f.span.1 < 70.0;
+    Some(if small && clearance > 50.0 {
+        clearance * 0.6
+    } else {
+        clearance
+    })
+}
 
 fn point_in_polygon(p: Vec2, pts: &[[f32; 3]]) -> bool {
     let mut inside = false;
@@ -138,12 +238,29 @@ impl NavGrid {
             regions: Default::default(),
             bare: Vec::new(),
             clearance: 0.0,
+            tall: f32::MAX,
+            ground: Default::default(),
+            border: [
+                origin.x,
+                origin.y,
+                origin.x + width as f32 * cell,
+                origin.y + height as f32 * cell,
+            ],
         }
+    }
+
+    /// How far `p` is from the border of the map; negative behind it.
+    pub fn to_border(&self, p: Vec2) -> f32 {
+        let b = self.border;
+        (p.x - b[0]).min(p.y - b[1]).min(b[2] - p.x).min(b[3] - p.y)
     }
 
     /// The cells `f` covers.
     fn covered(&self, f: &Footprint) -> Vec<usize> {
-        let r = f.radius() + self.clearance;
+        let Some(clearance) = margin(f, self.clearance, self.tall) else {
+            return Vec::new();
+        };
+        let r = f.radius() + clearance;
         let lo = (f.center - r - self.origin) / self.cell;
         let hi = (f.center + r - self.origin) / self.cell;
         let (x0, y0) = (
@@ -154,8 +271,12 @@ impl NavGrid {
         let y1 = (hi.y.ceil().max(0.0) as usize).min(self.height);
         (y0..y1)
             .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-            .filter(|&(x, y)| f.contains(self.center(x, y), self.clearance))
+            .filter(|&(x, y)| f.contains(self.center(x, y), clearance))
             .map(|(x, y)| y * self.width + x)
+            .filter(|i| {
+                let z = self.ground.get(*i);
+                z.is_none_or(|z| f.stands_above(*z, self.tall))
+            })
             .collect()
     }
 
@@ -213,28 +334,75 @@ impl NavGrid {
         self.regions = Default::default();
     }
 
+    /// Open (or close) a strip from `a` to `b`, `half` cm to either side.
+    pub fn set_strip(&mut self, a: Vec2, b: Vec2, half: f32, open: bool) {
+        if self.bare.is_empty() {
+            self.bare = self.cost.iter().map(|c| (*c, 0)).collect();
+        }
+        for i in 0..self.cost.len() {
+            let p = self.center(i % self.width, i / self.width);
+            let t = (p - a).dot(b - a) / (b - a).length_squared().max(1.0);
+            if !(0.0..=1.0).contains(&t) || p.distance(a.lerp(b, t)) > half {
+                continue;
+            }
+            let (bare, n) = &mut self.bare[i];
+            *bare = match (open, *bare) {
+                (false, _) => BLOCKED,
+                (true, BLOCKED) => 10,
+                (true, c) => c,
+            };
+            self.cost[i] = if *n > 0 { BLOCKED } else { *bare };
+        }
+        self.regions = Default::default();
+    }
+
     /// Build the grid for `map`. `blockers` are footprints of solid objects;
     /// `clearance` is half the width of the vehicles that will use the grid.
-    pub fn build(map: &Map, blockers: &[Footprint], cell: f32, clearance: f32) -> NavGrid {
+    pub fn build(
+        map: &Map,
+        blockers: &[Footprint],
+        cell: f32,
+        clearance: f32,
+        tall: f32,
+        shut: &dyn Fn(&str) -> bool,
+    ) -> NavGrid {
         let b = map.bounds();
-        let origin = Vec2::new(b[0], b[1]);
-        let width = (((b[3] - b[0]) / cell).ceil() as usize).max(1);
-        let height = (((b[4] - b[1]) / cell).ceil() as usize).max(1);
+        let border = [b[0], b[1], b[3], b[4]];
+        let half = oe_formats::e4m::WORLD_HALF_SIZE;
+        // only near what is parked there: nobody drives around a map
+        let parked: Vec<Vec2> = map
+            .objects
+            .iter()
+            .filter(|o| o.prototype.to_lowercase().contains("/vehicles/"))
+            .map(|o| Vec2::new(o.position[0], o.position[1]))
+            .filter(|p| !map.in_sight(p.x, p.y))
+            .collect();
+        let origin = Vec2::splat(-half);
+        let width = ((2.0 * half / cell).ceil() as usize).max(1);
+        let height = width;
         let mut cost = vec![10u8; width * height];
         let center = |x: usize, y: usize| {
             origin + Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell)
         };
 
-        // terrain areas
-        for area in &map.areas {
+        // terrain areas; crossings and roads lead over the rails
+        let over_rails =
+            |c: &str| c.starts_with("road") && c != "road block" || c == "railcrossing";
+        let mut rails = vec![false; width * height];
+        let areas = map.areas.iter();
+        let (last, first): (Vec<_>, Vec<_>) =
+            areas.partition(|a| over_rails(&a.class.to_lowercase()));
+        for area in first.into_iter().chain(last) {
             if area.points.len() < 3 {
                 continue;
             }
             let class = area.class.to_lowercase();
-            let value = if area.is_water() || class.contains("barricade") {
+            let value = if area.is_water() || shut(&area.class) {
                 BLOCKED
-            } else if class == "road" || class.starts_with("road ") {
+            } else if class.starts_with("road") {
                 6
+            } else if over_rails(&class) {
+                10
             } else {
                 continue;
             };
@@ -255,7 +423,11 @@ impl NavGrid {
                 for x in x0..x1 {
                     if point_in_polygon(center(x, y), &area.points) {
                         let c = &mut cost[y * width + x];
-                        if *c != BLOCKED {
+                        let rail = &mut rails[y * width + x];
+                        if value == BLOCKED {
+                            *rail = class.contains("rails") && (*c != BLOCKED || *rail);
+                        }
+                        if *c != BLOCKED || *rail && over_rails(&class) {
                             *c = value;
                         }
                     }
@@ -309,14 +481,25 @@ impl NavGrid {
                     .abs()
                     .max((h(0.0, d) - h(0.0, -d)).abs()))
                     / (2.0 * d);
-                if slope > 0.45 {
+                // there is a small step where a bridge begins
+                let on = |dx: f32, dy: f32| map.deck_at(p.x + dx, p.y + dy).is_some();
+                let step = slope > 0.45 && (on(d, 0.0) != on(-d, 0.0) || on(0.0, d) != on(0.0, -d));
+                if slope > if step { 0.9 } else { 0.45 } {
                     cost[y * width + x] = BLOCKED;
                 }
             }
         }
 
+        let ground: Vec<f32> = (0..width * height)
+            .map(|i| center(i % width, i / width))
+            .map(|p| map.height_at(p.x, p.y))
+            .collect();
+
         // solid objects, grown by the vehicle clearance
         for f in blockers {
+            let Some(clearance) = margin(f, clearance, tall) else {
+                continue;
+            };
             let r = f.radius() + clearance;
             let (x0, y0) = (
                 ((f.center.x - r - origin.x) / cell).floor().max(0.0) as usize,
@@ -328,18 +511,27 @@ impl NavGrid {
             );
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if f.contains(center(x, y), clearance) {
+                    if f.contains(center(x, y), clearance)
+                        && f.stands_above(ground[y * width + x], tall)
+                    {
                         cost[y * width + x] = BLOCKED;
                     }
                 }
             }
         }
 
-        // keep a margin along the map border
         for y in 0..height {
             for x in 0..width {
+                let c = &mut cost[y * width + x];
+                let p = center(x, y);
                 if x == 0 || y == 0 || x == width - 1 || y == height - 1 {
-                    cost[y * width + x] = BLOCKED;
+                    *c = BLOCKED;
+                } else if *c != BLOCKED
+                    && (!(border[0]..=border[2]).contains(&p.x)
+                        || !(border[1]..=border[3]).contains(&p.y))
+                {
+                    let used = parked.iter().any(|q| q.distance(p) < PARKING);
+                    *c = if used { OUTSIDE } else { BLOCKED };
                 }
             }
         }
@@ -353,6 +545,9 @@ impl NavGrid {
             regions: Default::default(),
             bare: Vec::new(),
             clearance,
+            tall,
+            ground: ground.into(),
+            border,
         }
     }
 
@@ -434,6 +629,9 @@ impl NavGrid {
         }
         NavGrid {
             clearance: self.clearance,
+            border: self.border,
+            tall: self.tall,
+            ground: self.ground.clone(),
             ..NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
         }
     }
@@ -844,6 +1042,8 @@ mod tests {
             axis_x: Vec2::X,
             axis_y: Vec2::Y,
             half: Vec2::new(40.0, 1000.0),
+            span: FULL_HEIGHT,
+            ground: 0.0,
         };
         let (a, b) = (Vec2::new(250.0, 250.0), Vec2::new(1650.0, 250.0));
         g.put(&[wall]);

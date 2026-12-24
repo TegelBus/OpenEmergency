@@ -442,7 +442,7 @@ fn cmd_map(path: &Path) -> Result<()> {
             }
         }
         for a in map.areas.iter().filter(|a| !a.name.is_empty()) {
-            println!("    area {:<15} {}", a.name, a.class);
+            println!("    area {:<15} {} {:?}", a.name, a.class, a.points);
         }
         for s in &map.spawners {
             println!(
@@ -629,7 +629,7 @@ fn cmd_vehicle(args: &GameArgs, prototype: &str) -> Result<()> {
     for l in &v.lights {
         println!(
             "  light {:?} color {:08x} freq {:?} at {:?}",
-            l.light.kind, l.light.color, l.light.flash_frequency, l.position
+            l.light.kind, l.light.color, l.light.flash.frequency, l.position
         );
     }
     Ok(())
@@ -761,6 +761,29 @@ fn cmd_world(args: &GameArgs, map: &str, routes: bool) -> Result<()> {
         free(&world.nav_boat),
         free(&world.nav_ship)
     );
+    // stretches of road that nobody can get to: something stands across them
+    let nav = &world.nav;
+    let main = nav.reachable(nav.near_road(glam::Vec2::ZERO));
+    let mut cut = Vec::new();
+    let mut roads = 0;
+    for (i, reached) in main.iter().enumerate() {
+        let p = nav.center(i % nav.width, i / nav.width);
+        if nav.is_road(p) {
+            roads += 1;
+            if !reached {
+                cut.push(p);
+            }
+        }
+    }
+    let share = cut.len() as f32 * 100.0 / roads.max(1) as f32;
+    let mut places: Vec<glam::Vec2> = Vec::new();
+    for p in &cut {
+        if places.iter().all(|q| q.distance(*p) > 1500.0) {
+            places.push(*p);
+        }
+    }
+    let places: Vec<_> = places.iter().map(|p| (p.x as i32, p.y as i32)).collect();
+    println!("  roads cut off:      {share:.1}% {places:?}");
     println!(
         "  landing stages:     {} ({} with a road)",
         world.stages.len(),

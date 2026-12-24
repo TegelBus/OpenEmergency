@@ -256,6 +256,67 @@ pub struct Map {
     /// What people say when asked: name of the group, and the texts.
     pub talks: Vec<(String, Vec<String>)>,
     pub atmosphere: Option<Atmosphere>,
+    /// Where a pontoon bridge can be laid.
+    pub bridge_sites: Vec<BridgeSite>,
+}
+
+/// A place for a pontoon bridge ("bridge install point" of the editor).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeSite {
+    /// The middle.
+    pub position: [f32; 3],
+    /// Rotation, first row first.
+    pub rotation: [f32; 9],
+    /// Half the length, the width and the height.
+    pub half: [f32; 3],
+}
+
+impl BridgeSite {
+    /// The direction it runs in.
+    pub fn along(&self) -> [f32; 2] {
+        [self.rotation[0], self.rotation[3]]
+    }
+
+    pub fn ends(&self) -> [[f32; 2]; 2] {
+        let ([x, y], [p, q, _], l) = (self.along(), self.position, self.half[0]);
+        [[p - x * l, q - y * l], [p + x * l, q + y * l]]
+    }
+
+    /// Height of its surface: it floats, and lies on the banks.
+    pub fn surface(&self, map: &Map, x: f32, y: f32) -> f32 {
+        let ground = map.terrain_at(x, y) + 6.0;
+        map.water_at(x, y).map_or(ground, |w| ground.max(w + 26.0))
+    }
+}
+
+/// Find them: a virtual object of kind 0x40000 with, after its name, an
+/// empty box and then half its size, its position and its rotation.
+fn find_bridge_sites(b: &[u8], start: usize) -> Vec<BridgeSite> {
+    const MARK: [u8; 8] = [3, 1, 0, 0, 0, 0, 4, 0];
+    let mut all = Vec::new();
+    for i in start..b.len().saturating_sub(MARK.len()) {
+        if b[i..i + MARK.len()] != MARK {
+            continue;
+        }
+        let Some((_, end)) = wstr_at(b, i + 12) else {
+            continue;
+        };
+        let o = end + 24;
+        if o + 60 > b.len() {
+            continue;
+        }
+        let f = |k: usize| f32_at(b, o + 4 * k);
+        let site = BridgeSite {
+            half: [f(0), f(1), f(2)],
+            position: [f(3), f(4), f(5)],
+            rotation: std::array::from_fn(|k| f(6 + k)),
+        };
+        let real = site.half.iter().all(|h| (1.0..WORLD_HALF_SIZE).contains(h));
+        if real && is_rotation(&site.rotation) {
+            all.push(site);
+        }
+    }
+    all
 }
 
 /// The light and the weather ("Map Properties" of the editor).
@@ -591,6 +652,7 @@ impl Map {
             cameras,
             talks,
             atmosphere: find_atmosphere(data, r.o),
+            bridge_sites: find_bridge_sites(data, r.o),
         })
     }
 
@@ -1280,6 +1342,24 @@ mod tests {
             assert_eq!(m.areas[0].points[1], [100.0, 0.0, -1300.0]);
             assert_eq!(m.areas[0].height, 200.0);
         }
+    }
+
+    #[test]
+    fn finds_places_for_a_bridge() {
+        let mut b = sample_map(291);
+        for v in [0x103u32, 0x40000, 77] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        wstr0(&mut b, "Unnamed");
+        b.extend_from_slice(&[0; 24]);
+        for v in [
+            500.0f32, 82.0, 100.0, 10.0, 20.0, 30.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let m = Map::parse(&b).unwrap();
+        assert_eq!(m.bridge_sites.len(), 1);
+        assert_eq!(m.bridge_sites[0].ends(), [[10.0, -480.0], [10.0, 520.0]]);
     }
 
     #[test]

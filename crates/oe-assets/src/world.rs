@@ -72,6 +72,8 @@ pub struct WorldAsset {
     pub models: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
     /// One for every map object that is not a house or an actor.
+    /// Who may be in which kind of area.
+    pub terrains: Terrains,
     pub scenery: Vec<Scenery>,
     /// Houses: index into `map.objects`, and their models in `instances`.
     pub buildings: Vec<(usize, std::ops::Range<usize>)>,
@@ -95,6 +97,10 @@ pub struct Lamp {
     pub transform: Mat4,
     /// What it hangs on, in [`WorldAsset::instances`]: no lamp without it.
     pub instance: Option<usize>,
+    /// Colour of its glow.
+    pub glow: [f32; 3],
+    /// Index into `map.objects`.
+    pub object: usize,
 }
 
 /// Something on the map that a crane or a bulldozer may move.
@@ -140,6 +146,38 @@ impl WorldAsset {
     pub fn shut_area(&mut self, points: &[[f32; 3]], shut: bool) {
         for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
             nav.set_area(points, shut);
+        }
+    }
+
+    /// A pontoon bridge lies here now.
+    pub fn lay_bridge(&mut self, site: usize) {
+        /// How far it reaches onto the banks, cm.
+        const RAMP: f32 = 170.0;
+        let Some(site) = self.map.bridge_sites.get(site).cloned() else {
+            return;
+        };
+        let along = Vec2::from(site.along());
+        let [a, b] = site.ends().map(Vec2::from);
+        let c = oe_formats::e4m::DECK_CELL;
+        let r = (site.half[0] + site.half[1] + c) / c;
+        let (x, y) = (site.position[0] / c, site.position[1] / c);
+        for i in (x - r) as i32..=(x + r) as i32 {
+            for j in (y - r) as i32..=(y + r) as i32 {
+                let p = Vec2::new(i as f32 + 0.5, j as f32 + 0.5) * c;
+                let d = p - Vec2::new(site.position[0], site.position[1]);
+                if d.dot(along).abs() < site.half[0] && d.perp_dot(along).abs() < site.half[1] + c {
+                    let z = site.surface(&self.map, p.x, p.y);
+                    self.map.decks.insert((i, j), z);
+                }
+            }
+        }
+        // wide enough for the grid of the vehicles to have no gaps
+        for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
+            let half = site.half[1].min(nav.cell * 1.1);
+            nav.set_strip(a - along * RAMP, b + along * RAMP, half, true);
+        }
+        for nav in [&mut self.nav_boat, &mut self.nav_ship] {
+            nav.set_strip(a, b, site.half[1] + 90.0, false);
         }
     }
 
@@ -226,13 +264,10 @@ pub fn is_actor(obj: &oe_formats::e4m::MapObject) -> bool {
     p.contains("prototypes/vehicles/") && !p.contains("wreck") && (named || obj.route.is_some())
 }
 
-/// Interpret a row-major 3x3 rotation from the game files.
-///
-/// The game stores rotations as row-major matrices whose *rows* are the
-/// object's local axes (DirectX convention, row vectors), so as a column
-/// matrix for `M * v` it is the transpose.
+/// A 3x3 rotation of the game files, stored row by row: its first column
+/// is where the object's own x axis points.
 pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
-    Mat3::from_cols_array(m)
+    Mat3::from_cols_array(m).transpose()
 }
 
 struct ProtoInfo {
@@ -241,6 +276,8 @@ struct ProtoInfo {
     model: Option<usize>,
     parts: Vec<PartInfo>,
     lights: Vec<Arc<Light>>,
+    /// Its solid shapes, if the file has them.
+    solids: Option<Vec<oe_formats::e4p::Solid>>,
 }
 
 struct PartInfo {
@@ -258,6 +295,8 @@ struct Loader<'a> {
     model_index: HashMap<String, Option<usize>>,
     models: Vec<Arc<ModelAsset>>,
     lamps: Vec<Lamp>,
+    /// The object of the map being placed.
+    object: usize,
     stats: WorldStats,
 }
 
@@ -318,7 +357,7 @@ impl Loader<'_> {
                     .map(|p| {
                         // prototype parts store the matrix the other way
                         // round from map objects
-                        let rot = rotation_from_rows(&p.rotation).transpose();
+                        let rot = rotation_from_rows(&p.rotation);
                         let m =
                             Mat4::from_translation(Vec3::from(p.position)) * Mat4::from_mat3(rot);
                         PartInfo {
@@ -335,6 +374,7 @@ impl Loader<'_> {
                     flags: proto.int("Flags").unwrap_or(0),
                     model,
                     parts,
+                    solids: proto.solids(),
                     lights: proto.lights().into_iter().map(Arc::new).collect(),
                 }))
             }
@@ -367,8 +407,16 @@ impl Loader<'_> {
         };
         if let Some(mi) = info.model {
             let asset = &self.models[mi];
-            if depth == 0 && blocks_vehicles(proto, asset.bounds) {
-                let kind = proto.to_lowercase();
+            let kind = proto.to_lowercase();
+            // open houses have walls and doors of their own
+            let solids = info
+                .solids
+                .as_ref()
+                .filter(|_| !kind.contains("/openhouses/"));
+            if let Some(solids) = solids.filter(|_| depth == 0) {
+                let foot = |s| Footprint::from_solid(s, &transform);
+                blockers.extend(solids.iter().map(foot));
+            } else if depth == 0 && blocks_vehicles(proto, asset.bounds) {
                 let f = Footprint::from_bounds(asset.bounds, &transform);
                 if kind.contains("/trees/") {
                     // only the trunk is in the way, not the crown
@@ -401,11 +449,16 @@ impl Loader<'_> {
             self.stats.invisible += 1;
         }
         let instance = info.model.map(|_| out.len() - 1);
-        self.lamps.extend(info.lights.iter().map(|light| Lamp {
-            light: light.clone(),
-            transform,
-            instance,
-        }));
+        for light in &info.lights {
+            let glow = crate::vehicle::glow_colour(self.vfs, &mut self.textures, light);
+            self.lamps.push(Lamp {
+                light: light.clone(),
+                transform,
+                instance,
+                glow,
+                object: self.object,
+            });
+        }
         for part in &info.parts {
             self.place(
                 &part.prototype,
@@ -554,6 +607,7 @@ pub fn load_world(
         model_index: HashMap::new(),
         models: Vec::new(),
         lamps: Vec::new(),
+        object: 0,
         stats: WorldStats::default(),
     };
     let mut instances = Vec::new();
@@ -563,42 +617,7 @@ pub fn load_world(
     let total = map.objects.len().max(1);
     let mut actors = Vec::new();
     let mut houses = Vec::new();
-    for (i, obj) in map.objects.iter().enumerate() {
-        if i % 64 == 0 {
-            progress(0.1 + 0.75 * i as f32 / total as f32, "Loading objects");
-        }
-        if is_actor(obj) {
-            actors.push(i);
-            continue;
-        }
-        let t = Mat4::from_translation(Vec3::from(obj.position))
-            * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
-        let first = instances.len();
-        let kind = obj.prototype.to_lowercase();
-        if kind.contains("houses/") {
-            loader.place(&obj.prototype, t, 0, &mut instances, &mut blockers);
-            if kind.contains("/openhouses/") {
-                let n = houses.len();
-                houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
-            }
-            buildings.push((i, first..instances.len()));
-            continue;
-        }
-        let mut blocks = Vec::new();
-        loader.place(&obj.prototype, t, 0, &mut instances, &mut blocks);
-        let Some(info) = loader.prototype(&obj.prototype) else {
-            blockers.extend(blocks);
-            continue;
-        };
-        scenery.push(Scenery {
-            object: i,
-            flags: obj.flags.unwrap_or(info.flags),
-            instances: first..instances.len(),
-            bounds: info.model.map_or([0.0; 6], |m| loader.models[m].bounds),
-            blocks,
-        });
-    }
-
+    // bridges first: what stands on them is measured from there
     let spans: Vec<_> = map
         .objects
         .iter()
@@ -619,31 +638,88 @@ pub fn load_world(
         let c = oe_formats::e4m::DECK_CELL;
         let spans_something = deck.iter().any(|(k, z)| {
             let (x, y) = ((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c);
-            z - map.terrain_at(x, y) > 200.0
+            z - map.terrain_at(x, y) > 100.0
         });
         if spans_something {
             for (k, z) in deck {
+                // the ends of a bridge often lie buried in the banks
+                let (x, y) = ((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c);
+                if z < map.terrain_at(x, y) {
+                    continue;
+                }
                 let e = map.decks.entry(k).or_insert(z);
                 *e = e.max(z);
             }
         }
     }
 
-    progress(0.86, "Planning roads");
-    let mut nav = NavGrid::build(&map, &blockers, 150.0, 130.0);
-    let mut nav_person = NavGrid::build(&map, &blockers, 50.0, 18.0);
-    for c in &mut nav_person.cost {
-        if *c != crate::nav::BLOCKED {
-            *c = 10;
+    join_banks(&mut map);
+
+    for (i, obj) in map.objects.iter().enumerate() {
+        if i % 64 == 0 {
+            progress(0.1 + 0.75 * i as f32 / total as f32, "Loading objects");
         }
+        if is_actor(obj) {
+            actors.push(i);
+            continue;
+        }
+        let t = Mat4::from_translation(Vec3::from(obj.position))
+            * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
+        loader.object = i;
+        let first = instances.len();
+        let kind = obj.prototype.to_lowercase();
+        if kind.contains("houses/") {
+            let mut blocks = Vec::new();
+            loader.place(&obj.prototype, t, 0, &mut instances, &mut blocks);
+            settle(&map, &mut blocks);
+            blockers.extend(blocks);
+            if kind.contains("/openhouses/") {
+                let n = houses.len();
+                houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
+            }
+            buildings.push((i, first..instances.len()));
+            continue;
+        }
+        let mut blocks = Vec::new();
+        loader.place(&obj.prototype, t, 0, &mut instances, &mut blocks);
+        settle(&map, &mut blocks);
+        let Some(info) = loader.prototype(&obj.prototype) else {
+            blockers.extend(blocks);
+            continue;
+        };
+        scenery.push(Scenery {
+            object: i,
+            flags: obj.flags.unwrap_or(info.flags),
+            instances: first..instances.len(),
+            bounds: info.model.map_or([0.0; 6], |m| loader.models[m].bounds),
+            blocks,
+        });
     }
 
+    progress(0.86, "Planning roads");
     let terrains = vfs
         .read("Specs/terrain.xml")
         .map(|d| Terrains::parse(&decode_text(&d)))
         .ok()
         .filter(|t| !t.is_empty())
         .unwrap_or_default();
+    let shut = |who: &'static [&'static str]| {
+        let terrains = &terrains;
+        move |class: &str| {
+            who.iter().any(|w| terrains.allows(class, w) == Some(false))
+                || class.to_lowercase().contains("barricade")
+        }
+    };
+    let cars = shut(&["car", "squadcar"]);
+    let walkers = shut(&["squad"]);
+    let mut nav = NavGrid::build(&map, &blockers, 75.0, 115.0, 300.0, &cars);
+    let mut nav_person = NavGrid::build(&map, &blockers, 50.0, 18.0, 170.0, &walkers);
+    for c in &mut nav_person.cost {
+        if *c != crate::nav::BLOCKED && *c != crate::nav::OUTSIDE {
+            *c = 10;
+        }
+    }
+
     // boats don't sail through the quays either
     let places = stage_places(vfs, &map);
     blockers.extend(places.iter().filter_map(|o| {
@@ -728,6 +804,7 @@ pub fn load_world(
         nav_boat,
         nav_ship,
         dive_areas,
+        terrains,
         stages,
         ground_mips,
         decals,
@@ -808,6 +885,53 @@ fn stand_in(proto: &str, transform: &Mat4) -> Option<Footprint> {
     .1;
     let b = [-half[0], -half[1], 0.0, half[0], half[1], 300.0];
     Some(Footprint::from_bounds(b, transform))
+}
+
+/// Heights from the ground, for those that have their own.
+fn settle(map: &Map, blocks: &mut [Footprint]) {
+    for f in blocks {
+        if f.span != crate::nav::FULL_HEIGHT {
+            f.settle(map);
+        }
+    }
+}
+
+/// Close the narrow gaps between the end of a bridge and its bank.
+fn join_banks(map: &mut Map) {
+    const LEVEL: f32 = 60.0;
+    const REACH: i32 = 4;
+    let c = oe_formats::e4m::DECK_CELL;
+    let mut fill = Vec::new();
+    for (&(x, y), &z) in &map.decks {
+        for (dx, dy) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+        ] {
+            let at = |n: i32| (x + dx * n, y + dy * n);
+            if map.decks.contains_key(&at(1)) {
+                continue;
+            }
+            let bank = |n: i32| {
+                let k = at(n);
+                map.terrain_at((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c)
+            };
+            // the first spot on the other side that is as high as the bridge
+            let Some(n) = (1..=REACH).find(|n| (bank(*n) - z).abs() < LEVEL) else {
+                continue;
+            };
+            let end = bank(n);
+            fill.extend((1..n).map(|i| (at(i), z + (end - z) * i as f32 / n as f32)));
+        }
+    }
+    for (k, z) in fill {
+        map.decks.entry(k).or_insert(z);
+    }
 }
 
 /// A bridge for the road (nobody drives over the railway).
@@ -983,6 +1107,13 @@ fn water_mesh(map: &Map) -> (Vec<[f32; 8]>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objects_turn_the_way_the_editor_turned_them() {
+        // a quarter turn to the left, as a map stores it
+        let r = rotation_from_rows(&[0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!((r * Vec3::X - Vec3::Y).length() < 1e-6);
+    }
 
     #[test]
     fn triangulates_concave_polygon() {

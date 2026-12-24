@@ -110,11 +110,48 @@ pub struct Door {
     /// `ActionType`: 1 to 3 on vehicles (equipment, crew, patients), 16 to 18
     /// in houses; 17 is a locked door.
     pub action: i32,
+    /// `Type` 1: rolls up instead of swinging.
+    pub shutter: bool,
 }
 
 impl Door {
     pub fn locked(&self) -> bool {
         self.action == 17
+    }
+}
+
+/// A solid shape of an object, as its physics has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Solid {
+    /// Middle, relative to the object (as its model).
+    pub center: [f32; 3],
+    /// Half the size along its own axes.
+    pub half: [f32; 3],
+    /// Turned around x, y and z, in radians; z last.
+    pub turn: [f32; 3],
+    pub round: bool,
+}
+
+/// How a light flashes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flash {
+    /// It swells and fades this many half periods a second; 0 = steady.
+    pub frequency: f32,
+    /// Half periods it is ahead: 1 is opposite to 0.
+    pub offset: f32,
+    /// It is on while brighter than this (0..1); without a limit it does not
+    /// flash visibly.
+    pub limit: Option<f32>,
+}
+
+impl Flash {
+    /// Is it lit at this moment?
+    pub fn is_lit(&self, time: f32) -> bool {
+        let Some(limit) = self.limit.filter(|_| self.frequency > 0.0) else {
+            return true;
+        };
+        let turn = time * self.frequency + self.offset;
+        (1.0 + (turn * std::f32::consts::PI).sin()) * 0.5 >= limit.min(0.98)
     }
 }
 
@@ -125,15 +162,14 @@ pub struct Light {
     pub offset: [f32; 3],
     /// ARGB colour.
     pub color: u32,
-    /// Flashes per second; 0 = steady.
-    pub flash_frequency: f32,
-    /// Phase offset of the flashing (0..1).
-    pub flash_offset: f32,
+    pub flash: Flash,
     pub corona_size: f32,
     /// Light type as used by the game (e.g. 2 = blue light, 3 = headlight,
     /// 1 = rear light, 8/9 = indicators). Not fully mapped yet.
     pub kind: i32,
     pub corona: bool,
+    /// The picture of its glow, which gives the colour.
+    pub corona_picture: String,
     pub shines: Shines,
     /// Light that falls on what is below: the picture in
     /// `Textures/Lightmaps` and the corners it is stretched between.
@@ -160,15 +196,9 @@ fn points(n: &Node) -> Vec<[f32; 3]> {
 }
 
 impl Light {
-    /// Blue / emergency light: flashing and with a blue or red colour.
+    /// Part of the emergency lights ("Blaulicht").
     pub fn is_emergency(&self) -> bool {
-        let r = (self.color >> 16) & 0xFF;
-        let g = (self.color >> 8) & 0xFF;
-        let b = self.color & 0xFF;
-        self.flash_frequency > 0.0
-            && (b > r + 40 && b > g || r > g + 80 && r > b + 80)
-            && self.kind != 8
-            && self.kind != 9
+        self.kind == 2
     }
 }
 
@@ -311,6 +341,7 @@ impl Prototype {
                     angle: d.attr_f32("OpenAngle").unwrap_or(90.0),
                     entrance: d.attr_f32("Entrance").is_some_and(|v| v != 0.0),
                     action: d.attr_f32("ActionType").unwrap_or(0.0) as i32,
+                    shutter: d.attr_f32("Type") == Some(1.0),
                 });
                 out.push(Part {
                     steering,
@@ -329,6 +360,50 @@ impl Prototype {
             }
         }
         out
+    }
+
+    /// What nobody walks or drives through; `None` when the file does not say.
+    pub fn solids(&self) -> Option<Vec<Solid>> {
+        let physics = self.root.child("PhysicsObject")?;
+        let n = |c: &Node, k: &str| c.attr_f32(k).unwrap_or(0.0);
+        let open: Vec<(i32, i32)> = self
+            .root
+            .child("RouterCollisions")
+            .map(|r| {
+                r.children
+                    .iter()
+                    .filter(|c| c.attr_f32("collision") == Some(0.0))
+                    .map(|c| (n(c, "body") as i32, n(c, "geom") as i32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let named = |c: &&Node, k: &str| c.name.eq_ignore_ascii_case(k);
+        let moved = ["modelTransX", "modelTransY", "modelTransZ"].map(|k| n(physics, k));
+        let mut out = Vec::new();
+        let bodies = physics.children.iter().filter(|c| named(c, "RigidBody"));
+        for (b, body) in bodies.enumerate() {
+            let geoms = body.children.iter().filter(|c| named(c, "Geom"));
+            for (g, geom) in geoms.enumerate() {
+                if open.contains(&(b as i32, g as i32)) {
+                    continue;
+                }
+                let r = n(geom, "radius");
+                let half = if r > 0.0 {
+                    [r, r, n(geom, "length") / 2.0]
+                } else {
+                    ["width", "height", "length"].map(|k| n(geom, k) / 2.0)
+                };
+                let at = |i: usize, k: &str| moved[i] + n(body, k) + n(geom, k);
+                out.push(Solid {
+                    center: [at(0, "x"), at(1, "y"), at(2, "z")],
+                    half,
+                    // the names are those of an aeroplane standing on its tail
+                    turn: ["Yaw", "Pitch", "Roll"].map(|k| n(geom, k)),
+                    round: r > 0.0,
+                });
+            }
+        }
+        Some(out)
     }
 
     /// Houses: where a jump pad has to lie, relative to the house.
@@ -414,8 +489,12 @@ impl Prototype {
                         Some(Value::Int(c)) => *c as u32,
                         _ => 0xFFFF_FFFF,
                     },
-                    flash_frequency: l.attr_f32("flashfreq").unwrap_or(0.0),
-                    flash_offset: l.attr_f32("flashoffs").unwrap_or(0.0),
+                    flash: Flash {
+                        frequency: l.attr_f32("flashfreq").unwrap_or(0.0),
+                        offset: l.attr_f32("flashoffs").unwrap_or(0.0),
+                        limit: on("capintensity").then(|| l.attr_f32("ilimit").unwrap_or(0.5)),
+                    },
+                    corona_picture: l.attr_str("coronatex").unwrap_or("").to_string(),
                     corona_size: l.attr_f32("coronasize").unwrap_or(20.0),
                     kind: l.attr_f32("lighttype").unwrap_or(0.0) as i32,
                     corona: l.attr_f32("corona").unwrap_or(1.0) != 0.0,
@@ -494,8 +573,12 @@ pub(crate) mod tests {
         let blue = Light {
             offset: [0.0; 3],
             color: (-16112756i32) as u32, // as in itw.e4p
-            flash_frequency: 2.0,
-            flash_offset: 0.3,
+            flash: Flash {
+                frequency: 2.0,
+                offset: 0.3,
+                limit: Some(0.7),
+            },
+            corona_picture: String::new(),
             corona_size: 70.0,
             kind: 2,
             corona: true,
@@ -510,11 +593,19 @@ pub(crate) mod tests {
             ..blue.clone()
         };
         assert!(!indicator.is_emergency());
-        let steady = Light {
-            flash_frequency: 0.0,
-            ..blue
+        let at = |f: &Flash, t: i32| f.is_lit(t as f32 / 1000.0);
+        let lit = (0..1000).filter(|t| at(&blue.flash, *t)).count();
+        assert!((250..450).contains(&lit), "{lit}");
+        let other = Flash {
+            offset: 1.3,
+            ..blue.flash
         };
-        assert!(!steady.is_emergency());
+        assert!((0..3000).all(|t| !(at(&blue.flash, t) && at(&other, t))));
+        let steady = Flash {
+            frequency: 0.0,
+            ..blue.flash
+        };
+        assert!((0..100).all(|t| at(&steady, t)));
     }
 
     #[test]

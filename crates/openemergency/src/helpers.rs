@@ -448,9 +448,19 @@ impl App {
             return;
         };
         let mut dropped = Vec::new();
+        // maps have thousands of things and hundreds of persons
+        let loads: Vec<(u32, usize)> = self
+            .things
+            .list
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.gone)
+            .filter_map(|(n, t)| Some((t.on?, n)))
+            .collect();
         for i in 0..self.persons.len() {
             let p = &self.persons[i];
-            let Some(t) = self.things.carried(p.id) else {
+            let load = loads.iter().find(|l| l.0 == p.id);
+            let Some(t) = load.map(|l| &self.things.list[l.1]) else {
                 if p.pulls {
                     self.persons[i].pulls = false;
                 }

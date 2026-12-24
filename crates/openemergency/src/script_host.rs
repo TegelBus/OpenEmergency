@@ -944,6 +944,70 @@ impl ScriptWorld<'_> {
         flag >= 1 << 16 && bits as i64 & flag != 0
     }
 
+    /// The nearest place to `at`, within `reach`, where `who` stands clear of
+    /// everything else.
+    fn free_spot(&self, who: i64, at: Vec2, reach: f32) -> Option<Vec2> {
+        let vehicle = match self.find(who) {
+            Ent::Vehicle(i) => Some(i),
+            _ => None,
+        };
+        let (nav, size) = match vehicle {
+            Some(i) => {
+                let v = &self.vehicles[i];
+                (self.world.nav_for(v.asset.mover), v.asset.size.x * 0.5)
+            }
+            None => (&self.world.nav_person, 20.0),
+        };
+        let clear = |p: Vec2| {
+            nav.is_free(p)
+                && self.vehicles.iter().all(|v| {
+                    let stands = v.destination().unwrap_or(v.position);
+                    v.id as i64 == who || v.hidden || {
+                        let from = glam::Mat4::from_translation(stands.extend(0.0))
+                            * glam::Mat4::from_rotation_z(v.heading);
+                        let q = from.inverse().transform_point3(p.extend(0.0)) - v.asset.center;
+                        let half = v.asset.size * 0.5;
+                        let gap = Vec2::new(q.x.abs() - half.x, q.y.abs() - half.y);
+                        gap.max(Vec2::ZERO).length() > size * 0.7
+                    }
+                })
+                && (vehicle.is_some()
+                    || self.persons.iter().all(|x| {
+                        x.id as i64 == who || !x.on_foot() || x.position.distance(p) > 45.0
+                    }))
+        };
+        let step = if vehicle.is_some() { 60.0 } else { 45.0 };
+        let rings = (reach.clamp(0.0, 3000.0) / step) as usize;
+        (0..=rings).find_map(|r| {
+            let n = (r * 6).max(1);
+            (0..n)
+                .map(|k| {
+                    let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                    at + Vec2::from_angle(a) * (r as f32 * step)
+                })
+                .find(|p| clear(*p))
+        })
+    }
+
+    /// Can this helicopter land there?
+    fn room_to_land(&self, vehicle: usize, at: Vec2) -> bool {
+        let r = self.vehicles[vehicle].asset.size.truncate().max_element() * 0.35;
+        let free = (0..8)
+            .map(|k| at + Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * r)
+            .chain([at])
+            .all(|p| {
+                self.world.nav_person.is_free(p) && self.world.map.water_at(p.x, p.y).is_none()
+            });
+        let shut = self.world.map.areas.iter().any(|a| {
+            self.world.terrains.allows(&a.class, "helilanding") == Some(false)
+                && oe_formats::e4m::inside(&a.points, at.x, at.y)
+        });
+        free && !shut
+            && self.vehicles.iter().enumerate().all(|(n, v)| {
+                n == vehicle || v.hidden || v.position.distance(at) > r + v.asset.size.x * 0.4
+            })
+    }
+
     /// Room for a boat at this landing stage (and a road next to it)?
     fn stage_free(&self, stage: usize, road: bool) -> bool {
         let s = &self.world.stages[stage];
@@ -1167,6 +1231,14 @@ impl ScriptWorld<'_> {
                 Some(Action::Move(self.command_pos.truncate()))
             }
             Some(Value::Handle { id: t, .. }) => Some(Action::MoveToObject(*t as u32)),
+            Some(Value::Int(site))
+                if self.consts.get("TARGET_INSTALL_FGRB") == args.get(2).map(|v| v.as_int()) =>
+            {
+                let site = self.world.map.bridge_sites.get((*site).max(0) as usize);
+                let from = self.position_of(id).unwrap_or_default().truncate();
+                site.and_then(|s| crate::app::bridge::place_of_truck(self.world, s, from))
+                    .map(Action::Move)
+            }
             Some(Value::Int(stage)) => usize::try_from(*stage)
                 .ok()
                 .and_then(|i| self.world.stages.get(i)?.road)
@@ -1362,7 +1434,18 @@ impl Host for ScriptWorld<'_> {
                     });
                 Value::Bool(burning)
             }
-            ("Game", "FindAvailablePosition") => Value::Bool(true),
+            // moves the position to where there is room for it
+            ("Game", "FindAvailablePosition" | "FindFreePosition") => {
+                let who = args.first().map_or(-1, |v| v.handle_id());
+                let reach = args.get(2).map_or(500.0, |v| v.as_float()) as f32;
+                let at = args.get(1).and_then(vec2);
+                let spot = at.and_then(|at| self.free_spot(who, at, reach));
+                if let (Some(p), Some(a)) = (spot, args.get_mut(1)) {
+                    let z = self.world.map.height_at(p.x, p.y);
+                    *a = vec3_value(p.extend(z));
+                }
+                Value::Bool(spot.is_some())
+            }
             ("Game", "GetNumActors") => {
                 let n = args.first().map(|v| v.as_str()).unwrap_or_default();
                 Value::Int(self.named(&n, false, true).len() as i64)
@@ -1391,6 +1474,10 @@ impl Host for ScriptWorld<'_> {
                 let road = args.first().is_some_and(|v| v.truthy());
                 Value::Bool((0..self.world.stages.len()).any(|i| self.stage_free(i, road)))
             }
+            ("Game", "ExistsFreeBridgeInstallPoint") => Value::Bool(
+                (0..self.world.map.bridge_sites.len())
+                    .any(|i| self.things.bridges.iter().all(|b| b.0 != i)),
+            ),
             ("Game", "ExistsFreeFMB") => Value::Bool(self.vehicles.iter().any(|v| {
                 v.asset.mover == oe_assets::Mover::Boat
                     && !v.leaving
@@ -1525,7 +1612,6 @@ impl Host for ScriptWorld<'_> {
                 let n = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 self.create_vehicle(&proto, &n)
             }
-            ("Game", "FindFreePosition") => Value::Bool(true),
             ("Game", "AddToGroup") => {
                 let id = args.first().map_or(-1, |v| v.handle_id());
                 let g = args.get(1).map_or(0, |v| v.as_int()).clamp(0, 9) as usize;
@@ -1750,13 +1836,26 @@ impl Host for ScriptWorld<'_> {
                         Some(v.transform.transform_point3(basket_step(v)))
                     }
                     Ent::Vehicle(i) => {
-                        // the equipment comes out at the back
                         let v = &self.vehicles[i];
-                        Some(v.transform.transform_point3(Vec3::new(
+                        let inside = v.transform.inverse().transform_point3(from).truncate();
+                        let want = args.get(1).map(|v| v.as_int());
+                        let mut is = |n: &str| want.is_some() && want == self.consts.get(n);
+                        let kind = if is("TARGET_EQUIPMENTDOOR") || is("TARGET_SHEARSDOOR") {
+                            crate::vdoors::EQUIPMENT
+                        } else if is("TARGET_PASSENGERDOOR") {
+                            crate::vdoors::PERSON
+                        } else {
+                            crate::vdoors::SPECIAL
+                        };
+                        let door = crate::vdoors::spot(&v.asset, kind, inside)
+                            .filter(|_| !v.flies && !v.is_boat());
+                        let door = door.map(|d| v.transform.transform_point3(d.extend(0.0)));
+                        // without doors it all comes out at the back
+                        door.or(Some(v.transform.transform_point3(Vec3::new(
                             v.asset.center.x - v.asset.size.x * 0.5 - 45.0,
                             0.0,
                             0.0,
-                        )))
+                        ))))
                     }
                     _ => self.position_of(id),
                 };
@@ -2205,6 +2304,10 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionStopUseCannon" => return Ok(self.push(id, args, Action::StopUseCannon)),
             "PushActionInstall" => {
+                if let Some(Value::Int(site)) = args.get(1) {
+                    let site = (*site).max(0) as usize;
+                    return Ok(self.push(id, args, Action::LayBridge(site)));
+                }
                 let t = args.get(1).map_or(-1, |v| v.handle_id());
                 let a = self
                     .house_of(t)
@@ -2437,6 +2540,17 @@ impl Host for ScriptWorld<'_> {
                     .push(crate::audio::SoundRequest::Attach(s, id));
                 return Ok(Value::Void);
             }
+            "EnableSpecialLights" if matches!(ent, Ent::Object) => {
+                let id = id as u32;
+                if args.first().is_none_or(|v| v.truthy()) {
+                    self.things.lit.insert(id);
+                } else {
+                    self.things.lit.remove(&id);
+                }
+                return Ok(Value::Void);
+            }
+            // it stops with `Audio::StopSample`, and no other actor has it
+            "UnattachSound" => return Ok(Value::Void),
             "IsCarried" if self.things.get(id).is_some() => {
                 let on = self.things.get(id).is_some_and(|t| t.on.is_some());
                 return Ok(Value::Bool(on));
@@ -2605,7 +2719,26 @@ impl ScriptWorld<'_> {
             })),
             "IsBasketEmpty" => Value::Bool(self.basket_of(vid).is_none()),
             "IsBucketUp" => Value::Bool(self.vehicles[i].bucket.as_ref().is_none_or(|b| !b.down)),
-            "IsFGRBEmpty" => Value::Bool(true),
+            "IsFGRBEmpty" => {
+                Value::Bool(!self.vehicles[i].bridge_layer() || self.vehicles[i].boat_gone)
+            }
+            "GetBridgeInstallPoint" => {
+                /// How far beside it one may click, cm.
+                const NEAR: f32 = 400.0;
+                let c = |k: usize| args.get(k).map_or(0.0, |v| v.as_float()) as f32;
+                let at = glam::Vec2::new(c(0), c(1));
+                let sites = self.world.map.bridge_sites.iter().enumerate();
+                let free = sites.filter(|(i, _)| self.things.bridges.iter().all(|b| b.0 != *i));
+                let found = free
+                    .map(|(i, s)| {
+                        let [a, b] = s.ends().map(glam::Vec2::from);
+                        let t = (at - a).dot(b - a) / (b - a).length_squared().max(1.0);
+                        (i, at.distance(a.lerp(b, t.clamp(0.0, 1.0))))
+                    })
+                    .filter(|f| f.1 < NEAR)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                Value::Int(found.map_or(-1, |f| f.0 as i64))
+            }
             "SetMaxTransports" => {
                 self.vehicles[i].transports =
                     args.first().map_or(0, |v| v.as_int()).max(0) as usize;
@@ -2700,11 +2833,22 @@ impl ScriptWorld<'_> {
                 self.vehicles[i].siren = args.first().is_none_or(|v| v.truthy());
                 Value::Void
             }
-            "EnableSpecialLights" | "EnableHeadLights" | "EnableBlinker" | "EnableBrakeLights" => {
-                if name == "EnableSpecialLights" {
-                    self.vehicles[i].light_on = args.first().is_none_or(|v| v.truthy());
-                }
+            "EnableSpecialLights" => {
+                self.vehicles[i].light_on = args.first().is_none_or(|v| v.truthy());
                 Value::Void
+            }
+            "EnableBlinker" => {
+                self.vehicles[i].blinker = args.first().map_or(0, |v| v.as_int());
+                Value::Void
+            }
+            "EnableHeadLights" | "EnableBrakeLights" => Value::Void,
+            // which way it would stand there, in degrees; -1: no room
+            "GetValidLandingAngle" => {
+                let at = args.get(1).and_then(vec2);
+                let at = at.unwrap_or(self.command_pos.truncate());
+                let turned = self.vehicles[i].heading.to_degrees().rem_euclid(360.0);
+                let ok = self.room_to_land(i, at);
+                Value::Float(if ok { turned as f64 } else { -1.0 })
             }
             "GetSpeed" => Value::Float(self.vehicles[i].speed as f64),
             "SetSpeed" => {
@@ -2775,8 +2919,15 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            "PlayAnimOpenDoor" | "PlayAnimCloseDoor" | "AttachSound" | "UnattachSound"
-            | "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
+            "PlayAnimOpenDoor" | "PlayAnimCloseDoor" => {
+                let kind = args.first().map_or(0, |v| v.as_int()) as i32;
+                let secs = args.get(1).map_or(1.0, |v| v.as_float()) as f32;
+                let v = &mut self.vehicles[i];
+                v.doors
+                    .set(&v.asset, kind, name == "PlayAnimOpenDoor", secs);
+                Value::Void
+            }
+            "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
             _ => {
                 let _ = id;
                 self.unknown(name)

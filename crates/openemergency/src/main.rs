@@ -19,6 +19,7 @@ mod renderer;
 mod script_host;
 mod things;
 mod units;
+mod vdoors;
 mod viewer;
 mod world_renderer;
 

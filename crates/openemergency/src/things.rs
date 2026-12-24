@@ -163,6 +163,8 @@ impl Thing {
 
 #[derive(Default)]
 pub struct Things {
+    /// Objects whose special lights a script switched on.
+    pub lit: std::collections::BTreeSet<u32>,
     pub list: Vec<Thing>,
     by_id: HashMap<u32, usize>,
     /// Instances of the map that are not where they were.
@@ -172,6 +174,10 @@ pub struct Things {
     unseen: HashSet<u32>,
     /// Changes for the route grids: what, and whether it is there now.
     pub changes: Vec<(Vec<Footprint>, bool)>,
+    /// Pontoon bridges: which place of the map, and for how long already.
+    pub bridges: Vec<(usize, f32)>,
+    /// Those that were just finished.
+    pub new_bridges: Vec<usize>,
 }
 
 impl Things {
@@ -488,6 +494,8 @@ mod tests {
                 axis_x: Vec2::X,
                 axis_y: Vec2::Y,
                 half: Vec2::new(100.0, 50.0),
+                span: (0.0, 80.0),
+                ground: 0.0,
             }],
             script: Default::default(),
         });

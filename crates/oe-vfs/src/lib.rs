@@ -110,7 +110,30 @@ impl Vfs {
 
     /// Find the real path of a game file.
     pub fn resolve(&self, path: &str) -> Option<&Path> {
-        self.resolve_with_origin(path).map(|(p, _)| p)
+        self.resolve_with_origin(path)
+            .map(|(p, _)| p)
+            .or_else(|| self.moved_prototype(path))
+    }
+
+    /// Mods sometimes name a prototype in a folder it is not in (any more):
+    /// the one of the same kind and name will be meant.
+    fn moved_prototype(&self, path: &str) -> Option<&Path> {
+        let key = normalize(path);
+        let mut parts = key.splitn(3, '/');
+        let (top, kind) = (parts.next()?, parts.next()?);
+        let name = key.rsplit('/').next()?;
+        if top != "prototypes" || !name.ends_with(".e4p") {
+            return None;
+        }
+        let place = format!("{top}/{kind}/");
+        let end = format!("/{name}");
+        self.layers.iter().find_map(|l| {
+            l.files
+                .iter()
+                .filter(|(k, _)| k.starts_with(&place) && k.ends_with(&end))
+                .min_by_key(|(k, _)| *k)
+                .map(|(_, p)| p.as_path())
+        })
     }
 
     pub fn resolve_with_origin(&self, path: &str) -> Option<(&Path, Origin<'_>)> {

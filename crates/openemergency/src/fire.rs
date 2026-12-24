@@ -251,8 +251,7 @@ impl Fires {
                         .parts()
                         .into_iter()
                         .map(|part| {
-                            let rot =
-                                oe_assets::world::rotation_from_rows(&part.rotation).transpose();
+                            let rot = oe_assets::world::rotation_from_rows(&part.rotation);
                             (
                                 part.prototype,
                                 Mat4::from_translation(Vec3::from(part.position))

@@ -230,13 +230,21 @@ impl App {
     }
 
     fn tool_model(&mut self, file: &str) -> Option<Arc<oe_assets::ModelAsset>> {
-        if let Some(m) = self.tools.get(file) {
+        // the prototype says which model, so mods can replace it
+        self.model_of_prototype(&format!("mod:Prototypes/Objects/Equipment/{file}.e4p"))
+    }
+
+    /// The model of a prototype, loaded once.
+    pub(super) fn model_of_prototype(
+        &mut self,
+        prototype: &str,
+    ) -> Option<Arc<oe_assets::ModelAsset>> {
+        if let Some(m) = self.tools.get(prototype) {
             return m.clone();
         }
         let vfs = self.vfs.clone()?;
-        // the prototype says which model, so mods can replace it
         let path = vfs
-            .read(&format!("mod:Prototypes/Objects/Equipment/{file}.e4p"))
+            .read(prototype)
             .ok()
             .and_then(|d| oe_formats::e4p::Prototype::parse(&d).ok())
             .and_then(|p| p.model_name().map(str::to_string));
@@ -246,7 +254,7 @@ impl App {
         let model = path
             .and_then(|p| oe_assets::load_model(&vfs, textures, &p).ok())
             .map(Arc::new);
-        self.tools.insert(file.to_string(), model.clone());
+        self.tools.insert(prototype.to_string(), model.clone());
         model
     }
 }

@@ -1,0 +1,589 @@
+//! (test) Play the game from the command line: `--scenario play` with the
+//! steps in `OE_DO`, separated by semicolons. (Part of `App`.)
+//!
+//! - `sel <what>` selects a unit, `add <what>` one more, `out` lets a crew
+//!   get out, `crew` selects everybody on foot nearby;
+//! - `cmd <command> [<what>]` gives an order, `click <what>` is a right
+//!   click there, `ground <x>,<y>` one on the ground, from the selection;
+//! - `wait <seconds>`, `list` shows the orders there are, `state [<what>]`
+//!   how things are, `look <what>` points the camera there;
+//! - `trial <n> <of>` tries every order of the units on many targets (one
+//!   part of the units), to find what scripts need and do not get;
+//! - `alarms <n> <of>` gives (one part of) the alarms of a mod, one after
+//!   the other, and sends whoever came back to the station;
+//! - `nav <what>` draws where vehicles (`#`: not) and persons (`+`: only
+//!   they) can go there;
+//! - `event <tag>` lets something happen (free play), `burn <what>` sets
+//!   something on fire, `hurt <what>` injures somebody, `time <hh:mm>`.
+//!
+//! `<what>` is an id, `me`, or a part of the name or the prototype of the
+//! nearest vehicle, person or object.
+
+use super::*;
+
+impl App {
+    fn play_step(&mut self, secs: f32) {
+        for _ in 0..(secs * 30.0) as usize {
+            self.simulate(1.0 / 30.0);
+        }
+    }
+
+    /// Where the selection is, or the camera looks.
+    fn play_from(&self) -> V2 {
+        let id = self.selected_ids().first().copied();
+        id.and_then(|id| self.place_of(id))
+            .map_or(self.camera.target, |m| m.w_axis.truncate())
+            .truncate()
+    }
+
+    /// Id and place of what is meant.
+    fn play_find(&self, what: &str) -> Option<(i64, Vec3)> {
+        let from = self.play_from();
+        let mut found: Vec<(i64, Vec3, bool)> = Vec::new();
+        if let Ok(id) = what.parse::<i64>() {
+            let at = self.place_of(id as u32)?;
+            return Some((id, at.w_axis.truncate()));
+        }
+        // a spot on the ground
+        if let Some((x, y)) = what.strip_prefix('@').and_then(|w| w.split_once(',')) {
+            let (x, y) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+            let z = self.world.as_ref()?.map.top_at(x, y);
+            return Some((FLOOR_ID, Vec3::new(x, y, z)));
+        }
+        if what == "me" {
+            let id = *self.selected_ids().first()?;
+            return Some((id as i64, self.place_of(id)?.w_axis.truncate()));
+        }
+        let what = what.to_lowercase();
+        let named = |n: &str| n.eq_ignore_ascii_case(&what);
+        let is = |p: &str| p.to_lowercase().contains(&what);
+        for v in &self.vehicles {
+            if named(&v.name) || is(&v.asset.prototype) || is(&v.unit) {
+                let at = v.position.extend(v.transform.w_axis.z);
+                found.push((v.id as i64, at, named(&v.name)));
+            }
+        }
+        for p in self.persons.iter().filter(|p| p.on_foot()) {
+            if named(&p.name) || is(&p.asset.prototype) || is(&p.unit) {
+                let at = p.position.extend(p.transform.w_axis.z);
+                found.push((p.id as i64, at, named(&p.name)));
+            }
+        }
+        for t in self.things.list.iter().filter(|t| !t.gone) {
+            if is(&t.prototype) {
+                found.push((t.id as i64, t.transform.w_axis.truncate(), false));
+            }
+        }
+        for d in &self.dummies {
+            if named(&d.name) || is(&d.name) {
+                found.push((d.id as i64, d.position, named(&d.name)));
+            }
+        }
+        if let Some(w) = &self.world {
+            for h in &w.houses {
+                let o = &w.map.objects[h.object];
+                if named(&o.name) || is(&o.prototype) {
+                    let id = crate::fire::OBJECT_ID_BASE as i64 + h.object as i64;
+                    found.push((id, Vec3::from(o.position), named(&o.name)));
+                }
+            }
+        }
+        if what == "fire" {
+            for o in &self.fires.objects {
+                if self.fires.is_burning(o.id() as i64) {
+                    found.push((o.id() as i64, o.center, true));
+                }
+            }
+        }
+        let far = |p: &Vec3| p.truncate().distance(from);
+        found
+            .into_iter()
+            .min_by(|a, b| (!a.2, far(&a.1)).partial_cmp(&(!b.2, far(&b.1))).unwrap())
+            .map(|f| (f.0, f.1))
+    }
+
+    fn play_state(&self, id: i64) -> String {
+        let lit = |m: &std::collections::HashMap<String, bool>| {
+            let mut on: Vec<_> = m.iter().map(|(k, v)| format!("{k}={}", *v as u8)).collect();
+            on.sort();
+            on.join(" ")
+        };
+        if let Some(v) = self.vehicles.iter().find(|v| v.id as i64 == id) {
+            let inside: Vec<&str> = self
+                .persons
+                .iter()
+                .filter(|p| p.in_vehicle == Some(v.id))
+                .map(|p| p.unit.as_str())
+                .collect();
+            return format!(
+                "vehicle {} \"{}\" {} at ({:.0}, {:.0}) turned {:.0}, speed {:.0}/{:.0}, blue {} light {} blink {} siren {} hidden {} doing {} (+{}), inside [{}], parts [{}], energy {:.0}, wreck {}, corner {}/{} at {:?}, held {:.1}, squeeze {:.1}, installed {}",
+                v.id, v.name, v.asset.prototype.rsplit('/').next().unwrap_or(""),
+                v.position.x, v.position.y, v.heading.to_degrees(), v.speed, v.max_speed,
+                v.blue_lights as u8, v.light_on as u8, v.blinker, v.siren as u8, v.hidden as u8,
+                v.actions.current_name(), v.actions.queue.len(),
+                inside.join(","), lit(&v.script.children), v.energy, v.wreck,
+                v.next, v.path.len(), v.path.get(v.next).map(|p| p.round()), v.held, v.squeeze, v.installed
+            );
+        }
+        if let Some(p) = self.persons.iter().find(|p| p.id as i64 == id) {
+            return format!(
+                "person {} \"{}\" {} at ({:.0}, {:.0}, {:.0}) anim {}, holds {}, hose {:?}, in {:?}, house {:?}, doing {} (+{}), life {:.0} hurt {} held by {:?}/{:?}, role {}, hidden {}, parts [{}]",
+                p.id, p.name, p.asset.prototype.rsplit('/').next().unwrap_or(""),
+                p.position.x, p.position.y, p.transform.w_axis.z, p.anim,
+                p.equipment, p.hose, p.in_vehicle, p.house, p.actions.current_name(),
+                p.actions.queue.len(), p.health.life, p.health.injured as u8,
+                p.carried_by, p.arrested_by, p.role, p.hidden as u8,
+                lit(&p.script.children)
+            );
+        }
+        if let Some(t) = self.things.get(id) {
+            let at = t.transform.w_axis;
+            return format!(
+                "thing {id} {} at ({:.0}, {:.0}, {:.0}) gone {} hidden {} burning {}",
+                t.prototype,
+                at.x,
+                at.y,
+                at.z,
+                t.gone,
+                t.hidden,
+                self.fires.is_burning(id)
+            );
+        }
+        match self.place_of(id as u32) {
+            Some(at) => format!("{id} at {}", at.w_axis.truncate().round()),
+            None => format!("{id}: nothing"),
+        }
+    }
+
+    /// The nearest targets of many kinds.
+    fn trial_targets(&self) -> Vec<(i64, Vec3)> {
+        let from = self.play_from();
+        let far = |p: &Vec3| p.truncate().distance(from);
+        let nearest = |all: Vec<(i64, Vec3)>| {
+            all.into_iter()
+                .min_by(|a, b| far(&a.1).total_cmp(&far(&b.1)))
+        };
+        let mut found: Vec<Option<(i64, Vec3)>> = Vec::new();
+        for ours in [true, false] {
+            let all = self.vehicles.iter().filter(|v| v.selectable == ours);
+            found.push(nearest(all.map(|v| (v.id as i64, v.center())).collect()));
+        }
+        for role in 0..8 {
+            for hurt in [true, false] {
+                let all = self.persons.iter().filter(|p| p.on_foot() && !p.hidden);
+                let all = all.filter(|p| p.role == role && p.health.injured == hurt);
+                let at = |p: &Person| (p.id as i64, p.transform.w_axis.truncate());
+                found.push(nearest(all.map(at).collect()));
+            }
+        }
+        found.push(self.play_find("fire"));
+        found.push(self.play_find("hydrant"));
+        found.push(self.play_find("tree"));
+        let ground = (from + V2::new(300.0, 200.0)).extend(0.0);
+        found.push(Some((FLOOR_ID, ground)));
+        let mut found: Vec<_> = found.into_iter().flatten().collect();
+        found.dedup_by_key(|f| f.0);
+        found
+    }
+
+    /// Try all orders of the selected unit.
+    fn trial_of(&mut self, said: &mut Vec<String>) {
+        let Some(me) = self.selected_ids().first().copied() else {
+            return;
+        };
+        let names = self.unit_commands(me);
+        let mut idle = Vec::new();
+        for name in names {
+            let mut done = 0;
+            for (id, at) in self.trial_targets() {
+                self.selected = None;
+                self.selected_persons.clear();
+                if self.persons.iter().any(|p| p.id == me) {
+                    self.selected_persons.push(me);
+                } else {
+                    self.selected = Some(me);
+                }
+                if self.run_command(&name, Some(id), at) {
+                    done += 1;
+                    self.play_step(2.0);
+                }
+                if done > 2 {
+                    break;
+                }
+            }
+            let own = self.place_of(me).map(|m| m.w_axis.truncate());
+            if let Some(at) = own {
+                self.selected = self.vehicles.iter().any(|v| v.id == me).then_some(me);
+                if self.run_command(&name, Some(me as i64), at) {
+                    done += 1;
+                    self.play_step(3.0);
+                }
+            }
+            if done == 0 {
+                idle.push(name);
+            }
+        }
+        said.push(idle.join(" "));
+    }
+
+    /// `only`: just this one, and tell how it goes.
+    fn alarms(&mut self, n: usize, of: usize, only: Option<&str>) -> String {
+        let mut all: Vec<(String, u32)> = Vec::new();
+        let ids = self.vehicles.iter().map(|v| v.id);
+        let ids: Vec<u32> = ids.chain(self.persons.iter().map(|p| p.id)).collect();
+        for id in ids {
+            for c in self.unit_commands(id) {
+                if c.to_lowercase().starts_with("alarm") && all.iter().all(|a| a.0 != c) {
+                    all.push((c, id));
+                }
+            }
+        }
+        all.sort();
+        if let Some(only) = only {
+            all.retain(|a| a.0 == only);
+        }
+        let to = self.camera.target;
+        let mut said = vec![format!("{} alarms", all.len())];
+        for (name, who) in all.into_iter().skip(n).step_by(of.max(1)) {
+            self.selected = None;
+            self.selected_persons.clear();
+            if self.persons.iter().any(|p| p.id == who) {
+                self.selected_persons.push(who);
+            } else {
+                self.selected = Some(who);
+            }
+            let from: Vec<(u32, V2)> = self.vehicles.iter().map(|v| (v.id, v.position)).collect();
+            let people = self.persons.len();
+            let ok = self.run_command(&name, Some(FLOOR_ID), to);
+            let heard = self.toast.take().map(|t| t.0);
+            if !ok {
+                said.push(format!("{name}: no {}", heard.unwrap_or_default()));
+                continue;
+            }
+            // whoever was sent and not on the way before
+            let mut mine: Vec<u32> = Vec::new();
+            for _ in 0..16 {
+                self.play_step(5.0);
+                if !mine.is_empty() {
+                    break;
+                }
+                let moved = |v: &&Vehicle| {
+                    let was = from.iter().find(|f| f.0 == v.id);
+                    v.selectable && was.is_none_or(|f| f.1.distance(v.position) > 50.0)
+                };
+                mine = self.vehicles.iter().filter(moved).map(|v| v.id).collect();
+            }
+            let new = self.persons.len() - people.min(self.persons.len());
+            for _ in 0..50 {
+                self.play_step(2.0);
+                if only.is_some() {
+                    let all: Vec<String> =
+                        mine.iter().map(|i| self.play_state(*i as i64)).collect();
+                    said.extend(all);
+                }
+                let still = |v: &Vehicle| v.is_moving() || !v.actions.is_idle();
+                if !self
+                    .vehicles
+                    .iter()
+                    .any(|v| mine.contains(&v.id) && still(v))
+                {
+                    break;
+                }
+            }
+            let mut line = format!("{name}: +{new} persons");
+            for id in mine {
+                let Some(v) = self.vehicles.iter().find(|v| v.id == id) else {
+                    continue;
+                };
+                let left = v.position.distance(to.truncate());
+                let inside = self.persons.iter().filter(|p| p.rides_in(id)).count();
+                line += &format!(", {} {:.0} m off with {inside}", v.name, left / 100.0);
+                let post = from.iter().find(|f| f.0 == id).map(|f| f.1);
+                self.selected_persons.clear();
+                self.selected = Some(id);
+                if self.run_command("ParkAtBase", Some(id as i64), to) {
+                    for _ in 0..50 {
+                        self.play_step(2.0);
+                        if only.is_some() {
+                            said.push(format!("back: {}", self.play_state(id as i64)));
+                        }
+                        let v = self.vehicles.iter().find(|v| v.id == id);
+                        if v.is_none_or(|v| !v.is_moving() && v.actions.is_idle()) {
+                            break;
+                        }
+                    }
+                    let v = self.vehicles.iter().find(|v| v.id == id);
+                    line += &match (v, post) {
+                        (Some(v), Some(p)) => {
+                            let inside = self.persons.iter().filter(|p| p.rides_in(id)).count();
+                            format!(
+                                " (back, {:.0} m from its place, {inside} inside)",
+                                v.position.distance(p) / 100.0
+                            )
+                        }
+                        (Some(_), None) => " (back)".into(),
+                        _ => " (gone)".into(),
+                    };
+                } else {
+                    line += " (no way back)";
+                }
+            }
+            if let Some(h) = heard {
+                line += &format!(" [{h}]");
+            }
+            said.push(line);
+        }
+        said.join("\n")
+    }
+
+    fn trial(&mut self, n: usize, of: usize) -> String {
+        let mut said = Vec::new();
+        let mut asked: std::collections::BTreeSet<String> = Default::default();
+        for i in (0..self.catalog.len()).skip(n).step_by(of.max(1)) {
+            let at = self.camera.target;
+            self.order_unit(i, at);
+            let name = self.catalog[i].name.clone();
+            let Some(v) = self.vehicles.last().map(|v| v.id) else {
+                continue;
+            };
+            if self.selected != Some(v) {
+                continue;
+            }
+            self.play_one("place", "");
+            let mut said_here = Vec::new();
+            let before = self.unknown.clone();
+            self.play_one("out", "");
+            let mut crew = self.selected_persons.clone();
+            crew.dedup_by_key(|id| {
+                self.persons
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.unit.clone())
+            });
+            for p in crew.into_iter().take(3) {
+                self.selected = None;
+                self.selected_persons = vec![p];
+                self.trial_of(&mut said_here);
+            }
+            self.selected_persons.clear();
+            self.selected = Some(v);
+            self.trial_of(&mut said_here);
+            asked.extend(self.unknown.difference(&before).cloned());
+            said.push(format!("{name}: {}", said_here.join(" | ")));
+            let last = self.vehicles.len();
+            self.vehicles.retain(|x| x.id != v);
+            if last == self.vehicles.len() {
+                said.push("  (it is gone)".into());
+            }
+        }
+        said.push(format!("not known: {asked:?}"));
+        said.join("\n")
+    }
+
+    pub(super) fn test_play(&mut self) {
+        let steps = std::env::var("OE_DO").unwrap_or_default();
+        for step in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+            let rest = rest.trim();
+            let answer = self.play_one(verb, rest);
+            println!(
+                "> {step}{}{answer}",
+                if answer.is_empty() { "" } else { ": " }
+            );
+            if let Some((t, _)) = self.toast.take() {
+                println!("  [{t}]");
+            }
+        }
+    }
+
+    fn play_one(&mut self, verb: &str, rest: &str) -> String {
+        let me = self.selected_ids().first().copied();
+        match verb {
+            "wait" => {
+                self.play_step(rest.parse().unwrap_or(1.0));
+                String::new()
+            }
+            "sel" | "add" => {
+                let Some((id, _)) = self.play_find(rest) else {
+                    return "not found".into();
+                };
+                let id = id as u32;
+                if verb == "sel" {
+                    self.selected = None;
+                    self.selected_persons.clear();
+                    self.group.clear();
+                }
+                if self.persons.iter().any(|p| p.id == id) {
+                    self.selected_persons.push(id);
+                } else {
+                    self.selected = Some(id);
+                }
+                self.play_state(id as i64)
+            }
+            "out" => {
+                let Some(v) = me else { return "nobody".into() };
+                self.unload(v);
+                self.play_step(3.0);
+                self.play_one("crew", "")
+            }
+            "crew" => {
+                let at = self.play_from();
+                let on_foot = |p: &&Person| p.on_foot() && p.selectable && p.role == 2;
+                let near = self.persons.iter().filter(on_foot);
+                self.selected_persons = near
+                    .filter(|p| p.position.distance(at) < 1200.0)
+                    .map(|p| p.id)
+                    .collect();
+                self.selected = None;
+                let all: Vec<String> = self
+                    .selected_persons
+                    .iter()
+                    .filter_map(|id| self.persons.iter().find(|p| p.id == *id))
+                    .map(|p| format!("{} {}", p.id, p.unit))
+                    .collect();
+                all.join(", ")
+            }
+            "cmd" => {
+                let (name, what) = rest.split_once(' ').unwrap_or((rest, ""));
+                let target = match what {
+                    "" => None,
+                    w => match self.play_find(w) {
+                        Some(t) => Some(t),
+                        None => return format!("no {w}"),
+                    },
+                };
+                let at = target.map_or(Vec3::ZERO, |t| t.1);
+                self.run_command(name, target.map(|t| t.0), at).to_string()
+            }
+            "click" => match self.play_find(rest) {
+                Some((id, at)) => self.default_command(id, at).to_string(),
+                None => "not found".into(),
+            },
+            "ground" => {
+                let mut n = rest.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
+                let (Some(x), Some(y)) = (n.next(), n.next()) else {
+                    return "where?".into();
+                };
+                let z = self.world.as_ref().map_or(0.0, |w| w.map.top_at(x, y));
+                self.default_command(FLOOR_ID, Vec3::new(x, y, z))
+                    .to_string()
+            }
+            "list" => {
+                let all: Vec<String> = self.available_commands().into_iter().map(|c| c.0).collect();
+                all.join(" ")
+            }
+            "nav" => {
+                let (Some((_, at)), Some(w)) = (self.play_find(rest), self.world.clone()) else {
+                    return "not found".into();
+                };
+                let mut out = String::new();
+                for y in (-24..=24).rev() {
+                    out.push('\n');
+                    for x in -50..=50 {
+                        let p = at.truncate() + V2::new(x as f32, y as f32 * 2.0) * 25.0;
+                        let v = self.vehicles.iter().any(|v| v.position.distance(p) < 26.0);
+                        out.push(match (w.nav.is_free(p), w.nav_person.is_free(p)) {
+                            _ if v => 'V',
+                            (true, true) => '.',
+                            (false, true) => '+',
+                            (true, false) => '-',
+                            _ => '#',
+                        });
+                    }
+                }
+                out
+            }
+            "alarms" => {
+                let mut n = rest.split(' ').filter_map(|n| n.parse().ok());
+                let only = Some(rest).filter(|r| r.starts_with('a'));
+                self.alarms(n.next().unwrap_or(0), n.next().unwrap_or(1), only)
+            }
+            "trial" => {
+                let mut n = rest.split(' ').filter_map(|n| n.parse().ok());
+                self.trial(n.next().unwrap_or(0), n.next().unwrap_or(1))
+            }
+            // also those that do not show
+            "has" => me.map_or(String::new(), |id| self.unit_commands(id).join(" ")),
+            "state" if rest.is_empty() => {
+                let all = self.selected_ids();
+                let all: Vec<String> = all.iter().map(|i| self.play_state(*i as i64)).collect();
+                all.join("\n    ")
+            }
+            "state" => match self.play_find(rest) {
+                Some((id, at)) => match self.play_state(id) {
+                    s if s.ends_with("nothing") => format!("{id} at {}", at.round()),
+                    s => s,
+                },
+                None => "not found".into(),
+            },
+            "look" => match self.play_find(rest) {
+                Some((_, at)) => {
+                    self.test_look = Some(at.truncate());
+                    String::new()
+                }
+                None => "not found".into(),
+            },
+            "burn" => match self.play_find(rest) {
+                Some((id, _)) => self.fires.ignite(id, false).to_string(),
+                None => "not found".into(),
+            },
+            "hurt" => match self.play_find(rest) {
+                Some((id, _)) => {
+                    if let Some(p) = self.person_mut(id as u32) {
+                        p.stop();
+                        p.ambient = false;
+                        p.health.injure(700.0);
+                    }
+                    self.play_state(id)
+                }
+                None => "not found".into(),
+            },
+            "units" => {
+                let all: Vec<String> = self
+                    .catalog
+                    .iter()
+                    .map(|u| format!("{}={}", u.key, u.name))
+                    .collect();
+                all.join(", ")
+            }
+            "order" => {
+                let key = |u: &UnitEntry| {
+                    u.key.eq_ignore_ascii_case(rest) || u.name.eq_ignore_ascii_case(rest)
+                };
+                let Some(i) = self.catalog.iter().position(key) else {
+                    return "no such unit".into();
+                };
+                let at = self.camera.target;
+                self.order_unit(i, at);
+                match self.vehicles.last() {
+                    // no need to wait until it is there
+                    Some(v) if Some(v.id) == self.selected => self.play_state(v.id as i64),
+                    _ => "not sent".into(),
+                }
+            }
+            "place" => {
+                // right to where the camera looks
+                let at = self.camera.target.truncate();
+                let world = self.world.clone();
+                let taken: Vec<V2> = self.vehicles.iter().map(|v| v.position).collect();
+                if let (Some(w), Some(id)) = (world, me) {
+                    let free = |p: V2| taken.iter().all(|t| t.distance(p) > 700.0);
+                    let spot = w.nav.nearest_where(at, free).unwrap_or(at);
+                    if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+                        v.stop();
+                        v.position = spot;
+                        v.update_transform(&w.map);
+                    }
+                }
+                self.play_one("state", "")
+            }
+            "time" => {
+                if let Some(t) = sky::time_of_day(rest) {
+                    self.state.clock = t;
+                }
+                String::new()
+            }
+            _ => "?".into(),
+        }
+    }
+}

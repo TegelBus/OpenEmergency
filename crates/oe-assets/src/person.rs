@@ -109,7 +109,7 @@ pub fn load_person(
     }
     for part in proto.parts() {
         let local = Mat4::from_translation(Vec3::from(part.position))
-            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
+            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation));
         hang_on(
             vfs,
             textures,
@@ -301,7 +301,7 @@ fn hang_on(
     }
     for part in proto.parts() {
         let t = Mat4::from_translation(Vec3::from(part.position))
-            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
+            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation));
         hang_on(
             vfs,
             textures,

@@ -1055,12 +1055,6 @@ impl ScriptWorld<'_> {
                 let reach = args.get(1).map_or(150.0, |v| v.as_float()) as f32;
                 Value::Bool(me.distance(Vec2::new(end[0], end[1])) < reach)
             }
-            "EnableSpecialLights" => {
-                if let Ent::Vehicle(i) = self.find(id) {
-                    self.vehicles[i].blue_lights = yes(args, 0);
-                }
-                Value::Void
-            }
             "ChangeModel" | "SetAnimation" | "StopAnimation" | "SetAnimationTime" => {
                 if let Ent::Person(i) = self.find(id) {
                     let a = text(args, 0);

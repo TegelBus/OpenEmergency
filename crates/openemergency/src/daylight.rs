@@ -145,22 +145,17 @@ pub fn rgb(c: u32) -> Vec3 {
     ) / 255.0
 }
 
-/// Lit part of a period of a flashing light.
-pub fn flashes(frequency: f32, offset: f32, time: f32) -> bool {
-    frequency <= 0.0 || (time * frequency + offset).fract() <= 0.5
-}
-
 /// A lamp of the map that burns now.
 #[derive(Clone)]
 struct Burning<T> {
     what: T,
-    flash: (f32, f32),
+    flash: oe_formats::e4p::Flash,
 }
 
 /// What burns on the map, until the next time somebody looks.
 #[derive(Clone, Default)]
 pub struct Lamps {
-    key: Option<(bool, i64, usize, usize)>,
+    key: Option<(bool, i64, usize, usize, usize)>,
     pools: Vec<Burning<Pool>>,
     coronas: Vec<Burning<Corona>>,
     /// Lit windows: colour and corners.
@@ -176,8 +171,15 @@ impl Lamps {
         clock: f32,
         gone: &Arc<std::collections::HashSet<usize>>,
         open: &std::collections::HashSet<usize>,
+        lit: &std::collections::BTreeSet<u32>,
     ) {
-        let key = (on, (clock / 300.0) as i64, gone.len(), open.len());
+        let key = (
+            on,
+            (clock / 300.0) as i64,
+            gone.len(),
+            open.len(),
+            lit.len(),
+        );
         if self.key == Some(key) {
             return;
         }
@@ -201,11 +203,17 @@ impl Lamps {
                         Show::Open(h) => open.contains(&h),
                     }
             });
-            // other kinds need a driver (parked cars), a crossing or a script
-            if !burns || !there || l.kind != 0 {
+            // scripts switch the special ones; other kinds need a driver
+            // (parked cars) or a crossing
+            let on = match l.kind {
+                0 => burns,
+                4 => lit.contains(&(crate::fire::OBJECT_ID_BASE + lamp.object as u32)),
+                _ => false,
+            };
+            if !on || !there {
                 continue;
             }
-            let flash = (l.flash_frequency, l.flash_offset);
+            let flash = l.flash;
             let place = |p: [f32; 3]| lamp.transform.transform_point3(Vec3::from(p));
             if let Some((map, corners)) = &l.pool {
                 if let Some(map) = world.lightmaps.get(map) {
@@ -220,7 +228,7 @@ impl Lamps {
             if l.corona {
                 let what = Corona {
                     position: place(l.offset),
-                    color: (rgb(l.color) * 1.1).to_array(),
+                    color: lamp.glow.map(|c| c * 1.1),
                     size: l.corona_size.clamp(4.0, 200.0) * 0.6,
                 };
                 self.coronas.push(Burning { what, flash });
@@ -232,14 +240,18 @@ impl Lamps {
     }
 
     pub fn draw(&self, time: f32, pools: &mut Vec<Pool>, coronas: &mut Vec<Corona>) {
-        let lit = |f: (f32, f32)| flashes(f.0, f.1, time);
         pools.extend(
             self.pools
                 .iter()
-                .filter(|b| lit(b.flash))
+                .filter(|b| b.flash.is_lit(time))
                 .map(|b| b.what.clone()),
         );
-        coronas.extend(self.coronas.iter().filter(|b| lit(b.flash)).map(|b| b.what));
+        coronas.extend(
+            self.coronas
+                .iter()
+                .filter(|b| b.flash.is_lit(time))
+                .map(|b| b.what),
+        );
     }
 }
 

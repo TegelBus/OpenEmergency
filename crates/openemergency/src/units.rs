@@ -36,6 +36,9 @@ pub fn road_gates(map: &Map, nav: &NavGrid) -> Vec<Vec2> {
     gates
 }
 
+/// `VT_THW_FGRT_BH`, `VT_POLICE_PHC`, `VT_AMBULANCE_RHC` and `VT_TV_HELI`.
+const HELICOPTERS: [i32; 4] = [102, 16, 22, 29];
+
 /// A vehicle in perfect order.
 pub const MAX_ENERGY: f32 = 100.0;
 /// How far right of the middle of a street vehicles keep.
@@ -136,6 +139,13 @@ pub struct Vehicle {
     /// Searchlights / scene lighting on.
     pub light_on: bool,
     pub siren: bool,
+    /// `BLT_…` as a script set it: 1 left, 2 right.
+    pub blinker: i64,
+    /// The side it is about to turn to, the same way.
+    turning: i64,
+    pub doors: crate::vdoors::Doors,
+    /// A door just fell shut (for the sound).
+    pub door_shut: bool,
     braking: bool,
     wheelbase: f32,
     wheel_radius: f32,
@@ -209,6 +219,8 @@ impl Vehicle {
             time: 100.0,
             working: false,
         });
+        let doors = crate::vdoors::Doors::of(&asset);
+        let flies = HELICOPTERS.contains(&asset.task_type);
         let mut v = Vehicle {
             id,
             name: unit.to_string(),
@@ -238,7 +250,7 @@ impl Vehicle {
             held: 0.0,
             held_up: 0.0,
             turn_round: false,
-            flies: false,
+            flies,
             altitude: 0.0,
             flight: None,
             follow: None,
@@ -261,6 +273,10 @@ impl Vehicle {
             commands: Vec::new(),
             light_on: false,
             siren: false,
+            blinker: 0,
+            turning: 0,
+            doors,
+            door_shut: false,
             braking: false,
             wheelbase,
             wheel_radius,
@@ -280,6 +296,11 @@ impl Vehicle {
     }
 
     /// Made to carry a bulldozer?
+    /// The truck with a pontoon bridge (VT_THW_FGRB_BLF).
+    pub fn bridge_layer(&self) -> bool {
+        self.asset.task_type == 2
+    }
+
     pub fn dozer_transporter(&self) -> bool {
         self.asset.parts.iter().any(is_dozer_part)
     }
@@ -377,6 +398,7 @@ impl Vehicle {
             self.next = 0;
         }
         self.braking = target_speed < self.speed - 5.0;
+        self.turning = self.next_turn();
         if self.speed < target_speed {
             self.speed = (self.speed + ACCELERATION * dt).min(target_speed);
         } else {
@@ -389,6 +411,36 @@ impl Vehicle {
         self.wheel_spin =
             (self.wheel_spin + self.speed * dt / self.wheel_radius) % std::f32::consts::TAU;
         self.update_transform(map);
+    }
+
+    /// The side the road ahead bends to: 1 left, 2 right, 0 straight on.
+    fn next_turn(&self) -> i64 {
+        if self.speed < 1.0 {
+            return self.turning;
+        }
+        let mut at = self.position;
+        let mut left = 900.0;
+        let mut way = Vec2::ZERO;
+        for p in self.path.iter().skip(self.next) {
+            let step = *p - at;
+            if step.length() > 1.0 {
+                way = step;
+            }
+            left -= step.length();
+            at = *p;
+            if left < 0.0 {
+                break;
+            }
+        }
+        if way == Vec2::ZERO {
+            return 0;
+        }
+        let bend = wrap_angle(way.to_angle() - self.heading);
+        match bend {
+            b if b > 0.7 => 1,
+            b if b < -0.7 => 2,
+            _ => 0,
+        }
     }
 
     /// Place the body on the terrain, tilted to follow the slope.
@@ -429,7 +481,9 @@ impl Vehicle {
 
     /// Turn the rotor, put the support legs out or in.
     pub fn animate(&mut self, dt: f32) {
-        match (&mut self.hatch, self.rope.is_some()) {
+        self.door_shut = self.doors.update(dt);
+        let open = self.rope.is_some() || self.bridge_layer() && self.installed;
+        match (&mut self.hatch, open) {
             (Some((open, t)), want) if *open == want => *t += dt * 1000.0,
             (None, false) => {}
             (h, want) => *h = Some((want, 0.0)),
@@ -468,27 +522,48 @@ impl Vehicle {
         }
     }
 
+    /// Is a lamp in use (it may still flash)? `night`: driving in the dark.
+    fn switched_on(&self, light: &oe_formats::e4p::Light, night: bool) -> bool {
+        let blinks = |side: i64| {
+            let on = if self.blinker != 0 {
+                self.blinker
+            } else {
+                self.turning
+            };
+            !self.wreck && !self.flies && on & side != 0
+        };
+        match light.kind {
+            1 => self.braking || night,
+            2 => self.blue_lights,
+            3 => night,
+            4 => self.light_on,
+            8 => blinks(1),
+            9 => blinks(2),
+            0 => night && light.shines != oe_formats::e4p::Shines::SomeNights,
+            _ => false,
+        }
+    }
+
+    fn door_moved(&self, door: Option<usize>) -> Mat4 {
+        door.map_or(Mat4::IDENTITY, |d| self.doors.moved(&self.asset, d))
+    }
+
     /// The light a lamp throws on the road.
     fn shine(&self, scene: &mut FrameScene, l: &oe_assets::VehicleLight, time: f32, night: bool) {
         let (Some(corners), Some((map, _))) = (l.corners, &l.light.pool) else {
             return;
         };
         let light = &l.light;
-        let on = match light.kind {
-            _ if light.is_emergency() => self.blue_lights,
-            1 => self.braking || night,
-            3 => night,
-            0 => night && light.shines != oe_formats::e4p::Shines::SomeNights,
-            4 => self.light_on,
-            _ => false,
-        };
-        let flashes = crate::daylight::flashes(light.flash_frequency, light.flash_offset, time);
-        let Some(map) = scene.lightmaps.get(map).filter(|_| on && flashes) else {
+        let Some(map) = scene.lightmaps.get(map) else {
             return;
         };
+        if !self.switched_on(light, night) || !light.flash.is_lit(time) {
+            return;
+        }
         let map = map.clone();
+        let transform = self.transform * self.door_moved(l.door);
         scene.pools.push(crate::world_renderer::Pool {
-            corners: corners.map(|c| self.transform.transform_point3(c)),
+            corners: corners.map(|c| transform.transform_point3(c)),
             color: crate::daylight::rgb(light.color),
             map,
         });
@@ -501,7 +576,7 @@ impl Vehicle {
             if self.script.children.get(&part.name) == Some(&false) {
                 continue;
             }
-            if self.boat_gone && is_boat_part(part)
+            if self.boat_gone && (is_boat_part(part) || self.bridge_layer() && part.name == "boat")
                 || is_dozer_part(part) && (self.boat_gone || part.name != "rl")
             {
                 continue;
@@ -523,7 +598,7 @@ impl Vehicle {
                 },
                 _ => part.local,
             };
-            let transform = self.transform * local;
+            let transform = self.transform * self.door_moved(part.door) * local;
             let posed = self.part_anim.as_ref().and_then(|(name, t)| {
                 let again = matches!(name.as_str(), "fly" | "bulldoze");
                 part.model.posed(name, *t, again)
@@ -570,47 +645,33 @@ impl Vehicle {
         let awake = !self.wreck && (self.path.len() > self.next || self.speed.abs() > 1.0)
             || self.selectable && self.blue_lights;
         for l in &self.asset.lights {
-            self.shine(scene, l, time, dark && awake);
-            if l.position.length_squared() < 1.0 {
+            if self.script.children.get(&l.part) == Some(&false) {
                 continue;
             }
-            let pos = self.transform.transform_point3(l.position);
-            let c = l.light.color;
-            let rgb = [
-                ((c >> 16) & 255) as f32 / 255.0,
-                ((c >> 8) & 255) as f32 / 255.0,
-                (c & 255) as f32 / 255.0,
-            ];
-            if l.light.is_emergency() {
-                if !self.blue_lights {
-                    continue;
-                }
-                let freq = l.light.flash_frequency.max(0.5);
-                let phase = (time * freq + l.light.flash_offset).fract();
-                if phase > 0.5 {
-                    continue;
-                }
-                let m = rgb[0].max(rgb[1]).max(rgb[2]).max(0.01);
-                let k = 1.3 / m;
-                scene.coronas.push(Corona {
-                    position: pos,
-                    color: [rgb[0] * k, rgb[1] * k, rgb[2] * k],
-                    size: 42.0,
-                });
-            } else if l.light.kind == 3 && dark && awake {
-                scene.coronas.push(Corona {
-                    position: pos,
-                    color: [0.62, 0.59, 0.50],
-                    size: 26.0,
-                });
-            } else if l.light.kind == 1 && (self.braking || dark && awake) {
-                let k = if self.braking { 1.0 } else { 0.45 };
-                scene.coronas.push(Corona {
-                    position: pos,
-                    color: [0.9 * k, 0.08 * k, 0.05 * k],
-                    size: 18.0,
-                });
+            self.shine(scene, l, time, dark && awake);
+            let on = self.switched_on(&l.light, dark && awake) && l.light.flash.is_lit(time);
+            if !on || !l.light.corona || l.position.length_squared() < 1.0 {
+                continue;
             }
+            // tail lights are brighter for the brakes
+            let strong = match l.light.kind {
+                1 if !self.braking => 0.45,
+                1 => 1.0,
+                2 => 1.3,
+                3 => 0.62,
+                _ => 0.9,
+            };
+            let size = l.light.corona_size.clamp(4.0, 200.0) * 0.6;
+            let moved = self.transform * self.door_moved(l.door);
+            scene.coronas.push(Corona {
+                position: moved.transform_point3(l.position),
+                color: l.glow.map(|c| c * strong),
+                size: if l.light.kind == 3 {
+                    size.max(18.0)
+                } else {
+                    size
+                },
+            });
         }
         if selected {
             // below a helicopter, not around it
@@ -718,7 +779,9 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
         let past = b.position.dot(fwd) + reach;
         let other = b.id;
         let v = &mut vehicles[i];
-        if way.is_none() && !v.ambient {
+        // on its way around one and held up again: there are more of them
+        let between = v.passing.is_some();
+        if (way.is_none() || between) && !v.ambient {
             // boxed in, as in a full station: a unit on a call does not wait
             // there for ever but squeezes past
             if held_for > 4.0 {
@@ -760,14 +823,14 @@ fn roads_in(nav: &NavGrid, towards: Vec2) -> Vec<Vec2> {
         return Vec::new();
     };
     let reachable = nav.reachable(start);
-    let edge = |x: usize, y: usize| x.min(y).min(nav.width - 1 - x).min(nav.height - 1 - y);
     let mut cells: Vec<(usize, Vec2)> = Vec::new();
     for pass in 0..2 {
         for y in 0..nav.height {
             for x in 0..nav.width {
                 let p = nav.center(x, y);
-                if reachable[y * nav.width + x] && (pass == 1 || nav.is_road(p)) {
-                    cells.push((edge(x, y), p));
+                let edge = nav.to_border(p);
+                if edge > 0.0 && reachable[y * nav.width + x] && (pass == 1 || nav.is_road(p)) {
+                    cells.push(((edge / nav.cell) as usize, p));
                 }
             }
         }
