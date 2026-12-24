@@ -17,6 +17,7 @@ use oe_vfs::Vfs;
 
 use crate::actions::{Action, Push};
 use crate::persons::Person;
+use crate::things::FLAG_BITS;
 use crate::units::Vehicle;
 
 /// `Vehicle::SetSpeed` value to our speed.
@@ -126,14 +127,14 @@ const VEHICLE_TYPES: [(&str, &str); 30] = [
         "Prototypes/Vehicles/Police/getawaycar.e4p",
     ),
     ("VT_THW_FGRI_EKW", "Prototypes/Vehicles/TEC/fgri.e4p"),
-    ("VT_THW_FGRR_BKF", "Prototypes/Vehicles/TEC/fgrr.e4p"),
-    ("VT_THW_FGRR_RL", "Prototypes/Vehicles/TEC/rl.e4p"),
-    ("VT_THW_FGRR_TRL", "Prototypes/Vehicles/TEC/trl.e4p"),
+    ("VT_THW_FGRR_BKF", "Prototypes/Vehicles/TEC/fgr.e4p"),
+    ("VT_THW_FGRR_RL", "Prototypes/Vehicles/TEC/fgr_rb_dozer.e4p"),
+    ("VT_THW_FGRR_TRL", "Prototypes/Vehicles/TEC/fgr_rb.e4p"),
     ("VT_THW_FGRB_BLF", "Prototypes/Vehicles/TEC/fgrb.e4p"),
-    ("VT_THW_FGRT_BH", "Prototypes/Vehicles/TEC/fgrt.e4p"),
+    ("VT_THW_FGRT_BH", "Prototypes/Vehicles/TEC/fgr_t.e4p"),
     (
         "VT_AMBULANCE_TRANSEVAC",
-        "Prototypes/Vehicles/Ambulance/transevac.e4p",
+        "Prototypes/Vehicles/TEC/transevac.e4p",
     ),
 ];
 
@@ -329,8 +330,26 @@ impl CommandDef {
         true
     }
 
-    /// `SetValidTargets`: may this kind of object be the target?
+    /// `SetValidTargets` and `SetRestrictions`: may this be the target?
     pub fn engine_target(&self, target: i64, w: &mut ScriptWorld) -> bool {
+        for (rule, flag) in [
+            ("RESTRICT_BULLDOZABLE", "OF_BULLDOZABLE"),
+            ("RESTRICT_CUTABLE", "OF_CUTABLE"),
+            ("RESTRICT_PULLABLE", "OF_PULLABLE"),
+            ("RESTRICT_USABLE", "OF_USABLE"),
+        ] {
+            if self.flag("SetRestrictions", w.consts, rule) {
+                let flag = w.consts.get(flag).unwrap_or(-1);
+                if !w.has_flag(target, flag) {
+                    return false;
+                }
+            }
+        }
+        if self.flag("SetRestrictions", w.consts, "RESTRICT_NOTBURNING")
+            && w.fires.is_burning(target)
+        {
+            return false;
+        }
         match self.setting_int("SetValidTargets") {
             Some(mask) if mask != 0 => w.actor_type(target) & mask != 0,
             _ => true,
@@ -551,6 +570,7 @@ pub struct ScriptWorld<'a> {
     pub hydrants: &'a [(u32, Vec3)],
     pub open_houses: &'a HashSet<usize>,
     pub dummies: &'a mut Vec<Dummy>,
+    pub things: &'a mut crate::things::Things,
     pub next_sound: &'a mut i64,
     pub objectives: &'a mut Vec<(String, bool)>,
     pub rng: &'a mut crate::particles::Rng,
@@ -629,6 +649,7 @@ impl ScriptWorld<'_> {
         if self.fires.object(id as i64).is_some()
             || self.hydrant(id as i64).is_some()
             || self.house_of(id as i64).is_some()
+            || self.things.get(id as i64).is_some()
         {
             return Ent::Object;
         }
@@ -932,6 +953,11 @@ impl ScriptWorld<'_> {
             return self.consts.get("OF_ACCESSIBLE") == Some(flag)
                 && self.world.houses[h].entrance.is_some();
         }
+        if let Some(t) = self.things.get(id) {
+            let mut bits = FLAG_BITS.iter().chain(&EQUIPMENT_BITS);
+            let bit = bits.find(|(n, _)| self.consts.get(n) == Some(flag));
+            return bit.is_some_and(|(_, b)| t.flags >> b & 1 != 0);
+        }
         let Ent::Vehicle(i) = self.find(id) else {
             return false;
         };
@@ -939,9 +965,10 @@ impl ScriptWorld<'_> {
             .iter()
             .any(|n| self.consts.get(n) == Some(flag))
         {
-            // wrecks and broken-down vehicles go on the tow truck
+            // wrecks and broken-down vehicles go on the tow truck, and
+            // civilian cars that are in the way
             let v = &self.vehicles[i];
-            return v.wreck || v.energy <= crate::units::MAX_ENERGY * 0.1 + 1.0;
+            return v.wreck || v.ambient || v.energy <= crate::units::MAX_ENERGY * 0.1 + 1.0;
         }
         self.vehicle_flag(i, flag)
     }
@@ -1017,6 +1044,56 @@ impl ScriptWorld<'_> {
             .collect()
     }
 
+    fn exists_thing_with(&mut self, flag: i64) -> bool {
+        let mut bits = FLAG_BITS.iter().chain(&EQUIPMENT_BITS);
+        let bit = bits.find(|(n, _)| self.consts.get(n) == Some(flag));
+        let there = |b: u32| {
+            self.things
+                .list
+                .iter()
+                .any(|t| !t.gone && t.flags >> b & 1 != 0)
+        };
+        bit.is_some_and(|(_, b)| there(*b))
+    }
+
+    /// Where the hook of a crane has to go to take this.
+    fn top_of(&self, id: i64) -> Option<Vec3> {
+        if let Some(t) = self.things.get(id) {
+            let (a, b) = t.extent(&t.transform);
+            return Some(Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, b.z));
+        }
+        match self.find(id) {
+            Ent::Vehicle(i) => {
+                let v = &self.vehicles[i];
+                Some(v.center() + Vec3::Z * v.asset.size.z * 0.5)
+            }
+            _ => None,
+        }
+    }
+
+    /// A free spot from where vehicle `i` can lift what is at `at`.
+    fn spot_for_crane(&self, i: usize, at: Vec2, radius: f32) -> Option<Vec2> {
+        let v = &self.vehicles[i];
+        let (near, far) = (radius + 170.0, radius + 420.0);
+        self.world.nav.nearest_where(v.position, |p| {
+            let d = p.distance(at);
+            d > near && d < far
+        })
+    }
+
+    /// Where the bulldozer stands with its bucket right before a thing.
+    fn spot_for_bucket(&self, i: usize, t: &crate::things::Thing) -> Option<Vec3> {
+        let v = &self.vehicles[i];
+        v.bucket.as_ref()?;
+        let at = t.center().truncate();
+        let near = v.asset.center.x + v.asset.size.x * 0.5 + t.radius() * 0.6;
+        let p = self.world.nav.nearest_where(v.position, |p| {
+            let d = p.distance(at);
+            d > near && d < near + 150.0
+        })?;
+        Some(crate::things::ground(&self.world.map, p))
+    }
+
     pub fn exists_vehicle_with(&mut self, flag: i64) -> bool {
         (0..self.vehicles.len()).any(|i| self.vehicle_flag(i, flag))
     }
@@ -1037,7 +1114,9 @@ impl ScriptWorld<'_> {
                 .fires
                 .object(id)
                 .map(|o| o.center)
+                .filter(|_| !self.things.get(id).is_some_and(|t| t.moved))
                 .or_else(|| self.hydrant(id))
+                .or_else(|| self.things.get(id).map(|t| t.center()))
                 .or_else(|| {
                     let h = &self.world.houses[self.house_of(id)?];
                     Some(h.footprint.center.extend(h.floor))
@@ -1069,12 +1148,11 @@ impl ScriptWorld<'_> {
             Ent::Vehicle(i) => Some(&mut self.vehicles[i].script),
             Ent::Person(i) => Some(&mut self.persons[i].script),
             Ent::Dummy(i) => Some(&mut self.dummies[i].script),
-            // named things on the map
-            Ent::Object => self
-                .dummies
-                .iter_mut()
-                .find(|d| d.id as i64 == id)
-                .map(|d| &mut d.script),
+            // things on the map, those with a name have more
+            Ent::Object => match self.dummies.iter_mut().find(|d| d.id as i64 == id) {
+                Some(d) => Some(&mut d.script),
+                None => self.things.get_mut(id).map(|t| &mut t.script),
+            },
             _ => None,
         }
     }
@@ -1349,7 +1427,10 @@ impl Host for ScriptWorld<'_> {
             ("Game", "ExistsObjectWithFlagSet") => {
                 let flag = args.first().map_or(0, |v| v.as_int());
                 let ids: Vec<i64> = self.vehicles.iter().map(|v| v.id as i64).collect();
-                Value::Bool(ids.into_iter().any(|id| self.has_flag(id, flag)))
+                Value::Bool(
+                    self.exists_thing_with(flag)
+                        || ids.into_iter().any(|id| self.has_flag(id, flag)),
+                )
             }
             ("Game", "ExistsDrowningPerson") => {
                 Value::Bool(self.persons.iter().any(|p| p.drowning))
@@ -1369,6 +1450,16 @@ impl Host for ScriptWorld<'_> {
                     && !v.leaving
                     && !self.persons.iter().any(|p| p.in_vehicle == Some(v.id))
             })),
+            ("Game", "ExistsEmptyFGRR_RL") => {
+                Value::Bool(self.vehicles.iter().any(|v| {
+                    v.bucket.is_some() && !v.leaving && self.things.carried(v.id).is_none()
+                }))
+            }
+            ("Game", "ExistsEmptyFGRR_TRL") => Value::Bool(
+                self.vehicles
+                    .iter()
+                    .any(|v| v.dozer_transporter() && v.boat_gone),
+            ),
             ("Game", "ExistsFreeTFMB") => Value::Bool(
                 self.vehicles
                     .iter()
@@ -1505,7 +1596,7 @@ impl Host for ScriptWorld<'_> {
             }
             ("Game", "ExistsNormalObjectWithFlagSet") => {
                 let flag = args.first().map_or(0, |v| v.as_int());
-                Value::Bool(self.exists_vehicle_with(flag))
+                Value::Bool(self.exists_thing_with(flag) || self.exists_vehicle_with(flag))
             }
             ("Commands", "IsEnterCarPossible") => {
                 // CheckTarget looks at the vehicle itself
@@ -1672,7 +1763,13 @@ impl Host for ScriptWorld<'_> {
                     .unwrap_or(Vec3::ZERO);
                 let parking = args.get(1).map(|v| v.as_int())
                     == self.consts.get("TARGET_ENTRY_WINDOW_PARKING");
+                let caller = args.first().map_or(-1, |c| c.handle_id());
+                let scoop = match (self.find(caller), self.things.get(id)) {
+                    (Ent::Vehicle(i), Some(t)) => self.spot_for_bucket(i, t),
+                    _ => None,
+                };
                 let p = match ent {
+                    Ent::Object if scoop.is_some() => scoop,
                     Ent::Object if parking && self.house_of(id).is_some() => {
                         self.below_window(self.house_of(id).unwrap_or(0))
                     }
@@ -1783,6 +1880,14 @@ impl Host for ScriptWorld<'_> {
                     if let Ent::Person(i) = ent {
                         self.persons[i].hidden = on;
                     }
+                }
+                let known = FLAG_BITS
+                    .iter()
+                    .chain(&EQUIPMENT_BITS)
+                    .find(|(n, _)| self.consts.get(n) == Some(flag));
+                if let (Some((_, bit)), Some(t)) = (known, self.things.get_mut(id)) {
+                    t.flags = t.flags & !(1 << bit) | (on as i32) << bit;
+                    return Ok(Value::Void);
                 }
                 if let Some(s) = self.script_state(id) {
                     if on {
@@ -1941,7 +2046,10 @@ impl Host for ScriptWorld<'_> {
             "GetBoundingRadiusXY" => {
                 let r = match ent {
                     Ent::Vehicle(i) => self.vehicles[i].half_length(),
-                    Ent::Object => self.fires.object(id).map_or(50.0, |o| o.radius),
+                    Ent::Object => match self.things.get(id) {
+                        Some(t) => t.radius(),
+                        None => self.fires.object(id).map_or(50.0, |o| o.radius),
+                    },
                     _ => 30.0,
                 };
                 return Ok(Value::Float(r as f64));
@@ -1964,14 +2072,21 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionPrepareAim" => return Ok(self.push(id, args, Action::Aim(true))),
             "PushActionAimEnd" => return Ok(self.push(id, args, Action::Aim(false))),
+            "PushActionMoveBucket" => {
+                let up = args.get(2).is_none_or(|v| v.truthy());
+                return Ok(self.push(id, args, Action::MoveBucket(up)));
+            }
             "PushActionShoot"
             | "PushActionHeliFollow"
             | "PushActionLoadUp"
+            | "PushActionPlanate"
             | "PushActionLiftWithCrane" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
                 let a = match name {
                     "PushActionShoot" => Action::Shoot(t),
                     "PushActionHeliFollow" => Action::HeliFollow(t),
+                    "PushActionPlanate" => Action::Flatten(t),
+                    "PushActionLiftWithCrane" => Action::CraneLift(t),
                     _ => Action::LoadUp(t),
                 };
                 return Ok(self.push(id, args, a));
@@ -1983,7 +2098,11 @@ impl Host for ScriptWorld<'_> {
                     return Ok(self.push(id, args, Action::LaunchBoat(stage)));
                 }
                 let at = args.get(1).and_then(vec2);
-                return Ok(self.push(id, args, Action::Unload(at)));
+                let a = match at {
+                    Some(p) if name == "PushActionDropWithCrane" => Action::CraneDrop(p),
+                    _ => Action::Unload(at),
+                };
+                return Ok(self.push(id, args, a));
             }
             "PushActionCool" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id());
@@ -2265,6 +2384,18 @@ impl Host for ScriptWorld<'_> {
                     .push(crate::audio::SoundRequest::Attach(s, id));
                 return Ok(Value::Void);
             }
+            "IsCarried" if self.things.get(id).is_some() => {
+                let on = self.things.get(id).is_some_and(|t| t.on.is_some());
+                return Ok(Value::Bool(on));
+            }
+            "SetPosition" if self.things.get(id).is_some() => {
+                if let (Some(Value::Vec3(p)), Some(t)) = (args.first(), self.things.get(id)) {
+                    let mut at = t.transform;
+                    at.w_axis = glam::Vec4::new(p[0] as f32, p[1] as f32, p[2] as f32, 1.0);
+                    self.things.put(id, at);
+                }
+                return Ok(Value::Void);
+            }
             "SetPosition" if matches!(ent, Ent::Dummy(_)) => {
                 if let (Ent::Dummy(i), Some(Value::Vec3(p))) = (&ent, args.first()) {
                     self.dummies[*i].position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
@@ -2349,7 +2480,48 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "GetNumTransported" => Value::Int(self.transported(vid).len() as i64),
-            "IsReady" => Value::Bool(true),
+            "IsReady" => Value::Bool(
+                self.vehicles[i]
+                    .crane
+                    .as_ref()
+                    .is_none_or(|c| c.goal.is_none()),
+            ),
+            "CanBeTaken" => {
+                let top = self.top_of(args.first().map_or(-1, |v| v.handle_id()));
+                let v = &self.vehicles[i];
+                let ok = match (&v.crane, top) {
+                    (Some(c), Some(p)) => {
+                        let at = v.transform.inverse().transform_point3(p);
+                        !v.is_moving() && c.can_lift(at)
+                    }
+                    _ => false,
+                };
+                Value::Bool(ok)
+            }
+            // the place is given back through the second argument
+            "FindReachablePosition" => {
+                let t = args.first().map_or(-1, |v| v.handle_id());
+                let radius = self.things.get(t).map_or(170.0, |t| t.radius());
+                let spot = self
+                    .top_of(t)
+                    .and_then(|p| self.spot_for_crane(i, p.truncate(), radius));
+                if let (Some(p), Some(a)) = (spot, args.get_mut(1)) {
+                    *a = vec3_value(crate::things::ground(&self.world.map, p));
+                }
+                Value::Bool(spot.is_some())
+            }
+            "CanBeDropped" if self.vehicles[i].crane.is_some() => {
+                let at = args.first().and_then(vec2).unwrap_or_default();
+                let v = &self.vehicles[i];
+                let p = crate::things::ground(&self.world.map, at);
+                let free = self.world.nav_person.is_free(at)
+                    && !self.vehicles.iter().any(|o| {
+                        o.loaded_on.is_none()
+                            && o.position.distance(at) < o.asset.size.y * 0.5 + 60.0
+                    });
+                let local = v.transform.inverse().transform_point3(p + Vec3::Z * 150.0);
+                Value::Bool(free && v.crane.as_ref().is_some_and(|c| c.can_lift(local)))
+            }
             "IsOnGround" => Value::Bool(self.vehicles[i].altitude < 5.0),
             "IsParking" => Value::Bool(!self.vehicles[i].is_moving()),
             "IsInstalled" => Value::Bool(self.vehicles[i].installed),
@@ -2369,22 +2541,29 @@ impl ScriptWorld<'_> {
                     && matches!(p.actions.current, Some(Action::CannonExtinguish(..)))
             })),
             "IsBasketEmpty" => Value::Bool(self.basket_of(vid).is_none()),
-            "IsBucketUp" | "IsFGRBEmpty" => Value::Bool(true),
+            "IsBucketUp" => Value::Bool(self.vehicles[i].bucket.as_ref().is_none_or(|b| !b.down)),
+            "IsFGRBEmpty" => Value::Bool(true),
             "SetMaxTransports" => {
                 self.vehicles[i].transports =
                     args.first().map_or(0, |v| v.as_int()).max(0) as usize;
                 Value::Void
             }
             "GetMaxTransports" => Value::Int(self.vehicles[i].transports as i64),
-            "IsCarryingAnything" | "HasVehicleUploaded" | "IsCarryingObjects" => {
-                Value::Bool(self.vehicles.iter().any(|v| v.loaded_on == Some(vid)))
+            "HasVehicleUploaded" if self.vehicles[i].dozer_transporter() => {
+                Value::Bool(!self.vehicles[i].boat_gone)
             }
+            "IsCarryingAnything" | "HasVehicleUploaded" | "IsCarryingObjects" => Value::Bool(
+                self.vehicles.iter().any(|v| v.loaded_on == Some(vid))
+                    || self.things.carried(vid).is_some(),
+            ),
             "GetCarriedObjects" => {
                 let l = self
                     .vehicles
                     .iter()
                     .filter(|v| v.loaded_on == Some(vid))
-                    .map(|v| Value::handle("GameObject", v.id as i64))
+                    .map(|v| v.id)
+                    .chain(self.things.carried(vid).map(|t| t.id))
+                    .map(|id| Value::handle("GameObject", id as i64))
                     .collect();
                 Value::list("GameObjectList", l)
             }

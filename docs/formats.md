@@ -390,3 +390,31 @@ a water cannon.
   else brings it (the motor boat).
 - Some things that are no persons have bones too (the fire boat, for its radar).
   Their `.vmo` has no `BindPose`; the first animation starts at rest.
+
+## Object `Flags` 🟡
+
+Bits of the `Flags` attribute of an object prototype, found by comparing the
+prototypes that carry them:
+
+| Bit | Script flag | Seen on |
+|---|---|---|
+| 2 | `OF_USABLE` | switches, levers |
+| 3 | `OF_BULLDOZABLE` | bushes, hedges, tents |
+| 4 | `OF_TRANSPORTABLE` | cars, wrecks, containers |
+| 5 | `OF_PULLABLE` | small things |
+| 7, 8 | burnable, explosive | |
+| 9 | `OF_CUTABLE` | trees, hedges, bushes |
+| 11 | `OF_RECOVERABLE` | vehicles, debris, wrecks, containers |
+| 12 | `OF_FLOTSAM` | |
+| 14 | walkable | landing stages |
+| 15 | `OF_CARRYABLE_BY_BULLDOZER` | barrels, rubble heaps |
+
+## Crane and bulldozer
+
+The crane is made of superstructures: a base that turns, an `arm`, telescopic
+parts `arm2`, `arm3`… and a hook. The support legs are vertex animations whose
+names start with `support` and end in `_out` and `_in`.
+
+The bulldozer (`VT_THW_FGRR_RL`) comes on a truck (`VT_THW_FGRR_TRL`) whose
+model shows it as part `rl`; the prototype is a hidden unit. Its bucket has the
+animations `laydown`, `pickup` and `bulldoze`.

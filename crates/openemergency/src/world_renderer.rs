@@ -129,6 +129,8 @@ pub struct FrameScene {
     pub particles: Vec<ParticleBatch>,
     /// Houses shown without their roof.
     pub open_houses: std::collections::HashSet<usize>,
+    /// Map instances that were moved or removed.
+    pub hidden: Arc<std::collections::HashSet<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +172,7 @@ pub struct WorldRenderer {
     models: Vec<Vec<GpuSurface>>,
     water: Option<Mesh>,
     /// per model: (transform, bounding sphere) of each instance
-    instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show)>>,
+    instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show, usize)>>,
     /// model textures, shared between surfaces and models
     textures: HashMap<usize, glow::Texture>,
     /// GPU copies of dynamic models, keyed by the asset's address (the Arc
@@ -815,11 +817,12 @@ impl WorldRenderer {
             self.water = upload_mesh(gl, &world.water.0, &world.water.1);
         }
         self.instances = vec![Vec::new(); world.models.len()];
-        for inst in &world.instances {
+        for (i, inst) in world.instances.iter().enumerate() {
             self.instances[inst.model].push((
                 Mat4::from_cols_array(&inst.transform),
                 Vec4::from(inst.sphere),
                 inst.show,
+                i,
             ));
         }
     }
@@ -889,13 +892,13 @@ impl WorldRenderer {
         for (surfaces, instances) in self.models.iter().zip(&self.instances) {
             let visible: Vec<&Mat4> = instances
                 .iter()
-                .filter(|(_, s, show)| {
+                .filter(|(_, s, show, i)| {
                     let shown = match show {
                         Show::Always => true,
                         Show::Closed(h) => !scene.open_houses.contains(h),
                         Show::Open(h) => scene.open_houses.contains(h),
                     };
-                    shown && sphere_visible(planes, *s)
+                    shown && !scene.hidden.contains(i) && sphere_visible(planes, *s)
                 })
                 .map(|(m, ..)| m)
                 .collect();
@@ -1210,8 +1213,13 @@ impl WorldRenderer {
                 let mut q = (Vec::new(), Vec::new());
                 for band in &scene.ribbons {
                     for w in band.points.windows(2) {
-                        let side =
-                            (w[1] - w[0]).cross(Vec3::Z).normalize_or_zero() * band.width * 0.5;
+                        // a cable hangs straight down: turn it to the camera
+                        let along = (w[1] - w[0]).normalize_or_zero();
+                        let across = match along.z.abs() > 0.99 {
+                            true => along.cross(camera.eye() - w[0]),
+                            false => along.cross(Vec3::Z),
+                        };
+                        let side = across.normalize_or_zero() * band.width * 0.5;
                         let up = Vec3::Z * 5.0;
                         quad(
                             &mut q,

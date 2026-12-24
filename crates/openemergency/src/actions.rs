@@ -98,6 +98,12 @@ pub enum Action {
     Drop,
     /// Let the boat into the water at this landing stage.
     LaunchBoat(usize),
+    /// Crane: lift this, or put the load down there.
+    CraneLift(u32),
+    CraneDrop(Vec2),
+    /// Bulldozer: bucket up (true) or down, and push something flat.
+    MoveBucket(bool),
+    Flatten(u32),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -213,6 +219,10 @@ impl ActionList {
             Some(Action::EmptyBoat) => "EActionEmptyBoat",
             Some(Action::Drop) => "EActionDrop",
             Some(Action::LaunchBoat(_)) => "EActionUnload",
+            Some(Action::CraneLift(_)) => "EActionLiftWithCrane",
+            Some(Action::CraneDrop(_)) => "EActionDropWithCrane",
+            Some(Action::MoveBucket(_)) => "EActionMoveBucket",
+            Some(Action::Flatten(_)) => "EActionPlanate",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

@@ -64,7 +64,24 @@ pub struct NavGrid {
     /// Cells that cost at most this are road.
     pub road_cost: u8,
     /// Which cells are connected; see `find_path`.
-    pub regions: std::sync::OnceLock<(Vec<u32>, Vec<usize>)>,
+    regions: RegionCache,
+    /// The cost of each cell without the things that can be moved away, and
+    /// how many of those cover it.
+    bare: Vec<(u8, u8)>,
+    /// How far around a thing the units of this grid keep.
+    clearance: f32,
+}
+
+/// Which cells are connected, and how many each area has.
+type Regions = (Vec<u32>, Vec<usize>);
+
+#[derive(Debug, Default)]
+struct RegionCache(std::sync::OnceLock<Regions>);
+
+impl Clone for RegionCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// Cost of a cell on one of the map's streets.
@@ -119,7 +136,57 @@ impl NavGrid {
             cost,
             road_cost: 9,
             regions: Default::default(),
+            bare: Vec::new(),
+            clearance: 0.0,
         }
+    }
+
+    /// The cells `f` covers.
+    fn covered(&self, f: &Footprint) -> Vec<usize> {
+        let r = f.radius() + self.clearance;
+        let lo = (f.center - r - self.origin) / self.cell;
+        let hi = (f.center + r - self.origin) / self.cell;
+        let (x0, y0) = (
+            lo.x.floor().max(0.0) as usize,
+            lo.y.floor().max(0.0) as usize,
+        );
+        let x1 = (hi.x.ceil().max(0.0) as usize).min(self.width);
+        let y1 = (hi.y.ceil().max(0.0) as usize).min(self.height);
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| f.contains(self.center(x, y), self.clearance))
+            .map(|(x, y)| y * self.width + x)
+            .collect()
+    }
+
+    /// Something that can be moved stands here now.
+    pub fn put(&mut self, footprints: &[Footprint]) {
+        self.shift(footprints, true);
+    }
+
+    /// It is gone.
+    pub fn take(&mut self, footprints: &[Footprint]) {
+        self.shift(footprints, false);
+    }
+
+    fn shift(&mut self, footprints: &[Footprint], there: bool) {
+        if self.bare.is_empty() {
+            self.bare = self.cost.iter().map(|c| (*c, 0)).collect();
+        }
+        for i in footprints
+            .iter()
+            .flat_map(|f| self.covered(f))
+            .collect::<Vec<_>>()
+        {
+            let (bare, n) = &mut self.bare[i];
+            *n = if there {
+                n.saturating_add(1)
+            } else {
+                n.saturating_sub(1)
+            };
+            self.cost[i] = if *n > 0 { BLOCKED } else { *bare };
+        }
+        self.regions = Default::default();
     }
 
     /// Build the grid for `map`. `blockers` are footprints of solid objects;
@@ -260,6 +327,8 @@ impl NavGrid {
             cost,
             road_cost: if map.streets.is_empty() { 9 } else { STREET },
             regions: Default::default(),
+            bare: Vec::new(),
+            clearance,
         }
     }
 
@@ -339,7 +408,10 @@ impl NavGrid {
                 }
             }
         }
-        NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
+        NavGrid {
+            clearance: self.clearance,
+            ..NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
+        }
     }
 
     pub fn is_road(&self, p: Vec2) -> bool {
@@ -470,7 +542,7 @@ impl NavGrid {
 
     /// [`Self::count_regions`], worked out once.
     fn regions(&self) -> &(Vec<u32>, Vec<usize>) {
-        self.regions.get_or_init(|| self.count_regions())
+        self.regions.0.get_or_init(|| self.count_regions())
     }
 
     /// Number the areas of cells that are connected to each other (0 =
@@ -703,15 +775,7 @@ mod tests {
     use super::*;
 
     fn open_grid(w: usize, h: usize) -> NavGrid {
-        let mut g = NavGrid {
-            origin: Vec2::ZERO,
-            cell: 100.0,
-            width: w,
-            height: h,
-            cost: vec![10; w * h],
-            road_cost: 9,
-            regions: Default::default(),
-        };
+        let mut g = NavGrid::from_cost(Vec2::ZERO, 100.0, w, h, vec![10; w * h]);
         for y in 0..h {
             for x in 0..w {
                 if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
@@ -746,6 +810,28 @@ mod tests {
             assert!(g.line_free(w[0], w[1]));
         }
         assert!(p.iter().any(|q| q.y > 1650.0));
+    }
+
+    #[test]
+    fn a_wall_that_is_taken_away_leaves_a_way_through() {
+        let mut g = open_grid(20, 20);
+        let wall = Footprint {
+            center: Vec2::new(1050.0, 1000.0),
+            axis_x: Vec2::X,
+            axis_y: Vec2::Y,
+            half: Vec2::new(40.0, 1000.0),
+        };
+        let (a, b) = (Vec2::new(250.0, 250.0), Vec2::new(1650.0, 250.0));
+        g.put(&[wall]);
+        // twice: something else stands there too
+        g.put(&[wall]);
+        assert!(g.connected_path(a, b).is_none());
+        g.take(&[wall]);
+        assert!(g.connected_path(a, b).is_none());
+        g.take(&[wall]);
+        assert_eq!(g.connected_path(a, b).unwrap().len(), 2);
+        // the border stays closed
+        assert!(!g.is_free(Vec2::new(1050.0, 50.0)));
     }
 
     #[test]

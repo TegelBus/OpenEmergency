@@ -1,0 +1,400 @@
+//! Everything lying and standing around on the map that is not a house or a
+//! unit: wrecks, containers, rubble, trees. Cranes lift them, bulldozers
+//! push them, chainsaws cut them, scripts remove them.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use glam::{Mat4, Vec2, Vec3};
+use oe_assets::nav::Footprint;
+use oe_assets::{ModelAsset, VehicleAsset, WorldAsset};
+use oe_formats::e4m::Map;
+
+use crate::fire::OBJECT_ID_BASE;
+use crate::world_renderer::{DynamicModel, FrameScene};
+
+/// `Flags` bits of object prototypes, found by comparing the prototypes that
+/// have them (bushes and trees can be cut, wrecks can be lifted, …).
+pub const FLAG_BITS: [(&str, u32); 8] = [
+    ("OF_USABLE", 2),
+    ("OF_BULLDOZABLE", 3),
+    ("OF_TRANSPORTABLE", 4),
+    ("OF_PULLABLE", 5),
+    ("OF_CUTABLE", 9),
+    ("OF_RECOVERABLE", 11),
+    ("OF_FLOTSAM", 12),
+    ("OF_CARRYABLE_BY_BULLDOZER", 15),
+];
+
+pub struct Thing {
+    pub id: u32,
+    pub prototype: String,
+    pub flags: i32,
+    /// Size of the model, around its origin.
+    pub bounds: [f32; 6],
+    pub transform: Mat4,
+    /// The unit that carries it.
+    pub on: Option<u32>,
+    /// How it is turned on whatever carries it.
+    pub turned: Mat4,
+    pub gone: bool,
+    /// Not where the map has it any more: drawn on its own.
+    pub moved: bool,
+    models: Vec<(Arc<ModelAsset>, Mat4)>,
+    instances: Range<usize>,
+    /// What it blocks, where it stands now.
+    blocks: Vec<Footprint>,
+    pub script: crate::persons::ScriptState,
+}
+
+impl Thing {
+    fn corners(&self, m: &Mat4) -> [Vec3; 8] {
+        let b = self.bounds;
+        std::array::from_fn(|i| {
+            let pick = |bit: usize, a: usize| b[if i >> bit & 1 == 0 { a } else { a + 3 }];
+            m.transform_point3(Vec3::new(pick(0, 0), pick(1, 1), pick(2, 2)))
+        })
+    }
+
+    /// Lowest and highest corner of the box around it when placed with `m`.
+    pub fn extent(&self, m: &Mat4) -> (Vec3, Vec3) {
+        let c = self.corners(m);
+        let low = c.iter().copied().fold(Vec3::MAX, Vec3::min);
+        let high = c.iter().copied().fold(Vec3::MIN, Vec3::max);
+        (low, high)
+    }
+
+    pub fn center(&self) -> Vec3 {
+        let (a, b) = self.extent(&self.transform);
+        (a + b) * 0.5
+    }
+
+    pub fn radius(&self) -> f32 {
+        let b = self.bounds;
+        Vec2::new(b[3] - b[0], b[4] - b[1]).length() * 0.5
+    }
+
+    pub fn has(&self, flag: &str) -> bool {
+        let bit = FLAG_BITS.iter().find(|f| f.0 == flag);
+        bit.is_some_and(|(_, b)| self.flags >> b & 1 != 0)
+    }
+
+    /// Turned like `turn`, with the middle of its top at `hook`.
+    pub fn hanging(&self, hook: Vec3, turn: Mat4) -> Mat4 {
+        let (a, b) = self.extent(&turn);
+        let top = Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, b.z);
+        Mat4::from_translation(hook - top) * turn
+    }
+
+    /// Turned like `turn`, standing at `foot`.
+    pub fn standing(&self, foot: Vec3, turn: Mat4) -> Mat4 {
+        let (a, b) = self.extent(&turn);
+        let low = Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, a.z);
+        Mat4::from_translation(foot - low) * turn
+    }
+
+    /// The way it is turned, without where it is.
+    pub fn turn(&self) -> Mat4 {
+        Mat4::from_mat3(glam::Mat3::from_mat4(self.transform))
+    }
+
+    /// How far along a ray, if the ray hits its box.
+    fn hit(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let m = self.transform.inverse();
+        let (o, d) = (m.transform_point3(origin), m.transform_vector3(dir));
+        let (mut near, mut far) = (0.0f32, f32::MAX);
+        for i in 0..3 {
+            let (lo, hi) = (self.bounds[i] - 5.0, self.bounds[i + 3] + 5.0);
+            if d[i].abs() < 1e-6 {
+                if o[i] < lo || o[i] > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo - o[i]) / d[i], (hi - o[i]) / d[i]);
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+        (near <= far).then_some(near)
+    }
+}
+
+#[derive(Default)]
+pub struct Things {
+    pub list: Vec<Thing>,
+    by_id: HashMap<u32, usize>,
+    /// Instances of the map that are not where they were.
+    hidden: Arc<HashSet<usize>>,
+    /// Changes for the route grids: what, and whether it is there now.
+    pub changes: Vec<(Vec<Footprint>, bool)>,
+}
+
+impl Things {
+    pub fn of(world: &WorldAsset) -> Things {
+        let mut things = Things::default();
+        for s in &world.scenery {
+            let o = &world.map.objects[s.object];
+            let at = Mat4::from_translation(Vec3::from(o.position))
+                * Mat4::from_mat3(oe_assets::world::rotation_from_rows(&o.rotation));
+            let back = at.inverse();
+            let models = world.instances[s.instances.clone()]
+                .iter()
+                .map(|i| {
+                    let m = Mat4::from_cols_array(&i.transform);
+                    (world.models[i.model].clone(), back * m)
+                })
+                .collect();
+            things.push(Thing {
+                id: OBJECT_ID_BASE + s.object as u32,
+                prototype: o.prototype.clone(),
+                flags: s.flags,
+                bounds: s.bounds,
+                transform: at,
+                on: None,
+                turned: Mat4::IDENTITY,
+                gone: false,
+                moved: false,
+                models,
+                instances: s.instances.clone(),
+                blocks: s.blocks.clone(),
+                script: Default::default(),
+            });
+        }
+        things
+    }
+
+    fn push(&mut self, t: Thing) {
+        self.by_id.insert(t.id, self.list.len());
+        self.list.push(t);
+    }
+
+    /// Something new, made by a script.
+    pub fn add(&mut self, id: u32, asset: &VehicleAsset, at: Mat4) {
+        let body = asset.parts.first();
+        self.push(Thing {
+            id,
+            prototype: asset.prototype.clone(),
+            flags: asset.flags,
+            bounds: body.map_or([0.0; 6], |p| p.model.bounds),
+            transform: at,
+            on: None,
+            turned: Mat4::IDENTITY,
+            gone: false,
+            moved: true,
+            models: asset
+                .parts
+                .iter()
+                .map(|p| (p.model.clone(), p.local))
+                .collect(),
+            instances: 0..0,
+            blocks: Vec::new(),
+            script: Default::default(),
+        });
+    }
+
+    fn index(&self, id: i64) -> Option<usize> {
+        let i = *self.by_id.get(&u32::try_from(id).ok()?)?;
+        (!self.list[i].gone).then_some(i)
+    }
+
+    pub fn get(&self, id: i64) -> Option<&Thing> {
+        self.index(id).map(|i| &self.list[i])
+    }
+
+    pub fn get_mut(&mut self, id: i64) -> Option<&mut Thing> {
+        self.index(id).map(|i| &mut self.list[i])
+    }
+
+    /// What vehicle or person `id` carries.
+    pub fn carried(&self, id: u32) -> Option<&Thing> {
+        self.list.iter().find(|t| t.on == Some(id) && !t.gone)
+    }
+
+    /// It leaves its place on the map.
+    fn loosen(&mut self, i: usize) {
+        let t = &mut self.list[i];
+        if !t.moved {
+            t.moved = true;
+            Arc::make_mut(&mut self.hidden).extend(t.instances.clone());
+        }
+        if t.on.is_none() && !t.blocks.is_empty() {
+            self.changes.push((t.blocks.clone(), false));
+        }
+    }
+
+    /// `by` takes it along; `turned` is how it hangs or lies there.
+    pub fn take(&mut self, id: i64, by: u32, turned: Mat4) {
+        if let Some(i) = self.index(id) {
+            self.loosen(i);
+            self.list[i].on = Some(by);
+            self.list[i].turned = turned;
+        }
+    }
+
+    /// It stands at `at` now, on its own.
+    pub fn put(&mut self, id: i64, at: Mat4) {
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        self.loosen(i);
+        let t = &mut self.list[i];
+        // the footprints still are where it was last put down
+        let blocks: Vec<Footprint> = match t.blocks.is_empty() {
+            true => Vec::new(),
+            false => vec![Footprint::from_bounds(t.bounds, &at)],
+        };
+        t.blocks = blocks;
+        t.transform = at;
+        t.on = None;
+        if !t.blocks.is_empty() {
+            self.changes.push((t.blocks.clone(), true));
+        }
+    }
+
+    pub fn remove(&mut self, id: i64) {
+        if let Some(i) = self.index(id) {
+            self.loosen(i);
+            self.list[i].on = None;
+            self.list[i].gone = true;
+        }
+    }
+
+    /// The nearest one under the mouse that somebody can do something with.
+    pub fn pick(&self, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
+        let mask = FLAG_BITS.iter().fold(0, |m, f| m | 1 << f.1);
+        self.list
+            .iter()
+            .filter(|t| !t.gone && (t.flags & mask != 0 || !t.script.flags.is_empty()))
+            .filter_map(|t| Some((t.hit(origin, dir)?, t.id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    pub fn draw(&self, scene: &mut FrameScene) {
+        scene.hidden = self.hidden.clone();
+        for t in self.list.iter().filter(|t| t.moved && !t.gone) {
+            for (model, local) in &t.models {
+                scene.dynamic.push(DynamicModel {
+                    model: model.clone(),
+                    transform: t.transform * *local,
+                });
+            }
+        }
+    }
+
+    pub fn save(&self) -> Vec<SavedThing> {
+        self.list
+            .iter()
+            .filter(|t| t.moved)
+            .map(|t| SavedThing {
+                id: t.id,
+                prototype: (t.id < OBJECT_ID_BASE).then(|| t.prototype.clone()),
+                transform: t.transform.to_cols_array(),
+                turned: t.turned.to_cols_array(),
+                on: t.on,
+                gone: t.gone,
+                flags: t.flags,
+            })
+            .collect()
+    }
+
+    /// As saved; what scripts made has to be there already.
+    pub fn restore(&mut self, saved: &[SavedThing]) {
+        for s in saved {
+            let id = s.id as i64;
+            let Some(t) = self.get_mut(id) else {
+                continue;
+            };
+            t.flags = s.flags;
+            if s.gone {
+                self.remove(id);
+            } else if let Some(by) = s.on {
+                self.take(id, by, Mat4::from_cols_array(&s.turned));
+            } else {
+                self.put(id, Mat4::from_cols_array(&s.transform));
+            }
+        }
+    }
+}
+
+/// Something that is not where the map has it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SavedThing {
+    pub id: u32,
+    /// Made by a script: what it is.
+    pub prototype: Option<String>,
+    transform: [f32; 16],
+    turned: [f32; 16],
+    on: Option<u32>,
+    gone: bool,
+    flags: i32,
+}
+
+/// The ground at `p` as a point.
+pub fn ground(map: &Map, p: Vec2) -> Vec3 {
+    p.extend(map.height_at(p.x, p.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn things() -> Things {
+        let mut t = Things::default();
+        t.push(Thing {
+            id: OBJECT_ID_BASE,
+            prototype: String::new(),
+            flags: 1 << 11,
+            bounds: [-100.0, -50.0, 0.0, 100.0, 50.0, 80.0],
+            transform: Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0)),
+            on: None,
+            turned: Mat4::IDENTITY,
+            gone: false,
+            moved: false,
+            models: Vec::new(),
+            instances: 4..6,
+            blocks: vec![Footprint {
+                center: Vec2::new(1000.0, 0.0),
+                axis_x: Vec2::X,
+                axis_y: Vec2::Y,
+                half: Vec2::new(100.0, 50.0),
+            }],
+            script: Default::default(),
+        });
+        t
+    }
+
+    #[test]
+    fn moving_a_thing_frees_its_place_and_blocks_the_new_one() {
+        let mut t = things();
+        let id = OBJECT_ID_BASE as i64;
+        t.take(id, 7, Mat4::IDENTITY);
+        assert_eq!(t.hidden.len(), 2);
+        assert_eq!(t.changes.len(), 1);
+        assert!(!t.changes[0].1);
+        assert!(t.carried(7).is_some());
+        let turn = Mat4::from_rotation_z(1.0);
+        let at = t
+            .get(id)
+            .unwrap()
+            .standing(Vec3::new(0.0, 500.0, 20.0), turn);
+        t.put(id, at);
+        assert_eq!(t.changes.len(), 2);
+        assert!(t.changes[1].1);
+        assert!(t.changes[1].0[0].center.distance(Vec2::new(0.0, 500.0)) < 1.0);
+        assert!((t.get(id).unwrap().extent(&at).0.z - 20.0).abs() < 0.1);
+        t.remove(id);
+        assert!(t.get(id).is_none());
+        assert_eq!(t.changes.len(), 3);
+    }
+
+    #[test]
+    fn a_click_hits_the_box() {
+        let t = things();
+        let down = -Vec3::Z;
+        assert!(t.pick(Vec3::new(1090.0, 40.0, 500.0), down).is_some());
+        assert!(t.pick(Vec3::new(1090.0, 80.0, 500.0), down).is_none());
+        let hang = t.list[0].hanging(Vec3::new(0.0, 0.0, 300.0), Mat4::IDENTITY);
+        assert!((t.list[0].extent(&hang).1.z - 300.0).abs() < 0.1);
+    }
+}

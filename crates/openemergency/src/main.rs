@@ -14,6 +14,7 @@ mod persons;
 mod post;
 mod renderer;
 mod script_host;
+mod things;
 mod units;
 mod viewer;
 mod world_renderer;

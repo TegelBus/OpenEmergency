@@ -22,6 +22,10 @@ use aerial::window_in_reach;
 mod audit;
 #[path = "boats.rs"]
 mod boats;
+#[path = "crane.rs"]
+pub mod crane;
+#[path = "dozer.rs"]
+mod dozer;
 #[path = "houses.rs"]
 mod houses;
 #[path = "hud_game.rs"]
@@ -38,6 +42,7 @@ mod target_menu;
 use crate::actions::Action;
 use crate::persons::{self, Person, Task};
 use crate::script_host::{self, Commands, Constants, LoadHost, Requests, ScriptWorld, FLOOR_ID};
+use crate::things;
 use crate::units::{self, Vehicle};
 use crate::viewer::{self, StartupArgs};
 use crate::world_renderer::{FrameScene, Ring, RtsCamera, WorldDrawOptions, WorldRenderer};
@@ -150,6 +155,7 @@ pub struct App {
     ctrl: bool,
     audio: crate::audio::Audio,
     dummies: Vec<script_host::Dummy>,
+    things: things::Things,
     next_sound: i64,
     /// Seconds until script-made objects act again.
     dummy_wait: f32,
@@ -288,6 +294,7 @@ impl App {
                 crate::audio::Audio::new()
             },
             dummies: Vec::new(),
+            things: Default::default(),
             next_sound: 0,
             dummy_wait: 0.0,
             civilians: None,
@@ -572,15 +579,17 @@ impl App {
                     );
                     ctx.load_texture("minimap", img, egui::TextureOptions::LINEAR)
                 });
-                if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
-                    r.set_world(world.clone());
-                }
                 self.world = Some(world);
                 self.paused = false;
                 self.screen = Screen::InGame;
                 self.start_session(ctx);
                 if let Some(save) = self.pending_save.take() {
                     self.restore(*save);
+                }
+                if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
+                    if let Some(world) = &self.world {
+                        r.set_world(world.clone());
+                    }
                 }
             }
             Err(e) => {
@@ -1145,6 +1154,10 @@ impl App {
             None => Default::default(),
         };
         self.hud.money = self.street.params.budget;
+        self.things = match &self.world {
+            Some(world) => things::Things::of(world),
+            None => Default::default(),
+        };
         self.dummies.clear();
         self.objectives.clear();
         self.script_events.clear();
@@ -1603,6 +1616,7 @@ impl App {
                 hydrants: &self.street.hydrants,
                 open_houses: &self.open_houses,
                 dummies: &mut self.dummies,
+                things: &mut self.things,
                 next_sound: &mut self.next_sound,
                 objectives: &mut self.objectives,
                 rng: &mut self.incident_rng,
@@ -1791,7 +1805,15 @@ impl App {
             street::pick_hydrant(&barriers, origin, dir)
         })
         .or_else(|| street::pick_hydrant(&self.street.hydrants, origin, dir))
-        .or_else(|| self.pick_house(origin, dir))
+        .or_else(|| {
+            // a house hides what lies behind it
+            let thing = self.things.pick(origin, dir);
+            let house = self.pick_house(origin, dir);
+            match (thing, house) {
+                (Some(t), h) if h.is_none_or(|h| t.0 < h.0) => Some(t),
+                (_, h) => h,
+            }
+        })
         .or_else(|| self.pick_object(origin, dir))
         .map(|x| x.1)
     }
@@ -1918,16 +1940,52 @@ impl App {
                 None => true,
                 Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => !v.is_moving(),
                 Some(Action::Wait(t)) => v.actions.elapsed >= *t,
+                Some(Action::TurnTo(_) | Action::TurnToObject(_)) if v.bucket.is_some() => {
+                    let to = match v.actions.current {
+                        Some(Action::TurnTo(p)) => Some(p),
+                        Some(Action::TurnToObject(t)) => {
+                            self.things.get(t as i64).map(|t| t.center().truncate())
+                        }
+                        _ => None,
+                    };
+                    to.is_none_or(|p| v.turn_on_the_spot(p, dt))
+                }
                 Some(Action::ReturnToBase) => false,
                 Some(Action::FlyTo(..)) => v.flight.is_none(),
                 Some(Action::HeliFollow(_)) => v.follow.is_none(),
-                Some(Action::Install(_) | Action::InstallAt(_)) => v.actions.elapsed >= 3.0,
+                Some(Action::Install(_) | Action::InstallAt(_)) => {
+                    let busy = v
+                        .crane
+                        .as_ref()
+                        .is_some_and(|c| c.goal.is_none() && !c.at_rest());
+                    v.actions.elapsed >= 3.0 && !busy
+                }
                 Some(Action::BasketUp) | Some(Action::BasketDown(_)) => {
                     !v.ladder.as_ref().is_some_and(|l| l.moving())
                 }
                 Some(Action::PickUp(t)) => {
+                    let (t, dozer) = (*t, v.bucket.is_some());
+                    !if dozer {
+                        self.scoop(vi, t)
+                    } else {
+                        self.fish_out(vi, t)
+                    }
+                }
+                Some(Action::CraneLift(t)) => {
                     let t = *t;
-                    !self.fish_out(vi, t)
+                    !self.crane_lift(vi, t)
+                }
+                Some(Action::CraneDrop(at)) => {
+                    let at = *at;
+                    !self.crane_drop(vi, at)
+                }
+                Some(Action::MoveBucket(up)) => {
+                    let up = *up;
+                    !self.move_bucket(vi, up)
+                }
+                Some(Action::Flatten(t)) => {
+                    let t = *t;
+                    !self.flatten(vi, t)
                 }
                 Some(Action::LoadUp(t)) => {
                     let t = *t;
@@ -1987,7 +2045,14 @@ impl App {
                 Action::Unload(at) => self.unload_load(vi, *at),
                 Action::LaunchBoat(stage) => self.launch_boat(vi, *stage),
                 Action::EmptyBoat => self.empty_boat(vi),
-                Action::Drop => self.bring_ashore(vi),
+                Action::Drop if v.is_boat() => self.bring_ashore(vi),
+                Action::Drop => self.put_down(vi, None),
+                Action::MoveBucket(up) => {
+                    if let Some(b) = v.bucket.as_mut().filter(|b| b.down == *up) {
+                        b.down = !*up;
+                        b.time = 0.0;
+                    }
+                }
                 Action::Move(p) => {
                     v.drive_to(world.nav_for(v.asset.mover), *p);
                 }
@@ -2003,6 +2068,11 @@ impl App {
                                 .iter()
                                 .find(|x| x.id == *t)
                                 .map(|x| x.position)
+                        })
+                        .or_else(|| {
+                            let t = self.things.get(*t as i64);
+                            let burns = self.fires.is_burning(t?.id as i64);
+                            t.filter(|_| !burns).map(|t| t.center().truncate())
                         })
                         .or_else(|| {
                             // a fire: close enough for the cannon
@@ -2303,7 +2373,11 @@ impl App {
                         .iter()
                         .find(|v| v.id == *t)
                         .map(|v| v.position)
-                        .or_else(|| self.persons.iter().find(|p| p.id == *t).map(|p| p.position));
+                        .or_else(|| self.persons.iter().find(|p| p.id == *t).map(|p| p.position))
+                        .or_else(|| {
+                            let t = self.things.get(*t as i64)?;
+                            Some(t.center().truncate())
+                        });
                     if let Some(tp) = target {
                         let d = tp - self.persons[pi].position;
                         if d.length_squared() > 1.0 {
@@ -2541,7 +2615,21 @@ impl App {
         self.selected = None;
     }
 
+    /// Routes take into account what was moved. Only possible while nobody
+    /// else looks at the world; otherwise a moment later.
+    fn settle_ground(&mut self) {
+        if self.things.changes.is_empty() {
+            return;
+        }
+        if let Some(world) = self.world.as_mut().and_then(Arc::get_mut) {
+            for (what, there) in self.things.changes.drain(..) {
+                world.block(&what, there);
+            }
+        }
+    }
+
     fn simulate(&mut self, dt: f32) {
+        self.settle_ground();
         let Some(world) = self.world.clone() else {
             return;
         };
@@ -2560,6 +2648,7 @@ impl App {
         }
         self.fly(dt);
         self.vehicles.iter_mut().for_each(|v| v.animate(dt));
+        self.crane_step(dt);
         self.carry_loads();
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world, dt);
@@ -3211,6 +3300,7 @@ impl App {
         self.fires.draw(&mut scene.particles);
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
+        self.things.draw(&mut scene);
         for v in &self.vehicles {
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
@@ -3235,6 +3325,7 @@ impl App {
     fn game_screen(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        self.settle_ground();
         let Some(world) = self.world.clone() else {
             self.screen = Screen::Menu;
             return;

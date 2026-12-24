@@ -1131,6 +1131,8 @@ impl App {
         println!("{} on foot: {}", crew.len(), commands.join(" "));
         let flat = |p: V2| Vec3::new(p.x, p.y, 0.0);
         match name {
+            "crane" => self.test_crane(vid),
+            "dozer" => self.test_dozer(vid),
             "house" => self.test_house(&crew),
             "window" => self.test_window(vid, &crew),
             "diver" => self.test_water(false, vid, &crew),

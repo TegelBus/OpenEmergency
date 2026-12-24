@@ -97,26 +97,6 @@ impl App {
         }
     }
 
-    /// Vehicles and wrecks on a tow truck ride along.
-    pub(super) fn carry_loads(&mut self) {
-        for i in 0..self.vehicles.len() {
-            let Some(c) = self.vehicles[i].loaded_on else {
-                continue;
-            };
-            let Some(t) = self.vehicles.iter().find(|v| v.id == c) else {
-                self.vehicles[i].loaded_on = None;
-                continue;
-            };
-            let bed = Vec3::new(-t.asset.size.x * 0.12, 0.0, t.asset.size.z * 0.45);
-            let (at, heading) = (t.transform * Mat4::from_translation(bed), t.heading);
-            let v = &mut self.vehicles[i];
-            v.transform = at;
-            v.position = at.w_axis.truncate().truncate();
-            v.heading = heading;
-            v.waiting = 0.0;
-        }
-    }
-
     /// Take `target` on the back of vehicle `vi`; false when done.
     pub(super) fn load_up(&mut self, vi: usize, target: u32) -> bool {
         if self.vehicles[vi].actions.elapsed < 3.0 {
@@ -126,11 +106,22 @@ impl App {
             let v = &self.vehicles[vi];
             (v.id, v.position, v.half_length() + 700.0)
         };
+        if self.vehicles[vi].bucket.is_some() {
+            return self.drive_onto(vi, target);
+        }
         if self.vehicles[vi].boat_transporter() {
             self.take_boat(vi, target);
             return false;
         }
-        let busy = self.vehicles.iter().any(|v| v.loaded_on == Some(id));
+        let busy = self.load_on(id).is_some();
+        let heading = self.vehicles[vi].heading;
+        if let Some(t) = self.things.get(target as i64) {
+            if !busy && t.center().truncate().distance(at) < reach + t.radius() {
+                let turned = Mat4::from_rotation_z(-heading) * t.turn();
+                self.things.take(target as i64, id, turned);
+            }
+            return false;
+        }
         if let Some(t) = self
             .vehicles
             .iter_mut()
@@ -149,6 +140,11 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
+        if self.vehicles[vi].dozer_transporter() {
+            self.unload_dozer(vi);
+            return;
+        }
+        self.put_down(vi, at);
         let v = &self.vehicles[vi];
         let (id, heading) = (v.id, v.heading);
         let behind = v.position - V2::from_angle(heading) * (v.asset.size.x + 120.0);

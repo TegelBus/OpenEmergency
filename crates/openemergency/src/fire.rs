@@ -389,6 +389,20 @@ impl Fires {
         hot
     }
 
+    /// It is out, and can't burn any more (it is taken away).
+    pub fn douse(&mut self, id: i64) {
+        let Some(o) = self.object(id) else {
+            return;
+        };
+        for i in o.points.clone() {
+            let p = &mut self.points[i];
+            p.burning = false;
+            p.burned_out = true;
+            p.smoke_left = 0.0;
+            p.emitters.iter_mut().for_each(|e| e.stopping = true);
+        }
+    }
+
     /// Every fire point that is not as it was at the start.
     pub fn save(&self) -> Vec<SavedPoint> {
         self.points

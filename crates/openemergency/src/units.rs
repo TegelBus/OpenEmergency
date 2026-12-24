@@ -42,6 +42,16 @@ pub const MAX_ENERGY: f32 = 100.0;
 pub const LANE: f32 = 130.0;
 const MAX_STEER: f32 = 0.6;
 
+/// The bucket of a bulldozer.
+#[derive(Debug, Clone)]
+pub struct Bucket {
+    pub down: bool,
+    /// Seconds since it was told to go up or down.
+    pub time: f32,
+    /// Pushing something flat.
+    pub working: bool,
+}
+
 pub struct Vehicle {
     /// Name scripts know it by (the map's name for placed vehicles).
     pub name: String,
@@ -89,7 +99,10 @@ pub struct Vehicle {
     pub follow: Option<u32>,
     /// On the back of this truck.
     pub loaded_on: Option<u32>,
-    /// A transporter whose boat is in the water.
+    /// Hanging on a crane, turned this far from its arm.
+    pub hangs: Option<f32>,
+    /// A transporter whose boat is in the water, or whose bulldozer is at
+    /// work.
     pub boat_gone: bool,
     /// Legs or ramp out (`Install`).
     pub installed: bool,
@@ -100,6 +113,8 @@ pub struct Vehicle {
     /// Animation of its parts (rotor, support legs) and the time into it, ms.
     pub part_anim: Option<(String, f32)>,
     pub ladder: Option<crate::ladder::Ladder>,
+    pub crane: Option<crate::app::crane::Crane>,
+    pub bucket: Option<Bucket>,
     /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
     pub energy: f32,
     /// Driving around this parked vehicle, for so many more seconds.
@@ -131,6 +146,11 @@ fn inside_turn(to: Vec2, heading: f32, wheelbase: f32) -> bool {
     let left = Vec2::from_angle(heading).perp();
     let side = if to.dot(left) < 0.0 { -left } else { left };
     to.distance(side * radius) < radius * 0.95
+}
+
+/// The bulldozer on its truck ("RL"), and on the way off it.
+fn is_dozer_part(p: &oe_assets::VehiclePart) -> bool {
+    p.kind == PartKind::Super && ["rl", "rl1", "rl2"].contains(&p.name.as_str())
 }
 
 fn is_boat_part(p: &oe_assets::VehiclePart) -> bool {
@@ -169,6 +189,17 @@ impl Vehicle {
             .unwrap_or(15.0);
         let commands = asset.commands.clone();
         let ladder = crate::ladder::Ladder::of(&asset);
+        let crane = crate::app::crane::Crane::of(&asset);
+        let dozes = asset
+            .parts
+            .iter()
+            .filter(|p| p.kind == PartKind::Body)
+            .any(|p| p.model.animations.iter().any(|a| a.name == "laydown"));
+        let bucket = dozes.then_some(Bucket {
+            down: false,
+            time: 100.0,
+            working: false,
+        });
         let mut v = Vehicle {
             id,
             name: unit.to_string(),
@@ -200,12 +231,15 @@ impl Vehicle {
             flight: None,
             follow: None,
             loaded_on: None,
+            hangs: None,
             boat_gone: false,
             installed: false,
             install_target: None,
             cannon: false,
             part_anim: None,
             ladder,
+            crane,
+            bucket,
             energy: MAX_ENERGY,
             passing: None,
             squeeze: 0.0,
@@ -229,6 +263,11 @@ impl Vehicle {
     /// Made to carry a motor boat (`FMB…` among its superstructures)?
     pub fn boat_transporter(&self) -> bool {
         self.asset.parts.iter().any(is_boat_part)
+    }
+
+    /// Made to carry a bulldozer?
+    pub fn dozer_transporter(&self) -> bool {
+        self.asset.parts.iter().any(is_dozer_part)
     }
 
     pub fn destination(&self) -> Option<Vec2> {
@@ -261,6 +300,15 @@ impl Vehicle {
     pub fn stop(&mut self) {
         self.path.clear();
         self.next = 0;
+    }
+
+    /// A bulldozer turns where it stands; true when it looks at `to`.
+    pub fn turn_on_the_spot(&mut self, to: Vec2, dt: f32) -> bool {
+        let d = to - self.position;
+        let left = wrap_angle(d.y.atan2(d.x) - self.heading);
+        let step = 0.7 * dt;
+        self.heading = wrap_angle(self.heading + left.clamp(-step, step));
+        left.abs() <= step || d.length_squared() < 1.0
     }
 
     /// Half the length of the body.
@@ -369,7 +417,8 @@ impl Vehicle {
         let playing = self.part_anim.as_ref().map_or("", |a| a.0.as_str());
         let legs = |way: &str| {
             let mut all = self.asset.parts.iter().flat_map(|p| &p.model.animations);
-            all.find(|a| a.name.ends_with(way)).map(|a| a.name.clone())
+            all.find(|a| a.name.starts_with("support") && a.name.ends_with(way))
+                .map(|a| a.name.clone())
         };
         let want = if self.flies {
             match (self.altitude > 0.0 || self.flight.is_some(), playing) {
@@ -377,12 +426,20 @@ impl Vehicle {
                 (false, "fly" | "stop") => Some("stop".to_string()),
                 _ => None,
             }
+        } else if let Some(b) = &mut self.bucket {
+            b.time += dt;
+            match (b.working, b.down, playing) {
+                (true, ..) => Some("bulldoze".to_string()),
+                (_, true, _) => Some("laydown".to_string()),
+                (_, _, "") => None,
+                _ => Some("pickup".to_string()),
+            }
         } else if self.installed {
-            legs("support_out")
+            legs("_out")
         } else if playing.is_empty() {
             None
         } else {
-            legs("support_in")
+            legs("_in")
         };
         match (want, &mut self.part_anim) {
             (Some(w), Some((name, t))) if *name == w => *t += dt * 1000.0,
@@ -398,7 +455,9 @@ impl Vehicle {
             if self.script.children.get(&part.name) == Some(&false) {
                 continue;
             }
-            if self.boat_gone && is_boat_part(part) {
+            if self.boat_gone && is_boat_part(part)
+                || is_dozer_part(part) && (self.boat_gone || part.name != "rl")
+            {
                 continue;
             }
             let local = match part.kind {
@@ -411,17 +470,18 @@ impl Vehicle {
                         * Mat4::from_rotation_y(self.wheel_spin)
                         * rot
                 }
-                PartKind::Super => match &self.ladder {
-                    Some(l) => l.place(&part.name) * part.local,
-                    None => part.local,
+                PartKind::Super => match (&self.ladder, &self.crane) {
+                    (Some(l), _) => l.place(&part.name) * part.local,
+                    (_, Some(c)) => c.place(&part.name) * part.local,
+                    _ => part.local,
                 },
                 _ => part.local,
             };
             let transform = self.transform * local;
-            let posed = self
-                .part_anim
-                .as_ref()
-                .and_then(|(name, t)| part.model.posed(name, *t, name == "fly"));
+            let posed = self.part_anim.as_ref().and_then(|(name, t)| {
+                let again = matches!(name.as_str(), "fly" | "bulldoze");
+                part.model.posed(name, *t, again)
+            });
             match posed {
                 Some(surfaces) => scene.skinned.push(SkinnedModel {
                     model: part.model.clone(),
@@ -433,6 +493,14 @@ impl Vehicle {
                     transform,
                 }),
             }
+        }
+        if let Some(c) = self.crane.as_ref().filter(|c| !c.at_rest()) {
+            let points = c.cable().map(|p| self.transform.transform_point3(p));
+            scene.ribbons.push(crate::world_renderer::Ribbon {
+                points: points.to_vec(),
+                width: 3.0,
+                color: [0.08, 0.08, 0.08],
+            });
         }
         for l in &self.asset.lights {
             if l.position.length_squared() < 1.0 {

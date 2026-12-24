@@ -72,6 +72,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Entering houses: roof off, door open, walk around walls and furniture, treat and carry out victims | ✅ |
 | Bridges over water | ✅ |
 | Boats: fire boat, motor boat on its transporter, landing stages | ✅ |
+| Crane (lift and put down wrecks and containers), bulldozer on its truck (flatten, carry) | ✅ |
 | Divers, drowning people | ✅ |
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |

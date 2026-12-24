@@ -37,6 +37,9 @@ pub struct Save {
     fires: Vec<crate::fire::SavedPoint>,
     fire_events: Vec<(u32, i64)>,
     objects: Vec<SavedObject>,
+    /// Things on the map that were moved or taken away.
+    #[serde(default)]
+    things: Vec<things::SavedThing>,
     objectives: Vec<(String, bool)>,
     groups: [Vec<u32>; 6],
 }
@@ -75,6 +78,13 @@ struct SavedVehicle {
     altitude: f32,
     flight: Option<([f32; 2], bool)>,
     loaded_on: Option<u32>,
+    #[serde(default)]
+    hangs: Option<f32>,
+    /// Turned, raised, out and cable, when the crane is at work.
+    #[serde(default)]
+    crane: Option<[f32; 4]>,
+    #[serde(default)]
+    bucket_down: bool,
     #[serde(default)]
     boat_gone: bool,
     installed: bool,
@@ -227,6 +237,13 @@ impl App {
             altitude: v.altitude,
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
             loaded_on: v.loaded_on,
+            hangs: v.hangs,
+            crane: v
+                .crane
+                .as_ref()
+                .filter(|c| c.goal.is_some())
+                .map(|c| [c.now.yaw, c.now.pitch, c.now.out, c.now.drop]),
+            bucket_down: v.bucket.as_ref().is_some_and(|b| b.down),
             boat_gone: v.boat_gone,
             installed: v.installed,
             install_target: v.install_target.and_then(object_of),
@@ -323,6 +340,7 @@ impl App {
             fires: self.fires.save(),
             fire_events: self.street.fires.clone(),
             objects: objects.collect(),
+            things: self.things.save(),
             objectives: self.objectives.clone(),
             groups: self.groups.clone(),
         }
@@ -452,6 +470,19 @@ impl App {
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
+            v.hangs = s.hangs;
+            if let (Some(c), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
+                c.now = crane::Pose {
+                    yaw,
+                    pitch,
+                    out,
+                    drop,
+                };
+                c.goal = Some(c.now);
+            }
+            if let Some(b) = &mut v.bucket {
+                b.down = s.bucket_down;
+            }
             v.installed = s.installed;
             v.install_target = s
                 .install_target
@@ -532,6 +563,17 @@ impl App {
                 p.patient = false;
             }
         }
+        self.things = things::Things::of(&world);
+        for t in &save.things {
+            let made = t
+                .prototype
+                .as_ref()
+                .and_then(|p| self.vehicle_asset(p).ok());
+            if let Some(asset) = made {
+                self.things.add(t.id, &asset, glam::Mat4::IDENTITY);
+            }
+        }
+        self.things.restore(&save.things);
         self.dummies.clear();
         for o in save.objects {
             let script = self.load_state(o.state);

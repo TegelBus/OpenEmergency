@@ -575,10 +575,26 @@ fn cmd_vehicle(args: &GameArgs, prototype: &str) -> Result<()> {
     println!("  size {:?} center {:?}", v.size, v.center);
     for p in &v.parts {
         let t = p.local.w_axis;
+        let b = p.model.bounds.map(|v| v.round() as i32);
         println!(
-            "  {:?} {} at ({:.0}, {:.0}, {:.0})",
-            p.kind, p.model.path, t.x, t.y, t.z
+            "  {:?} {:?} {} at ({:.0}, {:.0}, {:.0}), from {:?} to {:?}",
+            p.kind,
+            p.name,
+            p.model.path,
+            t.x,
+            t.y,
+            t.z,
+            &b[..3],
+            &b[3..]
         );
+        for a in &p.model.animations {
+            println!(
+                "    animation {} ({} frames, {:.0} ms)",
+                a.name,
+                a.frames.len(),
+                a.duration()
+            );
+        }
     }
     for l in &v.lights {
         println!(

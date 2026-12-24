@@ -71,12 +71,29 @@ pub struct WorldAsset {
     pub decals: Vec<DecalBatch>,
     pub models: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
+    /// One for every map object that is not a house or an actor.
+    pub scenery: Vec<Scenery>,
     /// Map objects that are actors in the game (named vehicles, persons):
     /// indices into `map.objects`. They are not part of `instances`.
     pub actors: Vec<usize>,
     /// Houses that can be entered.
     pub houses: Vec<House>,
     pub stats: WorldStats,
+}
+
+/// Something on the map that a crane or a bulldozer may move.
+#[derive(Debug, Clone)]
+pub struct Scenery {
+    /// Index into `map.objects`.
+    pub object: usize,
+    /// `Flags` of the prototype.
+    pub flags: i32,
+    /// Its models in [`WorldAsset::instances`].
+    pub instances: std::ops::Range<usize>,
+    /// Size of its own model, around its origin.
+    pub bounds: [f32; 6],
+    /// What it keeps vehicles and persons from walking through.
+    pub blocks: Vec<Footprint>,
 }
 
 /// A place on the waterside where boats land.
@@ -92,6 +109,17 @@ pub struct LandingStage {
 }
 
 impl WorldAsset {
+    /// Something was put down here (or picked up): routes change.
+    pub fn block(&mut self, footprints: &[Footprint], there: bool) {
+        for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
+            if there {
+                nav.put(footprints);
+            } else {
+                nav.take(footprints);
+            }
+        }
+    }
+
     /// The grid for this kind of vehicle.
     pub fn nav_for(&self, mover: Mover) -> &NavGrid {
         match mover {
@@ -187,6 +215,7 @@ pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
 }
 
 struct ProtoInfo {
+    flags: i32,
     model: Option<usize>,
     parts: Vec<PartInfo>,
 }
@@ -275,7 +304,11 @@ impl Loader<'_> {
                         }
                     })
                     .collect();
-                Some(Arc::new(ProtoInfo { model, parts }))
+                Some(Arc::new(ProtoInfo {
+                    flags: proto.int("Flags").unwrap_or(0),
+                    model,
+                    parts,
+                }))
             }
             None => {
                 self.stats.missing_prototypes += 1;
@@ -307,14 +340,17 @@ impl Loader<'_> {
         if let Some(mi) = info.model {
             let asset = &self.models[mi];
             if depth == 0 && blocks_vehicles(proto, asset.bounds) {
-                let f = Footprint::from_bounds(asset.bounds, &transform);
                 let kind = proto.to_lowercase();
+                let f = Footprint::from_bounds(asset.bounds, &transform);
                 if kind.contains("/trees/") {
                     // only the trunk is in the way, not the crown
                     let half = (f.half * 0.2).max(glam::Vec2::splat(12.0));
                     blockers.push(Footprint { half, ..f });
-                } else if kind.contains("/walls/") {
-                    // they come with corners and gateways
+                } else if kind.contains("/walls/")
+                    || (kind.contains("/debris/") && f.half.max_element() > 200.0)
+                {
+                    // they come with corners and gateways, and big ruins
+                    // are not solid blocks
                     blockers.extend(house::outline(
                         &house::Placed {
                             model: asset,
@@ -464,6 +500,7 @@ pub fn load_world(
     };
     let mut instances = Vec::new();
     let mut blockers = Vec::new();
+    let mut scenery = Vec::new();
     let total = map.objects.len().max(1);
     let mut actors = Vec::new();
     let mut houses = Vec::new();
@@ -478,11 +515,28 @@ pub fn load_world(
         let t = Mat4::from_translation(Vec3::from(obj.position))
             * Mat4::from_mat3(rotation_from_rows(&obj.rotation));
         let first = instances.len();
-        loader.place(&obj.prototype, t, 0, &mut instances, &mut blockers);
-        if obj.prototype.to_lowercase().contains("/openhouses/") {
-            let n = houses.len();
-            houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
+        let kind = obj.prototype.to_lowercase();
+        if kind.contains("houses/") {
+            loader.place(&obj.prototype, t, 0, &mut instances, &mut blockers);
+            if kind.contains("/openhouses/") {
+                let n = houses.len();
+                houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
+            }
+            continue;
         }
+        let mut blocks = Vec::new();
+        loader.place(&obj.prototype, t, 0, &mut instances, &mut blocks);
+        let Some(info) = loader.prototype(&obj.prototype) else {
+            blockers.extend(blocks);
+            continue;
+        };
+        scenery.push(Scenery {
+            object: i,
+            flags: info.flags,
+            instances: first..instances.len(),
+            bounds: info.model.map_or([0.0; 6], |m| loader.models[m].bounds),
+            blocks,
+        });
     }
 
     let spans: Vec<_> = map
@@ -516,7 +570,7 @@ pub fn load_world(
     }
 
     progress(0.86, "Planning roads");
-    let nav = NavGrid::build(&map, &blockers, 150.0, 130.0);
+    let mut nav = NavGrid::build(&map, &blockers, 150.0, 130.0);
     let mut nav_person = NavGrid::build(&map, &blockers, 50.0, 18.0);
     for c in &mut nav_person.cost {
         if *c != crate::nav::BLOCKED {
@@ -538,6 +592,7 @@ pub fn load_world(
             * Mat4::from_mat3(rotation_from_rows(&o.rotation));
         Some(Footprint::from_bounds(loader.models[model].bounds, &t))
     }));
+    blockers.extend(scenery.iter().flat_map(|s| s.blocks.iter().copied()));
     let nav_boat = NavGrid::water(&map, &terrains, "boat", &blockers, 80.0, 90.0);
     let nav_ship = NavGrid::water(&map, &terrains, "ship", &blockers, 80.0, 190.0);
     let dive_areas: Vec<_> = map
@@ -546,7 +601,14 @@ pub fn load_world(
         .filter(|a| terrains.allows(&a.class, "diver") == Some(true))
         .map(|a| a.points.clone())
         .collect();
-    let nav_diver = nav_person.with_diving(&map, &dive_areas);
+    let mut nav_diver = nav_person.with_diving(&map, &dive_areas);
+    for g in [&mut nav, &mut nav_person, &mut nav_diver] {
+        let all: Vec<_> = scenery
+            .iter()
+            .flat_map(|s| s.blocks.iter().copied())
+            .collect();
+        g.put(&all);
+    }
     let stages = landing_stages(&places, &nav, &nav_person, &nav_boat);
 
     progress(0.92, "Preparing ground");
@@ -598,6 +660,7 @@ pub fn load_world(
         decals,
         models: loader.models,
         instances,
+        scenery,
         actors,
         houses,
         stats,
@@ -692,6 +755,8 @@ fn blocks_vehicles(proto: &str, bounds: [f32; 6]) -> bool {
         "/lanterns/",
         "/garages/",
         "/park/",
+        "/debris/",
+        "/wrecks/",
     ];
     let tall = bounds[5] - bounds[2] > 60.0;
     let big = (bounds[3] - bounds[0]).max(bounds[4] - bounds[1]) > 30.0;
