@@ -123,7 +123,9 @@ impl App {
                 callers.push(p.id as i64);
             }
         }
-        let mut targets = callers.clone();
+        // a mod has hundreds of kinds: a sample of them will do as targets
+        let every = (callers.len() / 100) * 12 + 1;
+        let mut targets: Vec<i64> = callers.iter().copied().step_by(every).collect();
         targets.extend(self.fires.objects.iter().take(3).map(|o| o.id() as i64));
         targets.push(-1);
         let Some(world) = self.world.clone() else {
@@ -142,7 +144,7 @@ impl App {
                 let names = commands.names();
                 let (mut possible, mut pushed) = (0, 0);
                 for name in &names {
-                    let (mut can, mut did) = (false, false);
+                    let (mut can, mut did) = (false, 0);
                     for &c in &callers {
                         commands.check_visible(name, c, w);
                         if !commands.check_possible(name, c, w) {
@@ -151,13 +153,16 @@ impl App {
                         can = true;
                         for &t in &targets {
                             if commands.check_target(name, c, t, 0, w) {
-                                commands.push_actions(name, c, t, 0, w);
-                                did = true;
+                                // alarm scripts bring a whole column each time
+                                if did < 40 {
+                                    commands.push_actions(name, c, t, 0, w);
+                                }
+                                did += 1;
                             }
                         }
                     }
                     possible += can as usize;
-                    pushed += did as usize;
+                    pushed += (did > 0) as usize;
                 }
                 (names.len(), possible, pushed)
             })

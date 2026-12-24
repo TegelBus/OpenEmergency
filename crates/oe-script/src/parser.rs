@@ -211,7 +211,7 @@ impl Parser {
             name,
             base,
             fields,
-            methods,
+            methods: methods.into_iter().map(std::rc::Rc::new).collect(),
             enums,
         })
     }

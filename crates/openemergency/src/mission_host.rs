@@ -301,7 +301,24 @@ impl ScriptWorld<'_> {
                     Value::Str(s) => Some(s.to_string()),
                     _ => None,
                 })?;
-                let one = args.iter().map(|a| a.handle_id()).find(|id| *id > 0);
+                // a place, or something that stands there?
+                let one = args.iter().find_map(|a| match a {
+                    Value::Handle { id, .. } => Some(*id),
+                    _ => None,
+                });
+                let at = match one {
+                    Some(id) if name == "IsInTrigger" => {
+                        Some(self.position_of(id).unwrap_or(Vec3::INFINITY))
+                    }
+                    _ => args.iter().find_map(vec3),
+                };
+                if let Some(at) = at {
+                    let mut all = self.world.map.triggers.iter();
+                    return Some(Value::Bool(all.any(|t| {
+                        t.name.eq_ignore_ascii_case(&n)
+                            && crate::audio::inside(&t.points, at.truncate())
+                    })));
+                }
                 let role = match name {
                     "IsSquadInTrigger" => Some(2),
                     "IsCivilianInTrigger" => Some(1),
@@ -619,12 +636,28 @@ impl ScriptWorld<'_> {
         if places.is_empty() {
             return found;
         }
-        for v in self.everything() {
-            let id = v.handle_id();
-            let Some(p) = self.position_of(id) else {
-                continue;
-            };
-            if places.iter().any(|(o, h)| within(o, *h, p)) && self.actor_type(id) & mask != 0 {
+        // straight from the lists: mods ask this for every click
+        let here = |p: Vec3| places.iter().any(|(o, h)| within(o, *h, p));
+        let wants = |kind: Option<i64>| kind.is_some_and(|k| k & mask != 0);
+        let cars = wants(self.consts.get("ACTOR_VEHICLE"));
+        let people = wants(self.consts.get("ACTOR_PERSON"));
+        let vehicles = self.vehicles.iter().filter(|_| cars);
+        let vehicles = vehicles.map(|v| (v.id, v.transform.w_axis.truncate()));
+        let persons = self.persons.iter().filter(|_| people).map(|p| {
+            let car = p.in_vehicle;
+            let car = car.and_then(|v| self.vehicles.iter().find(|x| x.id == v));
+            let t = car.map_or(p.transform, |v| v.transform);
+            (p.id, t.w_axis.truncate())
+        });
+        let things = self.dummies.iter().map(|d| {
+            let moved = self.things.get(d.id as i64).filter(|t| t.moved);
+            (d.id, moved.map_or(d.position, |t| t.center()))
+        });
+        let all = vehicles.chain(persons).filter(|x| here(x.1));
+        found.extend(all.map(|x| x.0 as i64));
+        let hits: Vec<i64> = things.filter(|x| here(x.1)).map(|x| x.0 as i64).collect();
+        for id in hits {
+            if self.actor_type(id) & mask != 0 {
                 found.push(id);
             }
         }
