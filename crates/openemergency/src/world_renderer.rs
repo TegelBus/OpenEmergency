@@ -1003,7 +1003,7 @@ impl WorldRenderer {
             out.push(GpuSurface {
                 mesh,
                 texture,
-                alpha: s.texture.as_ref().is_some_and(|t| t.has_alpha),
+                alpha: s.has_holes(),
             });
         }
         out

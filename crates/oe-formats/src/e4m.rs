@@ -102,6 +102,8 @@ pub struct MapObject {
     pub burning: Vec<i32>,
     /// For persons: how they are at the start.
     pub person: Option<PersonStart>,
+    /// For vehicles: the path of the map they drive along.
+    pub route: Option<String>,
 }
 
 /// How the editor left a person.
@@ -211,6 +213,15 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
     let start = start
         .filter(|p| p.state < 16 && [p.health, p.life].iter().all(|v| (0.0..=1e5).contains(v)));
     Some((burning, start))
+}
+
+/// The route of a vehicle, somewhere in `b`, what comes behind its flags:
+/// twice `f32 5000`, `u8 0, u8 1`, and the name of the path (wstr0, may be
+/// empty).
+fn route_after(b: &[u8]) -> Option<String> {
+    const BEFORE: [u8; 10] = [0x00, 0x40, 0x9c, 0x45, 0x00, 0x40, 0x9c, 0x45, 0, 1];
+    let at = b.windows(BEFORE.len()).position(|w| w == BEFORE)?;
+    wstr_at(b, at + BEFORE.len()).map(|r| r.0)
 }
 
 #[derive(Debug, Clone)]
@@ -725,12 +736,21 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         name_before(b, i - 4, last_end).unwrap_or_else(|| "Unnamed".to_string());
                     let person = name.to_lowercase().contains("/persons/");
                     let flags = flags_after(b, end + 4 + 48);
+                    let route = flags
+                        .filter(|_| name.to_lowercase().contains("/vehicles/"))
+                        .and_then(|f| {
+                            let rest = &b[f.1..b.len().min(f.1 + 300)];
+                            // not the one of the next object
+                            let next = rest.windows(needle.len()).position(|w| w == needle);
+                            route_after(&rest[..next.unwrap_or(rest.len())])
+                        });
                     let (burning, person) = flags
                         .and_then(|f| start_after(b, f.1, person))
                         .unwrap_or_default();
                     out.push(MapObject {
                         burning,
                         person,
+                        route,
                         name: label,
                         prototype: name,
                         position: [f[0], f[1], f[2]],
@@ -1143,6 +1163,22 @@ mod tests {
         assert!(w.contains(50.0, 25.0));
         assert!(!w.contains(50.0, 60.0));
         assert!(!w.contains(-1.0, 25.0));
+    }
+
+    #[test]
+    fn a_vehicle_knows_its_route() {
+        let record = |name: &str| {
+            let mut b = vec![0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0];
+            b.extend_from_slice(&5000f32.to_le_bytes());
+            b.extend_from_slice(&5000f32.to_le_bytes());
+            b.extend_from_slice(&[0, 1]);
+            wstr0(&mut b, name);
+            b.extend_from_slice(&[0; 20]);
+            b
+        };
+        assert_eq!(route_after(&record("Ring 01")).as_deref(), Some("Ring 01"));
+        assert_eq!(route_after(&record("")), None);
+        assert_eq!(route_after(&[0; 40]), None);
     }
 
     fn wstr0(out: &mut Vec<u8>, s: &str) {

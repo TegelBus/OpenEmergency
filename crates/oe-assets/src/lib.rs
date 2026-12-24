@@ -44,10 +44,19 @@ pub struct SurfaceMesh {
     pub texture_name: String,
     /// `None` if the texture file is missing or could not be decoded.
     pub texture: Option<Arc<Texture>>,
+    /// The alpha channel of the texture makes holes.
+    pub see_through: bool,
     pub vertices: Vec<GpuVertex>,
     pub indices: Vec<u32>,
     /// For each entry of `vertices`, the vertex of the model it came from.
     pub source: Vec<u32>,
+}
+
+impl SurfaceMesh {
+    /// Leave out what is transparent in the texture?
+    pub fn has_holes(&self) -> bool {
+        self.see_through && self.texture.as_ref().is_some_and(|t| t.has_alpha)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +237,7 @@ pub(crate) fn build_asset(
                 name: s.map_or("default".into(), |s| s.name.clone()),
                 texture_name: s.map_or(String::new(), |s| s.texture.clone()),
                 texture: None,
+                see_through: s.is_none_or(|s| s.see_through()),
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 source: Vec::new(),

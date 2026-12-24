@@ -41,6 +41,14 @@ pub struct Surface {
     pub raw: Vec<String>,
 }
 
+impl Surface {
+    /// Field 7 (behind the 517): 2 when the alpha channel of the texture
+    /// makes holes, 0 when it stands for something else, like shine.
+    pub fn see_through(&self) -> bool {
+        self.raw.get(6).is_none_or(|f| f.trim() != "0")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vertex {
     pub position: [f32; 3],
@@ -410,6 +418,14 @@ BP, 100, 200, 300, 0, 256, 0, 1, 2\n";
         let bp = m.blend_vertices();
         assert_eq!(bp[0].position, [1.0, 2.0, 3.0]);
         assert_eq!((bp[0].vertex, bp[0].bone), (0, 1));
+    }
+
+    #[test]
+    fn surface_says_whether_it_is_see_through() {
+        let solid = Model::parse_str(QUAD).unwrap();
+        assert!(!solid.surfaces[0].see_through());
+        let leaves = Model::parse_str(&QUAD.replace("517, 0,", "517, 2,")).unwrap();
+        assert!(leaves.surfaces[0].see_through());
     }
 
     #[test]

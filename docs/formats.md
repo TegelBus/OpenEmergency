@@ -70,7 +70,7 @@ Unpacked, a model is text exported by Vision's 3ds Max exporter (`vMax 4.7.2`).
 [NUMSURFACES=1] [NUMVERTICES=1183] [NUMBLENDVERTS=0] [NUMPOLYGONS=876]
 [NUMBONES=0] [NUMMUSCLEANIMS=0] [NUMMUSCLEFRAMES=0]
 [SKELETAL] [BLENDED] [MUSCLE] [MUSCLE_USE_NORMALS]   optional flags
-SRF, name, 0, 0, 0, texture.dds, 517, …               surface / material
+SRF, name, 0, 0, 0, texture.dds, 517, a, …            surface / material (a = 2: alpha makes holes, 0: solid)
 D, x, y, z, nx, ny, nz, u, v, ?, ?, ?, ?              vertex
 P, 3, i1, i2, i3, 0, 0, 0, 0, surface, …              polygon (21 fields)
 BOX, minx, miny, minz, maxx, maxy, maxz
@@ -177,7 +177,9 @@ object records …
 * **Objects**: each record contains `wstr0 prototype`, 4 bytes, `f32 x, y, z`,
   9 x f32 row-major rotation. The record layout around it varies per object
   type and isn't decoded yet; the loader finds objects by this pattern and
-  the count matches `object_count` on every map tested.
+  the count matches `object_count` on every map tested. Behind the flags of a
+  vehicle stand twice `f32 5000`, `u8 0, u8 1` and a `wstr0` with the name of
+  the route it drives along (empty for parked ones).
 * **Areas** (virtual objects): `…, f32 height, astr class, u8 0, polygon`.
   Classes include `Deep Water`, `Shallow Water`, `Road`, `Rails`,
   `Barricade`, `Freely accessible`, `No vehicles`, `CameraFloor`, … For

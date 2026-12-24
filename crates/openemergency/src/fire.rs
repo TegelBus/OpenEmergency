@@ -21,6 +21,8 @@ pub const OBJECT_ID_BASE: u32 = 1_000_000;
 const SMOKE_TIME: f32 = 25.0;
 /// Longest that cooling something lasts, seconds.
 const WET_TIME: f32 = 90.0;
+/// How long it lasts where a fire has just been put out.
+const SOAKED: f32 = 45.0;
 
 #[derive(Clone, Debug)]
 pub struct FireFx {
@@ -824,12 +826,14 @@ impl Fires {
             return false;
         }
         let cooling = p.material.cooling.max(5.0);
-        // water also soaks what's around the point a little
-        p.temp -= energy / cooling * dt;
+        // under water it does not get any fiercer
+        p.temp -= (energy / cooling + 1.0 / p.material.charge_time.max(5.0)) * dt;
         if p.temp <= 0.0 {
             p.temp = 0.0;
             p.burning = false;
-            p.heat = p.material.combustion * 0.3;
+            p.heat = 0.0;
+            // the flames next to it do not light it again right away
+            p.wet = SOAKED;
             p.smoke_left = SMOKE_TIME;
             for e in &mut p.emitters {
                 e.stopping = true;

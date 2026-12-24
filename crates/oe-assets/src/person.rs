@@ -104,13 +104,7 @@ pub fn load_person(
     // (`AlphaReflection`), not for see-through parts
     if let Some(model) = Arc::get_mut(&mut person.model) {
         for surface in &mut model.surfaces {
-            if let Some(t) = &surface.texture {
-                if t.has_alpha {
-                    let mut opaque = (**t).clone();
-                    opaque.has_alpha = false;
-                    surface.texture = Some(Arc::new(opaque));
-                }
-            }
+            surface.see_through = false;
         }
     }
     for part in proto.parts() {

@@ -1501,7 +1501,9 @@ impl App {
                         continue;
                     }
                 };
-                let mut v = Vehicle::new(self.next_id, &obj.name, asset, 90.0, pos, heading);
+                // traffic keeps to the speed limit
+                let speed = if obj.route.is_some() { 55.0 } else { 90.0 };
+                let mut v = Vehicle::new(self.next_id, &obj.name, asset, speed, pos, heading);
                 self.next_id += 1;
                 v.name = obj.name.clone();
                 if let Some(c) = &obj.commands {
@@ -1513,6 +1515,9 @@ impl App {
                     .consts
                     .as_mut()
                     .map_or(0, |c| c.patient_places(v.asset.task_type as i64));
+                if obj.route.is_some() && !v.flies {
+                    street::put_on_route(&mut v, obj.route.as_deref(), &world);
+                }
                 v.update_transform(&world.map);
                 self.vehicles.push(v);
                 vehicles += 1;
@@ -1561,6 +1566,18 @@ impl App {
             self.bring_dog(id);
         }
         self.vehicles[vi].crew = kept;
+    }
+
+    /// The picture of a person; somebody a script made is known by the
+    /// prototype only.
+    fn portrait_of(&self, p: &Person) -> Option<egui::TextureHandle> {
+        let same = |u: &&UnitEntry| u.prototype.eq_ignore_ascii_case(&p.asset.prototype);
+        let by_looks = || {
+            let entry = self.personnel.iter().find(same)?;
+            self.portraits.get(&entry.id.to_uppercase())
+        };
+        let own = self.portraits.get(&p.unit.to_uppercase());
+        own.or_else(by_looks).cloned()
     }
 
     fn passengers_of(&self, vehicle: u32) -> Vec<&Person> {
@@ -1935,6 +1952,13 @@ impl App {
                 continue;
             }
             let caller = id as i64;
+            // who can put out the fire does that; the door is for going in
+            let mut names = names;
+            if self.fires.is_burning(target) && child == 0 {
+                if let (Some(c), Some(k)) = (&self.commands, &mut self.consts) {
+                    names.sort_by_key(|n| !c.get(n).is_some_and(|d| d.for_fires(k)));
+                }
+            }
             let found = self
                 .with_scripts(command_pos, |c, w| {
                     for name in &names {
@@ -2000,6 +2024,7 @@ impl App {
                     continue;
                 }
                 self.fires.stop_spray(vid);
+                self.vehicles[vi].actions.on_to_the_next(&self.fires);
             }
             let v = &mut self.vehicles[vi];
             let finished = match &v.actions.current {
@@ -2234,6 +2259,7 @@ impl App {
                 }
                 self.fires.stop_spray(pid);
                 self.persons[pi].busy_anim = None;
+                self.persons[pi].actions.on_to_the_next(&self.fires);
             }
             let working = match self.persons[pi].actions.current.clone() {
                 Some(Action::Heal(t)) => self.treat(pi, t),
@@ -3516,6 +3542,7 @@ impl App {
         self.fires.draw(&mut scene.particles);
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
+        self.show_hydrants(&mut scene);
         self.things.draw(&mut scene);
         for d in self.dummies.iter().filter(|d| d.lamp == Some(true)) {
             scene.rings.push(Ring {

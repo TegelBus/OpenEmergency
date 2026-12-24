@@ -163,6 +163,19 @@ pub struct ActionList {
 }
 
 impl ActionList {
+    /// The flames in reach are out: closer to the ones left on the same
+    /// thing, and on. Not when there was nothing in reach to begin with.
+    pub fn on_to_the_next(&mut self, fires: &crate::fire::Fires) {
+        let Some(Action::Extinguish(target, energy)) = self.current else {
+            return;
+        };
+        if self.elapsed > 0.3 && fires.is_burning(target) {
+            self.current = None;
+            self.queue.push_front(Action::Extinguish(target, energy));
+            self.queue.push_front(Action::MoveToObject(target as u32));
+        }
+    }
+
     pub fn push(&mut self, mode: Push, action: Action) {
         match mode {
             Push::NewList => {

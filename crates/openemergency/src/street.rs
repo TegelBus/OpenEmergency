@@ -223,6 +223,67 @@ pub fn barrier_gap(v: &Vehicle, objects: &[script_host::Dummy]) -> Option<f32> {
         .reduce(f32::min)
 }
 
+/// A car of the map that has a route becomes part of the traffic.
+pub fn put_on_route(v: &mut Vehicle, route: Option<&str>, world: &WorldAsset) {
+    let paths = &world.map.paths;
+    let known = |r: &str| paths.iter().position(|p| p.name.eq_ignore_ascii_case(r));
+    // the cars of an accident stay where they are
+    let Some(route) = route
+        .and_then(known)
+        .filter(|_| crash_of(&v.name).is_none())
+    else {
+        return;
+    };
+    v.route = Some(route);
+    v.ambient = true;
+    v.selectable = false;
+    v.blue_lights = false;
+    drive_route(v, world);
+}
+
+/// On along its route from where it is; one that goes round starts again,
+/// from any other it leaves the map at the end.
+fn drive_route(v: &mut Vehicle, world: &WorldAsset) {
+    let Some(path) = v.route.and_then(|r| world.map.paths.get(r)) else {
+        return;
+    };
+    let line: Vec<V2> = path.points.iter().map(|p| V2::new(p[0], p[1])).collect();
+    let (way, round) = rest_of_route(&line, v.position, V2::from_angle(v.heading));
+    v.leaving = !round;
+    v.path = way;
+    world.nav.keep_right(&mut v.path, units::LANE);
+    v.next = 1;
+}
+
+/// The way along `line` for a car at `at` that looks `ahead`, starting there,
+/// and whether the line goes round (then the way does, too).
+fn rest_of_route(line: &[V2], at: V2, ahead: V2) -> (Vec<V2>, bool) {
+    if line.len() < 2 {
+        return (Vec::new(), false);
+    }
+    let round = line.len() > 3 && line[0].distance(line[line.len() - 1]) < 1000.0;
+    // the nearest stretch, rather one in the direction the car looks
+    let off = |i: usize| {
+        let (a, b) = (line[i], line[i + 1]);
+        let d = b - a;
+        let k = ((at - a).dot(d) / d.length_squared().max(1.0)).clamp(0.0, 1.0);
+        let against = d.normalize_or_zero().dot(ahead) < 0.3;
+        (a + d * k).distance(at) + if against { 1000.0 } else { 0.0 }
+    };
+    let near = (0..line.len() - 1).min_by(|a, b| off(*a).total_cmp(&off(*b)));
+    let from = near.unwrap_or(0) + 1;
+    let mut way = vec![at];
+    way.extend(&line[from..]);
+    if round {
+        way.extend(&line[..from]);
+    }
+    // no turning on the spot for a corner next to the car
+    while way.len() > 2 && (way[1] - at).dot(ahead) < 100.0 && way[1].distance(at) < 400.0 {
+        way.remove(1);
+    }
+    (way, round)
+}
+
 /// The hydrant a ray points at.
 pub fn pick_hydrant(hydrants: &[(u32, Vec3)], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
     hydrants
@@ -625,8 +686,15 @@ impl App {
         // cars that are stuck behind something for too long turn off
         for v in self.vehicles.iter_mut().filter(|v| v.ambient) {
             v.waiting = if v.speed < 5.0 { v.waiting + dt } else { 0.0 };
-            if v.waiting > 60.0 {
+            if v.waiting > 60.0 && v.route.is_some() {
+                // those of the map have nowhere to turn off to
+                v.squeeze = 4.0;
+                v.waiting = 0.0;
+            } else if v.waiting > 60.0 {
                 v.stop();
+            }
+            if v.route.is_some() && !v.leaving && !v.is_moving() {
+                drive_route(v, world);
             }
         }
         self.street.next_car -= dt;
@@ -673,7 +741,8 @@ impl App {
 
     /// Traffic and pedestrians from the map's own spawners.
     fn map_traffic(&mut self, dt: f32, world: &WorldAsset) {
-        let mut cars = self.vehicles.iter().filter(|v| v.ambient).count();
+        let sent = |v: &&Vehicle| v.ambient && v.route.is_none();
+        let mut cars = self.vehicles.iter().filter(sent).count();
         let mut walkers = self.persons.iter().filter(|p| p.ambient).count();
         let mut sources = std::mem::take(&mut self.street.sources);
         for s in &mut sources {
@@ -1144,6 +1213,27 @@ impl App {
         }
     }
 
+    /// Whoever carries a hose that is not connected yet sees where that can
+    /// be done.
+    pub(super) fn show_hydrants(&self, scene: &mut FrameScene) {
+        let hose = self.consts.as_ref().and_then(|c| c.known("EQUIP_FIREHOSE"));
+        let loose = self.persons.iter().any(|p| {
+            self.selected_persons.contains(&p.id) && p.hose.is_none() && Some(p.equipment) == hose
+        });
+        if !loose {
+            return;
+        }
+        for (id, at) in &self.street.hydrants {
+            if self.persons.iter().all(|p| p.hose != Some(*id)) {
+                scene.rings.push(crate::world_renderer::Ring {
+                    center: *at,
+                    radius: 60.0 + 8.0 * (self.sim_time * 4.0).sin(),
+                    color: [0.3, 0.7, 1.0, 0.9],
+                });
+            }
+        }
+    }
+
     /// The hoses in use, as lines on the ground.
     pub(super) fn hose_lines(&self) -> Vec<crate::world_renderer::Ribbon> {
         let Some(world) = &self.world else {
@@ -1373,6 +1463,87 @@ impl App {
                     "  connected {}",
                     self.persons.iter().filter(|p| p.hose.is_some()).count()
                 );
+            }
+            "housefire" => {
+                // a whole house on fire: one hose on a hydrant, the rest on
+                // the pump, all given with the right mouse button
+                let house = self
+                    .fires
+                    .objects
+                    .iter()
+                    .filter(|o| o.house && o.points.len() > 3)
+                    .min_by(|a, b| {
+                        let d = |c: Vec3| c.truncate().distance(at);
+                        d(a.center).total_cmp(&d(b.center))
+                    })
+                    .map(|o| (o.id() as i64, o.center));
+                let Some((house, center)) = house else { return };
+                let c = center.truncate();
+                let near = |h: &&(u32, Vec3)| (h.1.truncate().distance(c) * 10.0) as i64;
+                let Some(&(hydrant, hpos)) = self.street.hydrants.iter().min_by_key(near) else {
+                    return;
+                };
+                println!(
+                    "house {:.0} away, hydrant {:.0} from it",
+                    c.distance(at),
+                    hpos.truncate().distance(c)
+                );
+                self.fires.ignite(house, true);
+                for (n, id) in crew.iter().enumerate() {
+                    self.selected_persons = vec![*id];
+                    let take = self.run_command("GetFirehose", Some(vid as i64), flat(at));
+                    step(self, 8.0);
+                    let source = if n == 0 { hydrant } else { vid };
+                    if n == 0 {
+                        // what a click on it finds, from two sides
+                        let eyes = [
+                            Vec3::new(0.0, -1500.0, 1500.0),
+                            Vec3::new(1500.0, 0.0, 900.0),
+                        ];
+                        let hits = eyes.map(|e| self.pick_actor(hpos + e, -e.normalize()));
+                        println!("a click on hydrant {hydrant}: {hits:?}");
+                        if std::env::var("OE_STOP").is_ok_and(|v| v == "2") {
+                            self.test_look = Some(hpos.truncate());
+                            return;
+                        }
+                    }
+                    let on = self.default_command(source as i64, hpos);
+                    println!("{id}: hose {take}, connect {on}");
+                }
+                step(self, 40.0);
+                self.selected_persons = crew.clone();
+                println!(
+                    "{} connected, extinguish {}",
+                    self.persons.iter().filter(|p| p.hose.is_some()).count(),
+                    self.default_command(house, center)
+                );
+                for t in 0..12 {
+                    let who: Vec<String> = self
+                        .persons
+                        .iter()
+                        .filter(|p| crew.contains(&p.id))
+                        .map(|p| {
+                            let what = format!("{:?}", p.actions.current);
+                            let what = what.split('(').nth(1).unwrap_or("-").to_string();
+                            format!("{what} {:.0}", p.position.distance(c))
+                        })
+                        .collect();
+                    let burn = self.fires.objects.iter();
+                    let burn = burn.filter(|o| self.fires.is_burning(o.id() as i64));
+                    println!(
+                        "  {:3} s: {} burning, {} things; {}",
+                        t * 10,
+                        self.fires.active_points(house),
+                        burn.count(),
+                        who.join(", ")
+                    );
+                    if t == 3 && std::env::var("OE_STOP").is_ok() {
+                        break;
+                    }
+                    step(self, 10.0);
+                }
+                let who = self.persons.iter().find(|p| p.hose.is_some());
+                self.test_look = who.map(|p| p.position).or(Some(c));
             }
             "crash" => {
                 let at = self.staged_crash(1000);

@@ -78,6 +78,8 @@ struct SavedVehicle {
     capacity: usize,
     transports: usize,
     ambient: bool,
+    #[serde(default)]
+    route: Option<usize>,
     wreck: bool,
     energy: f32,
     flies: bool,
@@ -239,6 +241,7 @@ impl App {
             capacity: v.capacity,
             transports: v.transports,
             ambient: v.ambient,
+            route: v.route,
             wreck: v.wreck,
             energy: v.energy,
             flies: v.flies,
@@ -479,6 +482,7 @@ impl App {
             v.capacity = s.capacity;
             v.transports = s.transports;
             v.ambient = s.ambient;
+            v.route = s.route;
             v.wreck = s.wreck;
             v.energy = s.energy;
             v.flies = s.flies;

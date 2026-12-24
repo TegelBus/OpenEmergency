@@ -222,10 +222,8 @@ pub fn is_actor(obj: &oe_formats::e4m::MapObject) -> bool {
     if p.contains("prototypes/persons/") {
         return true;
     }
-    p.contains("prototypes/vehicles/")
-        && !p.contains("wreck")
-        && !obj.name.eq_ignore_ascii_case("unnamed")
-        && !obj.name.is_empty()
+    let named = !obj.name.eq_ignore_ascii_case("unnamed") && !obj.name.is_empty();
+    p.contains("prototypes/vehicles/") && !p.contains("wreck") && (named || obj.route.is_some())
 }
 
 /// Interpret a row-major 3x3 rotation from the game files.

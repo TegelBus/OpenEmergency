@@ -81,6 +81,8 @@ pub struct Vehicle {
     pub script: crate::persons::ScriptState,
     /// Other traffic, moved by the game.
     pub ambient: bool,
+    /// The path of the map (its number) it drives along.
+    pub route: Option<usize>,
     /// Taken out of sight by a script.
     pub hidden: bool,
     /// How fast a script wants it to go.
@@ -228,6 +230,7 @@ impl Vehicle {
             transports: 0,
             script: Default::default(),
             ambient: false,
+            route: None,
             hidden: false,
             script_speed: None,
             wreck: false,

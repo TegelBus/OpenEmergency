@@ -85,6 +85,11 @@ impl Constants {
             .cloned()
     }
 
+    /// A value that is there already.
+    pub fn known(&self, name: &str) -> Option<i64> {
+        self.values.get(name).copied()
+    }
+
     pub fn get(&mut self, name: &str) -> Option<i64> {
         if let Some(v) = self.values.get(name) {
             return Some(*v);
@@ -153,6 +158,11 @@ impl CommandDef {
             .setting(setting)
             .and_then(|a| a.first())
             .is_some_and(|v| v.as_int() & bit != 0)
+    }
+
+    /// Only for what burns: `Extinguish`.
+    pub fn for_fires(&self, consts: &mut Constants) -> bool {
+        self.flag("SetRestrictions", consts, "RESTRICT_BURNING")
     }
 
     /// Runs on the caller itself, no target to pick.

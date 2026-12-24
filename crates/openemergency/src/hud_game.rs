@@ -480,11 +480,11 @@ impl App {
                         .cloned()
                 });
             for p in self.persons.iter().filter(|p| p.rides_in(v.id)) {
-                seats.push((p.id, self.portraits.get(&p.unit.to_uppercase()).cloned()));
+                seats.push((p.id, self.portrait_of(p)));
             }
         } else if let Some(p) = person {
             name = p.title.clone();
-            picture = self.portraits.get(&p.unit.to_uppercase()).cloned();
+            picture = self.portrait_of(p);
             let hurt = match p.actions.current {
                 // a doctor shows how the patient is doing
                 Some(crate::actions::Action::Heal(t)) => {
