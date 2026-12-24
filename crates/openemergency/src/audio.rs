@@ -107,6 +107,14 @@ impl Audio {
         }
     }
 
+    /// For test runs: never touches the sound card.
+    pub fn silent() -> Audio {
+        Audio {
+            opened: true,
+            ..Audio::new()
+        }
+    }
+
     /// Forget the previous game's sounds and look up the new one's.
     pub fn load(&mut self, vfs: &Vfs) {
         self.stop_all();

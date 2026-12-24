@@ -390,6 +390,7 @@ impl App {
                 Some(p.position)
             }
             Kind::CarAccident => self.car_accident(score),
+            Kind::Drowning => self.drowning_person(score),
         }
     }
 
@@ -1132,6 +1133,9 @@ impl App {
         match name {
             "house" => self.test_house(&crew),
             "window" => self.test_window(vid, &crew),
+            "diver" => self.test_water(false, vid, &crew),
+            "boat" => self.test_water(true, vid, &crew),
+            "fireboat" => self.test_fire_boat(vid),
             "police" => {
                 let Some(id) = self
                     .walkable_near(at, 900.0)

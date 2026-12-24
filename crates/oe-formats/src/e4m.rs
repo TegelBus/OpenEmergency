@@ -132,7 +132,62 @@ pub struct Map {
     /// Bridges one can cross: height by cell of [`DECK_CELL`] cm. Not in
     /// the file; whoever loads the bridge models fills it.
     pub decks: std::collections::HashMap<(i32, i32), f32>,
+    /// The water areas, ready to look up heights in.
+    pub waters: Vec<Water>,
 }
+
+/// The surface of a stretch of water.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Water {
+    pub points: Vec<[f32; 3]>,
+    /// min x, min y, max x, max y
+    pub bounds: [f32; 4],
+    pub surface: f32,
+}
+
+impl Water {
+    fn of(area: &Area) -> Option<Water> {
+        let first = area.points.first()?;
+        let mut bounds = [first[0], first[1], first[0], first[1]];
+        for p in &area.points {
+            bounds = [
+                bounds[0].min(p[0]),
+                bounds[1].min(p[1]),
+                bounds[2].max(p[0]),
+                bounds[3].max(p[1]),
+            ];
+        }
+        let n = area.points.len() as f32;
+        let bottom = area.points.iter().map(|p| p[2]).sum::<f32>() / n;
+        Some(Water {
+            points: area.points.clone(),
+            bounds,
+            surface: bottom + area.height,
+        })
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let b = self.bounds;
+        x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3] && inside(&self.points, x, y)
+    }
+}
+
+/// Is x, y inside the polygon?
+pub fn inside(points: &[[f32; 3]], x: f32, y: f32) -> bool {
+    let mut inside = false;
+    let mut j = points.len().wrapping_sub(1);
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[j]);
+        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Less water than this over the ground is no water to swim or sail in, cm.
+const SHALLOWEST: f32 = 25.0;
 
 pub const DECK_CELL: f32 = 25.0;
 
@@ -344,7 +399,13 @@ impl Map {
                 Some(Street { points, lane_width })
             })
             .collect();
+        let waters = areas
+            .iter()
+            .filter(|a: &&Area| a.is_water())
+            .filter_map(Water::of)
+            .collect();
         Ok(Map {
+            waters,
             version,
             sub_version,
             width,
@@ -377,6 +438,20 @@ impl Map {
     /// Height (cm) of what one stands on at x, y: a bridge or the ground.
     pub fn height_at(&self, x: f32, y: f32) -> f32 {
         self.deck_at(x, y).unwrap_or_else(|| self.terrain_at(x, y))
+    }
+
+    /// Height of the water surface at x, y, where there is water.
+    pub fn water_at(&self, x: f32, y: f32) -> Option<f32> {
+        let on = self.waters.iter().filter(|w| w.contains(x, y));
+        let z = on.map(|w| w.surface).reduce(f32::max)?;
+        (z - self.terrain_at(x, y) > SHALLOWEST).then_some(z)
+    }
+
+    /// Height of what one sees from above at x, y: a bridge, water or the
+    /// ground.
+    pub fn top_at(&self, x: f32, y: f32) -> f32 {
+        let h = self.height_at(x, y);
+        self.water_at(x, y).map_or(h, |w| w.max(h))
     }
 
     /// Ground height (cm) at world position x, y, bilinear.
@@ -768,6 +843,26 @@ fn find_areas(b: &[u8], start: usize) -> Vec<Area> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_has_its_surface_above_the_bed() {
+        let area = Area {
+            name: "river".into(),
+            class: "Deep Water".into(),
+            points: vec![
+                [0.0, 0.0, -300.0],
+                [100.0, 0.0, -300.0],
+                [100.0, 50.0, -300.0],
+                [0.0, 50.0, -300.0],
+            ],
+            height: 200.0,
+        };
+        let w = Water::of(&area).unwrap();
+        assert_eq!(w.surface, -100.0);
+        assert!(w.contains(50.0, 25.0));
+        assert!(!w.contains(50.0, 60.0));
+        assert!(!w.contains(-1.0, 25.0));
+    }
 
     fn wstr0(out: &mut Vec<u8>, s: &str) {
         let u: Vec<u16> = s.encode_utf16().collect();

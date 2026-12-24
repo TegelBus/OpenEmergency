@@ -18,8 +18,8 @@ use thiserror::Error;
 pub use person::{load_person, PersonAsset, Pose};
 pub use texture::{decode_dxt1, decode_texture, dxt1_mip_chain, encode_dxt1, Texture};
 pub use vehicle::{
-    load_vehicle, personnel_catalog, unit_catalog, PartKind, UnitEntry, VehicleAsset, VehicleLight,
-    VehiclePart,
+    load_vehicle, personnel_catalog, unit_catalog, Mover, PartKind, UnitEntry, VehicleAsset,
+    VehicleLight, VehiclePart,
 };
 pub use world::{load_world, Instance, WorldAsset};
 

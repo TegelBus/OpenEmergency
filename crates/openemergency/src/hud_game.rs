@@ -204,7 +204,7 @@ impl App {
         let mut slots: Vec<(String, Option<egui::TextureHandle>, bool)> = Vec::new();
         let menu = self.hud.menu.clone();
         if let Some(dep) = &menu {
-            for (i, u) in self.catalog.iter().enumerate() {
+            for (i, u) in self.catalog.iter().enumerate().filter(|u| !u.1.hidden) {
                 if dept_button(&u.department) != dep.as_str() {
                     continue;
                 }

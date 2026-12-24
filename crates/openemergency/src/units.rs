@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3};
 use oe_assets::nav::NavGrid;
-use oe_assets::{PartKind, VehicleAsset};
+use oe_assets::{Mover, PartKind, VehicleAsset, WorldAsset};
 use oe_formats::e4m::Map;
 
 use crate::world_renderer::{Corona, DynamicModel, FrameScene, Ring, SkinnedModel};
@@ -89,6 +89,8 @@ pub struct Vehicle {
     pub follow: Option<u32>,
     /// On the back of this truck.
     pub loaded_on: Option<u32>,
+    /// A transporter whose boat is in the water.
+    pub boat_gone: bool,
     /// Legs or ramp out (`Install`).
     pub installed: bool,
     /// The house whose window the ladder goes to.
@@ -129,6 +131,10 @@ fn inside_turn(to: Vec2, heading: f32, wheelbase: f32) -> bool {
     let left = Vec2::from_angle(heading).perp();
     let side = if to.dot(left) < 0.0 { -left } else { left };
     to.distance(side * radius) < radius * 0.95
+}
+
+fn is_boat_part(p: &oe_assets::VehiclePart) -> bool {
+    p.kind == PartKind::Super && p.name.to_uppercase().starts_with("FMB")
 }
 
 impl Vehicle {
@@ -194,6 +200,7 @@ impl Vehicle {
             flight: None,
             follow: None,
             loaded_on: None,
+            boat_gone: false,
             installed: false,
             install_target: None,
             cannon: false,
@@ -213,6 +220,15 @@ impl Vehicle {
         };
         v.commands = commands;
         v
+    }
+
+    pub fn is_boat(&self) -> bool {
+        self.asset.mover != Mover::Land
+    }
+
+    /// Made to carry a motor boat (`FMB…` among its superstructures)?
+    pub fn boat_transporter(&self) -> bool {
+        self.asset.parts.iter().any(is_boat_part)
     }
 
     pub fn destination(&self) -> Option<Vec2> {
@@ -319,6 +335,15 @@ impl Vehicle {
         let (l, w) = (self.asset.size.x * 0.4, self.asset.size.y * 0.4);
         let h = |p: Vec2| map.height_at(p.x, p.y);
         let p = self.position;
+        if self.is_boat() {
+            // level on the water, also below bridges
+            let z = map
+                .water_at(p.x, p.y)
+                .unwrap_or_else(|| map.terrain_at(p.x, p.y));
+            self.transform = Mat4::from_translation(Vec3::new(p.x, p.y, z))
+                * Mat4::from_rotation_z(self.heading);
+            return;
+        }
         let (hf, hb) = (h(p + fwd * l), h(p - fwd * l));
         let (hl, hr) = (h(p + left * w), h(p - left * w));
         let pitch = ((hf - hb) / (2.0 * l)).atan();
@@ -371,6 +396,9 @@ impl Vehicle {
         for part in &self.asset.parts {
             // scripts switch named children on and off
             if self.script.children.get(&part.name) == Some(&false) {
+                continue;
+            }
+            if self.boat_gone && is_boat_part(part) {
                 continue;
             }
             let local = match part.kind {
@@ -498,8 +526,9 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
 
 /// Vehicles held up by one that is parked in their way drive around it; at
 /// the end of their route they just stop behind it.
-pub fn overtake(vehicles: &mut [Vehicle], nav: &NavGrid, dt: f32) {
+pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
     for i in 0..vehicles.len() {
+        let nav = world.nav_for(vehicles[i].asset.mover);
         let a = &vehicles[i];
         let held = a.is_moving() && a.speed < 5.0 && !a.wreck;
         // ambient traffic keeps its own count
@@ -583,7 +612,16 @@ const ARRIVAL: f32 = 9000.0;
 
 /// The roads onto the map, as far out as they go, that lead to `towards`.
 fn roads_in(nav: &NavGrid, towards: Vec2) -> Vec<Vec2> {
-    let reachable = nav.reachable(nav.near_road(towards));
+    // boats have no roads: the water nearest to where they go
+    let start = if nav.road_cost == 0 {
+        nav.nearest_free(towards)
+    } else {
+        Some(nav.near_road(towards))
+    };
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let reachable = nav.reachable(start);
     let edge = |x: usize, y: usize| x.min(y).min(nav.width - 1 - x).min(nav.height - 1 - y);
     let mut cells: Vec<(usize, Vec2)> = Vec::new();
     for pass in 0..2 {
@@ -642,7 +680,7 @@ pub fn pick_ground(map: &Map, origin: Vec3, dir: Vec3) -> Option<Vec3> {
     if dir.z >= -1e-4 {
         return None;
     }
-    let above = |p: Vec3| p.z - map.height_at(p.x, p.y);
+    let above = |p: Vec3| p.z - map.top_at(p.x, p.y);
     let step = 40.0;
     let mut t = 0.0;
     let mut prev = origin;

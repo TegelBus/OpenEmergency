@@ -14,6 +14,9 @@ const WALK_SPEED: f32 = 95.0;
 const RUN_SPEED: f32 = 260.0;
 /// Paths longer than this are run.
 const RUN_DISTANCE: f32 = 900.0;
+const SWIM_SPEED: f32 = 70.0;
+/// Seconds it takes to get to the bottom, or up again.
+const DIVE_TIME: f32 = 2.0;
 const TURN_RATE: f32 = 9.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +86,15 @@ pub struct Person {
     pub hose: Option<u32>,
     /// Trapped in this crashed vehicle.
     pub trapped_in: Option<u32>,
+    /// In the water and unable to get out.
+    pub drowning: bool,
+    pub in_water: bool,
+    /// The corner of the path after which the person is in the water.
+    pub swim_from: Option<usize>,
+    /// Brings somebody along through the water.
+    pub tows: bool,
+    /// Seconds spent below the surface, and how long it will be.
+    pub dive: Option<(f32, f32)>,
     /// A passer-by the game moves around.
     pub ambient: bool,
     /// Told to stop, for so many more seconds.
@@ -223,6 +235,11 @@ impl Person {
             arrested_by: None,
             hose: None,
             trapped_in: None,
+            drowning: false,
+            in_water: false,
+            swim_from: None,
+            tows: false,
+            dive: None,
             ambient: false,
             held: 0.0,
             on_route: false,
@@ -238,6 +255,52 @@ impl Person {
         p
     }
 
+    /// Trained to dive (and so to go into the water)?
+    pub fn is_diver(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|c| c.to_lowercase().starts_with("dive"))
+    }
+
+    /// Where this person can go outside.
+    fn nav<'a>(&self, world: &'a WorldAsset) -> &'a oe_assets::nav::NavGrid {
+        if self.is_diver() {
+            &world.nav_diver
+        } else {
+            &world.nav_person
+        }
+    }
+
+    /// The way there for somebody outside. Divers get into and out of the
+    /// water at its edge, so that it is clear who is on a bridge and who is
+    /// below it. Also gives the corner after which they are in the water.
+    fn route(
+        &self,
+        world: &WorldAsset,
+        from: Vec2,
+        to: Vec2,
+    ) -> Option<(Vec<Vec2>, Option<usize>)> {
+        let nav = self.nav(world);
+        let wet = world.can_dive(to) && self.is_diver();
+        if wet == self.in_water {
+            return Some((nav.find_path(from, to)?, self.in_water.then_some(0)));
+        }
+        let map = &world.map;
+        let dry = |p: Vec2| map.water_at(p.x, p.y).is_none() && map.deck_at(p.x, p.y).is_none();
+        let edge = world
+            .nav_person
+            .nearest_where(if wet { to } else { from }, dry)?;
+        let (first, second) = if wet {
+            (&world.nav_person, nav)
+        } else {
+            (nav, &world.nav_person)
+        };
+        let mut path = first.find_path(from, edge)?;
+        let corner = path.len();
+        path.extend(second.find_path(edge, to)?.into_iter().skip(1));
+        Some((path, wet.then_some(corner)))
+    }
+
     /// Go to a spot, and out of the house if it is not in there.
     pub fn walk_to(&mut self, world: &WorldAsset, to: Vec2) -> bool {
         let stay = self
@@ -251,13 +314,20 @@ impl Person {
     /// doors on the way.
     pub fn walk_into(&mut self, world: &WorldAsset, to: Vec2, house: Option<usize>) -> bool {
         self.doors.clear();
+        let mut swim_from = None;
         let here = self.house.map(|h| h.0);
         let mut path = vec![self.position];
         let mut doors = Vec::new();
         let ok = (|| {
             if here == house {
-                let nav = here.map_or(&world.nav_person, |h| &world.houses[h].nav);
-                path = nav.find_path(self.position, to)?;
+                path = match here {
+                    Some(h) => world.houses[h].nav.find_path(self.position, to)?,
+                    None => {
+                        let (way, corner) = self.route(world, self.position, to)?;
+                        swim_from = corner;
+                        way
+                    }
+                };
                 return Some(());
             }
             if let Some(h) = here {
@@ -270,17 +340,15 @@ impl Person {
             }
             let from = *path.last()?;
             match house {
-                None => path.extend(world.nav_person.find_path(from, to)?.into_iter().skip(1)),
+                None => {
+                    let (way, corner) = self.route(world, from, to)?;
+                    swim_from = corner.map(|c| c + path.len() - 1);
+                    path.extend(way.into_iter().skip(1));
+                }
                 Some(i) => {
                     let h = &world.houses[i];
                     let e = h.ground_entrance()?;
-                    path.extend(
-                        world
-                            .nav_person
-                            .find_path(from, e.front)?
-                            .into_iter()
-                            .skip(1),
-                    );
+                    path.extend(self.route(world, from, e.front)?.0.into_iter().skip(1));
                     path.extend([e.front, e.door.truncate()]);
                     doors.push((path.len() - 1, Some((i, h.floor))));
                     path.extend(h.nav.find_path(e.back, to)?);
@@ -292,6 +360,7 @@ impl Person {
             return false;
         }
         self.doors = doors;
+        self.swim_from = swim_from;
         match Some(path) {
             Some(path) if path.len() >= 2 => {
                 let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
@@ -335,6 +404,7 @@ impl Person {
     }
 
     pub fn stop(&mut self) {
+        self.swim_from = None;
         self.doors.clear();
         self.path.clear();
         self.next = 0;
@@ -348,7 +418,12 @@ impl Person {
     /// Returns true when the person has reached the end of its path.
     pub fn update(&mut self, dt: f32, map: &Map) -> bool {
         let mut arrived = false;
-        let speed = if self.running { RUN_SPEED } else { WALK_SPEED };
+        self.wade(map);
+        let speed = match (self.in_water, self.running) {
+            (true, _) => SWIM_SPEED,
+            (_, true) => RUN_SPEED,
+            _ => WALK_SPEED,
+        };
         self.held = (self.held - dt).max(0.0);
         let pace = if self.held > 0.0 { 0.0 } else { self.pace };
         let mut step = speed * pace * dt;
@@ -376,7 +451,9 @@ impl Person {
             step = 0.0;
         }
         if was_moving && !self.is_moving() {
+            self.wade(map);
             self.path.clear();
+            self.swim_from = None;
             self.next = 0;
             arrived = true;
             if self.task == Task::Moving {
@@ -385,7 +462,29 @@ impl Person {
         }
         let moving = self.is_moving() && self.held <= 0.0;
         let equipped = self.equipment != 0;
+        self.dive = self
+            .dive
+            .map(|(t, long)| (t + dt, long))
+            .filter(|(t, long)| t < long && self.in_water);
         let anim: &'static str = match (moving, self.running, equipped) {
+            _ if self.drowning && self.in_water && !self.health.dead() => {
+                ["drown1", "drown2", "drown3"][self.id as usize % 3]
+            }
+            _ if self.in_water && self.is_down() => "swimpersonidle",
+            _ if self.dive.is_some() => match self.dive {
+                Some((t, _)) if t < DIVE_TIME => "diverdown",
+                Some((t, long)) if t > long - DIVE_TIME => "diverup",
+                _ => "diverswim",
+            },
+            _ if self.in_water && self.tows => {
+                if moving {
+                    "swimperson"
+                } else {
+                    "swimpersonidle"
+                }
+            }
+            _ if self.in_water && moving => "swim",
+            _ if self.in_water => "swimidle",
             _ if self.is_down() => {
                 ["unconscious01", "unconscious02", "unconscious03"][self.id as usize % 3]
             }
@@ -405,12 +504,40 @@ impl Person {
         }
         self.moving = moving;
         self.anim_time += dt * 1000.0;
-        let z = self
-            .house
-            .map_or_else(|| map.height_at(self.position.x, self.position.y), |h| h.1);
+        let (x, y) = (self.position.x, self.position.y);
+        let water = map.water_at(x, y).filter(|_| self.in_water);
+        let z = match (self.house, water) {
+            (Some(h), _) => h.1,
+            (_, Some(z)) => z - self.depth(z - map.terrain_at(x, y)),
+            _ => map.height_at(x, y),
+        };
         self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))
             * Mat4::from_rotation_z(self.heading);
         arrived
+    }
+
+    /// Has the person got into the water, or out of it?
+    fn wade(&mut self, map: &Map) {
+        let (x, y) = (self.position.x, self.position.y);
+        if self.swim_from.is_some_and(|i| self.next >= i.max(1)) {
+            self.in_water = true;
+        }
+        let swims = self.drowning || self.in_water || self.is_diver();
+        // whoever is on a bridge is not in the water below it
+        self.in_water = swims
+            && self.house.is_none()
+            && self.basket.is_none()
+            && map.water_at(x, y).is_some()
+            && (self.in_water || self.drowning || map.deck_at(x, y).is_none());
+    }
+
+    /// How far below the surface: nothing, or while diving to the bottom.
+    fn depth(&self, bottom: f32) -> f32 {
+        let Some((t, long)) = self.dive else {
+            return 0.0;
+        };
+        let k = (t / DIVE_TIME).min((long - t) / DIVE_TIME).clamp(0.0, 1.0);
+        k * (bottom - 40.0).clamp(0.0, 250.0)
     }
 
     pub fn place(&mut self, map: &Map) {

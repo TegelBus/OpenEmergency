@@ -99,7 +99,75 @@ pub fn load_person(
         .model_name()
         .ok_or_else(|| format!("{prototype}: no model"))?
         .to_string();
-    let data = vfs.read(&model_path).map_err(|e| e.to_string())?;
+    let mut person = with_bones(vfs, textures, animations, &model_path)?;
+    // person textures use their alpha channel as a reflection mask
+    // (`AlphaReflection`), not for see-through parts
+    if let Some(model) = Arc::get_mut(&mut person.model) {
+        for surface in &mut model.surfaces {
+            if let Some(t) = &surface.texture {
+                if t.has_alpha {
+                    let mut opaque = (**t).clone();
+                    opaque.has_alpha = false;
+                    surface.texture = Some(Arc::new(opaque));
+                }
+            }
+        }
+    }
+    for part in proto.parts() {
+        let local = Mat4::from_translation(Vec3::from(part.position))
+            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
+        hang_on(
+            vfs,
+            textures,
+            &part.prototype,
+            &part.name,
+            local,
+            0,
+            &mut person.children,
+        );
+    }
+    person.prototype = prototype.to_string();
+    person.name = name;
+    person.commands = proto.commands();
+    person.role = proto.int("Role").unwrap_or(0);
+    person.gender = proto.int("Gender").unwrap_or(0);
+    person.squad_type = proto.int("SquadType").unwrap_or(0);
+    Ok(person)
+}
+
+/// A model with bones, standing still: things that are no persons (boats
+/// that rock, flags) are drawn that way.
+pub fn load_still(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    model_path: &str,
+) -> Result<ModelAsset, String> {
+    let body = with_bones(vfs, textures, &mut HashMap::new(), model_path)?;
+    let surfaces = body.skin(&body.pose(None, 0.0, false));
+    let mut model = (*body.model).clone();
+    let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+    for (s, vertices) in model.surfaces.iter_mut().zip(surfaces) {
+        for v in &vertices {
+            let p = Vec3::new(v[0], v[1], v[2]);
+            (lo, hi) = (lo.min(p), hi.max(p));
+        }
+        s.vertices = vertices;
+    }
+    if lo.x > hi.x {
+        return Err(format!("{model_path}: empty"));
+    }
+    model.bounds = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+    model.skinned = false;
+    Ok(model)
+}
+
+fn with_bones(
+    vfs: &Vfs,
+    textures: &mut TextureCache,
+    animations: &mut AnimationCache,
+    model_path: &str,
+) -> Result<PersonAsset, String> {
+    let data = vfs.read(model_path).map_err(|e| e.to_string())?;
     let model = Model::parse(&data).map_err(|e| format!("{model_path}: {e}"))?;
     let bones = model.bones();
     if bones.is_empty() {
@@ -149,9 +217,7 @@ pub fn load_person(
     }
 
     let own_path = {
-        let stem = model_path
-            .rsplit_once('.')
-            .map_or(model_path.as_str(), |(a, _)| a);
+        let stem = model_path.rsplit_once('.').map_or(model_path, |(a, _)| a);
         format!("{stem}.vmo")
     };
     let mut sets = Vec::new();
@@ -166,6 +232,9 @@ pub fn load_person(
     let bind_anim = sets
         .iter()
         .find_map(|s| s.get("BindPose"))
+        // things that are no persons may only have what they do (a radar
+        // that turns): that starts at rest
+        .or_else(|| sets.first()?.animations.first())
         .ok_or_else(|| format!("{model_path}: no bind pose (.vmo missing)"))?;
     let bind: Vec<Mat4> = bones
         .iter()
@@ -177,36 +246,11 @@ pub fn load_person(
         })
         .collect();
 
-    let mut asset = build_asset(vfs, textures, &model_path, &model);
-    // person textures use their alpha channel as a reflection mask
-    // (`AlphaReflection`), not for see-through parts
-    for surface in &mut asset.surfaces {
-        if let Some(t) = &surface.texture {
-            if t.has_alpha {
-                let mut opaque = (**t).clone();
-                opaque.has_alpha = false;
-                surface.texture = Some(Arc::new(opaque));
-            }
-        }
-    }
-    let mut children = Vec::new();
-    for part in proto.parts() {
-        let local = Mat4::from_translation(Vec3::from(part.position))
-            * Mat4::from_mat3(crate::world::rotation_from_rows(&part.rotation).transpose());
-        hang_on(
-            vfs,
-            textures,
-            &part.prototype,
-            &part.name,
-            local,
-            0,
-            &mut children,
-        );
-    }
+    let asset = build_asset(vfs, textures, model_path, &model);
     let mut person = PersonAsset {
-        children,
-        prototype: prototype.to_string(),
-        name,
+        children: Vec::new(),
+        prototype: String::new(),
+        name: String::new(),
         model: Arc::new(asset),
         bones: bones.iter().map(|b| b.name.clone()).collect(),
         parents: bones.iter().map(|b| b.parent).collect(),
@@ -214,10 +258,10 @@ pub fn load_person(
         bind,
         sets,
         height: 0.0,
-        commands: proto.commands(),
-        role: proto.int("Role").unwrap_or(0),
-        gender: proto.int("Gender").unwrap_or(0),
-        squad_type: proto.int("SquadType").unwrap_or(0),
+        commands: Vec::new(),
+        role: 0,
+        gender: 0,
+        squad_type: 0,
     };
     let pose = person.pose(None, 0.0, false);
     let mut top = 0f32;

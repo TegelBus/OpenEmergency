@@ -38,7 +38,8 @@ Usage: OpenEmergency [options]
   --unload             (test) then let the crews get out
   --ignite             (test) set something near the camera on fire
   --rescue N           (test) a casualty: 1 treat, 2 lift, 3 load, 4 drive home
-  --scenario NAME      (test) police, hose or accident with the ordered units;
+  --scenario NAME      (test) police, hose, accident, boat, diver or fireboat
+                       with the ordered units;
                        audit: which engine functions the scripts miss
   --extinguish         (test) then fight that fire with the ordered units
   --alarm CMD          (test) give a mod's alarm command (to the camera spot)

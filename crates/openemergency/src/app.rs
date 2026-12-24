@@ -20,6 +20,8 @@ mod aerial;
 use aerial::window_in_reach;
 #[path = "audit.rs"]
 mod audit;
+#[path = "boats.rs"]
+mod boats;
 #[path = "houses.rs"]
 mod houses;
 #[path = "hud_game.rs"]
@@ -280,7 +282,11 @@ impl App {
             pending_save: None,
             script_events: Vec::new(),
             ctrl: false,
-            audio: crate::audio::Audio::new(),
+            audio: if args.screenshot.is_some() {
+                crate::audio::Audio::silent()
+            } else {
+                crate::audio::Audio::new()
+            },
             dummies: Vec::new(),
             next_sound: 0,
             dummy_wait: 0.0,
@@ -1265,10 +1271,14 @@ impl App {
                         v.path.len().saturating_sub(v.next)
                     );
                 }
-                let c = v.center();
+                // or rather at the one that is selected
+                let chosen = self.vehicles.iter().find(|v| Some(v.id) == self.selected);
+                let c = chosen.unwrap_or(v).center();
                 self.camera.target = c;
                 if let Some(at) = self.test_look {
-                    self.camera.target = Vec3::new(at.x, at.y, self.camera.target.z);
+                    let wet = self.world.as_ref().and_then(|w| w.map.water_at(at.x, at.y));
+                    let z = wet.unwrap_or(self.camera.target.z);
+                    self.camera.target = Vec3::new(at.x, at.y, z);
                     self.camera.distance = 1100.0;
                 }
                 if self.test_stage > 0 {
@@ -1314,13 +1324,17 @@ impl App {
             }
         };
         let to = V2::new(dest.x, dest.y);
-        let Some(mut start) = units::entry_point(&world.nav, to) else {
-            self.toast("There is no road onto this map");
+        let nav = world.nav_for(asset.mover);
+        let Some(mut start) = units::entry_point(nav, to) else {
+            self.toast(if asset.mover == oe_assets::Mover::Land {
+                "There is no road onto this map"
+            } else {
+                "There is no water for this boat"
+            });
             return;
         };
         // facing the way it will go
-        let heading = world
-            .nav
+        let heading = nav
             .find_path(start, to)
             .and_then(|p| Some(*p.get(1)? - *p.first()?))
             .unwrap_or(to - start);
@@ -1366,12 +1380,12 @@ impl App {
             v.blue_lights = true;
             v.altitude = 700.0;
             v.flight = Some((to, true));
-        } else if !v.drive_to(&world.nav, to) {
+        } else if !v.drive_to(nav, to) {
             self.toast(format!("The {} can't get there", unit.name));
         }
         self.order_marker = v
             .destination()
-            .map(|d| (Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
+            .map(|d| (Vec3::new(d.x, d.y, world.map.top_at(d.x, d.y)), 0.0));
         self.selected = Some(v.id);
         self.selected_persons.clear();
         let vid = v.id;
@@ -1911,6 +1925,10 @@ impl App {
                 Some(Action::BasketUp) | Some(Action::BasketDown(_)) => {
                     !v.ladder.as_ref().is_some_and(|l| l.moving())
                 }
+                Some(Action::PickUp(t)) => {
+                    let t = *t;
+                    !self.fish_out(vi, t)
+                }
                 Some(Action::LoadUp(t)) => {
                     let t = *t;
                     !self.load_up(vi, t)
@@ -1932,7 +1950,7 @@ impl App {
                     if v.flies {
                         v.flight = Some((*p, *land));
                     } else {
-                        v.drive_to(&world.nav, *p);
+                        v.drive_to(world.nav_for(v.asset.mover), *p);
                     }
                 }
                 Action::HeliFollow(t) => v.follow = v.flies.then_some(*t),
@@ -1967,8 +1985,11 @@ impl App {
                     }
                 }
                 Action::Unload(at) => self.unload_load(vi, *at),
+                Action::LaunchBoat(stage) => self.launch_boat(vi, *stage),
+                Action::EmptyBoat => self.empty_boat(vi),
+                Action::Drop => self.bring_ashore(vi),
                 Action::Move(p) => {
-                    v.drive_to(&world.nav, *p);
+                    v.drive_to(world.nav_for(v.asset.mover), *p);
                 }
                 Action::MoveToObject(t) => {
                     let me = self.vehicles[vi].transform.w_axis.truncate();
@@ -1991,20 +2012,22 @@ impl App {
                             Some(f.truncate() + d.normalize_or_zero() * keep.min(d.length()))
                         });
                     if let Some(p) = pos {
+                        let mover = self.vehicles[vi].asset.mover;
                         if self.vehicles[vi].flies {
                             self.vehicles[vi].flight = Some((p, true));
                         } else {
-                            self.vehicles[vi].drive_to(&world.nav, p);
+                            self.vehicles[vi].drive_to(world.nav_for(mover), p);
                         }
                     }
                 }
                 Action::ReturnToBase => {
                     let v = &mut self.vehicles[vi];
-                    if let Some(exit) = units::exit_point(&world.nav, v.position) {
+                    if let Some(exit) = units::exit_point(world.nav_for(v.asset.mover), v.position)
+                    {
                         if v.flies {
                             v.flight = Some((exit, false));
                             v.leaving = true;
-                        } else if v.drive_to(&world.nav, exit) {
+                        } else if v.drive_to(world.nav_for(v.asset.mover), exit) {
                             v.leaving = true;
                         }
                     }
@@ -2093,6 +2116,7 @@ impl App {
                     | Action::LeaveHouse,
                 ) => !self.persons[pi].is_moving(),
                 Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
+                Some(Action::Dive(_)) => self.persons[pi].dive.is_none(),
                 _ => true,
             };
             if !finished {
@@ -2120,10 +2144,23 @@ impl App {
                         }
                         if let Some(v) = self.vehicles.iter().find(|v| v.id == vid) {
                             let n = exits.entry(vid).or_default();
-                            let (spot, heading) = self.exit_spot(v, *n, &world);
+                            let way_out = if v.is_boat() {
+                                boats::ashore(v, *n, &self.persons[pi], &world)
+                            } else {
+                                Some(self.exit_spot(v, *n, &world))
+                            };
+                            let Some((spot, heading)) = way_out else {
+                                self.persons[pi].actions.clear();
+                                self.toast("The boat has to be at a landing stage");
+                                continue;
+                            };
                             *n += 1;
+                            let wet = v.is_boat()
+                                && world.map.water_at(spot.x, spot.y).is_some()
+                                && world.can_dive(spot);
                             let p = &mut self.persons[pi];
                             p.in_vehicle = None;
+                            p.in_water = wet;
                             p.outdoors();
                             p.position = spot;
                             p.heading = heading;
@@ -2136,6 +2173,10 @@ impl App {
                     if p.in_vehicle.is_none() {
                         p.walk_to(&world, *to);
                     }
+                }
+                Action::Dive(t) => {
+                    let p = &mut self.persons[pi];
+                    p.dive = p.in_water.then_some((0.0, t.max(5.0)));
                 }
                 Action::EnterHouse(h) => self.enter_house(pi, *h, &world),
                 Action::LeaveHouse => self.leave_house(pi, &world),
@@ -2195,12 +2236,14 @@ impl App {
                 Action::EnterCar(vid) => {
                     let used = self.persons.iter().filter(|p| p.rides_in(*vid)).count();
                     if let Some(v) = self.vehicles.iter().find(|v| v.id == *vid) {
-                        let close = self.persons[pi].position.distance(v.position) < v.asset.size.x;
+                        let reach = v.asset.size.x + if v.is_boat() { 500.0 } else { 0.0 };
+                        let close = self.persons[pi].position.distance(v.position) < reach;
                         if close && used < v.capacity {
                             self.load_patient(pid, *vid);
                             self.persons[pi].in_vehicle = Some(*vid);
                             self.persons[pi].outdoors();
                             self.persons[pi].stop();
+                            self.persons[pi].in_water = false;
                             self.selected_persons.retain(|x| *x != pid);
                         }
                     }
@@ -2456,7 +2499,7 @@ impl App {
             self.toast("Can't get there on foot");
         }
         self.order_marker = Some((
-            Vec3::new(dest.x, dest.y, world.map.height_at(dest.x, dest.y)),
+            Vec3::new(dest.x, dest.y, world.map.top_at(dest.x, dest.y)),
             0.0,
         ));
     }
@@ -2474,9 +2517,9 @@ impl App {
             return;
         };
         v.leaving = false;
-        if v.drive_to(&world.nav, V2::new(dest.x, dest.y)) {
+        if v.drive_to(world.nav_for(v.asset.mover), V2::new(dest.x, dest.y)) {
             let d = v.destination().unwrap_or(V2::new(dest.x, dest.y));
-            self.order_marker = Some((Vec3::new(d.x, d.y, world.map.height_at(d.x, d.y)), 0.0));
+            self.order_marker = Some((Vec3::new(d.x, d.y, world.map.top_at(d.x, d.y)), 0.0));
         } else {
             self.toast("The vehicle can't get there");
         }
@@ -2490,8 +2533,8 @@ impl App {
             return;
         };
         let here = v.position;
-        if let Some(exit) = units::exit_point(&world.nav, here) {
-            if v.drive_to(&world.nav, exit) {
+        if let Some(exit) = units::exit_point(world.nav_for(v.asset.mover), here) {
+            if v.drive_to(world.nav_for(v.asset.mover), exit) {
                 v.leaving = true;
             }
         }
@@ -2519,7 +2562,7 @@ impl App {
         self.vehicles.iter_mut().for_each(|v| v.animate(dt));
         self.carry_loads();
         self.water_cannons(dt);
-        units::overtake(&mut self.vehicles, &world.nav, dt);
+        units::overtake(&mut self.vehicles, &world, dt);
         self.update_street(dt);
         self.check_hoses();
         self.damage_vehicles(dt);
@@ -2775,6 +2818,7 @@ impl App {
         }
         if let Some(p) = self.persons.iter_mut().find(|p| p.id == target) {
             p.carried_by = Some(pid);
+            p.drowning = false;
         }
         self.persons[pi].busy_anim = None;
         false
@@ -2797,6 +2841,7 @@ impl App {
                 p.carried_by = None;
                 p.outdoors();
                 p.stop();
+                p.in_water = false;
                 p.in_vehicle = Some(vehicle);
                 p.patient = true;
             }
@@ -2805,21 +2850,33 @@ impl App {
 
     /// Carried persons lie on the stretcher of whoever carries them.
     fn carry_along(&mut self, world: &WorldAsset) {
+        let carriers: Vec<u32> = self.persons.iter().filter_map(|p| p.carried_by).collect();
+        for p in &mut self.persons {
+            p.tows = carriers.contains(&p.id);
+        }
         for i in 0..self.persons.len() {
             let Some(carrier) = self.persons[i].carried_by else {
                 continue;
             };
             let place = self.persons.iter().find(|c| c.id == carrier).map(|c| {
                 let up = c.basket.map(|_| c.transform.w_axis.z);
-                (c.position, c.heading, c.house, up)
+                (c.position, c.heading, c.house, up, c.in_water)
             });
             let p = &mut self.persons[i];
             match place {
-                Some((at, heading, house, up)) => {
+                Some((at, heading, house, up, wet)) => {
                     p.house = house;
                     p.position = at;
                     p.heading = heading;
+                    p.in_water = wet;
                     p.place(&world.map);
+                    if wet {
+                        // pulled along at the surface
+                        let back = V2::from_angle(heading) * 60.0;
+                        p.transform.w_axis.x -= back.x;
+                        p.transform.w_axis.y -= back.y;
+                        continue;
+                    }
                     if let Some(z) = up {
                         p.transform.w_axis.z = z;
                     }
@@ -3540,7 +3597,9 @@ impl App {
                         ui.add_space(4.0);
                         egui::ScrollArea::horizontal().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                for (i, u) in self.catalog.iter().enumerate() {
+                                for (i, u) in
+                                    self.catalog.iter().enumerate().filter(|u| !u.1.hidden)
+                                {
                                     if u.department != departments[self.department] {
                                         continue;
                                     }

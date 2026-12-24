@@ -10,6 +10,7 @@ pub mod emitter;
 pub mod modinfo;
 pub mod muscle;
 pub mod packed;
+pub mod terrain;
 pub mod unit;
 pub mod v3o;
 pub mod vmo;

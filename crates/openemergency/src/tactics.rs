@@ -126,6 +126,10 @@ impl App {
             let v = &self.vehicles[vi];
             (v.id, v.position, v.half_length() + 700.0)
         };
+        if self.vehicles[vi].boat_transporter() {
+            self.take_boat(vi, target);
+            return false;
+        }
         let busy = self.vehicles.iter().any(|v| v.loaded_on == Some(id));
         if let Some(t) = self
             .vehicles

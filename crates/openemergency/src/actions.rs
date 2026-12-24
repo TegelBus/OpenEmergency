@@ -90,6 +90,14 @@ pub enum Action {
     /// Go through the door of this house (number in `WorldAsset::houses`).
     EnterHouse(usize),
     LeaveHouse,
+    /// Stay under water for so many seconds.
+    Dive(f32),
+    /// Everybody gets out of the boat, onto the landing stage.
+    EmptyBoat,
+    /// Bring those who were rescued ashore.
+    Drop,
+    /// Let the boat into the water at this landing stage.
+    LaunchBoat(usize),
     /// An action the engine does not do yet; it is skipped.
     Unsupported(String),
 }
@@ -201,6 +209,10 @@ impl ActionList {
             Some(Action::WaterCannon(_)) => "EActionWaterOn",
             Some(Action::EnterHouse(_)) => "EActionEnterHouse",
             Some(Action::LeaveHouse) => "EActionLeaveHouse",
+            Some(Action::Dive(_)) => "EActionDive",
+            Some(Action::EmptyBoat) => "EActionEmptyBoat",
+            Some(Action::Drop) => "EActionDrop",
+            Some(Action::LaunchBoat(_)) => "EActionUnload",
             Some(Action::Unsupported(_)) => "EActionUnknown",
             None => "",
         }

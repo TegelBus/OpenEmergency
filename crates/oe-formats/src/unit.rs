@@ -26,6 +26,8 @@ pub struct UnitParams {
     /// Crew types this vehicle can carry: (personnel unit id, how many come
     /// with the vehicle).
     pub personnel: Vec<(String, u32)>,
+    /// Not in the menu; something else brings it (a boat on its trailer).
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -88,6 +90,7 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
         loadspace: attr_in(block, "loadspace", "value").and_then(|v| v.trim().parse().ok()),
         space: attr_in(block, "space", "value").and_then(|v| v.trim().parse().ok()),
         personnel,
+        hidden: attr_in(block, "hidden", "value").is_some_and(|v| v.trim() == "1"),
     })
 }
 

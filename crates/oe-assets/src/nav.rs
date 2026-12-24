@@ -9,6 +9,7 @@ use std::collections::BinaryHeap;
 
 use glam::{Mat4, Vec2, Vec3};
 use oe_formats::e4m::Map;
+use oe_formats::terrain::Terrains;
 
 pub const BLOCKED: u8 = 0;
 
@@ -262,6 +263,85 @@ impl NavGrid {
         }
     }
 
+    /// The grid for boats: only water `mover` may be on, also below bridges.
+    pub fn water(
+        map: &Map,
+        terrains: &Terrains,
+        mover: &str,
+        blockers: &[Footprint],
+        cell: f32,
+        clearance: f32,
+    ) -> NavGrid {
+        let b = map.bounds();
+        let origin = Vec2::new(b[0], b[1]);
+        let width = (((b[3] - b[0]) / cell).ceil() as usize).max(1);
+        let height = (((b[4] - b[1]) / cell).ceil() as usize).max(1);
+        // areas that keep it out, unless they lie on a bridge
+        let forbidden: Vec<_> = map
+            .areas
+            .iter()
+            .filter(|a| terrains.allows(&a.class, mover) == Some(false))
+            .collect();
+        let free = |p: Vec2| {
+            map.water_at(p.x, p.y).is_some()
+                && (map.deck_at(p.x, p.y).is_some()
+                    || !forbidden
+                        .iter()
+                        .any(|a| oe_formats::e4m::inside(&a.points, p.x, p.y)))
+        };
+        let mut cost = vec![BLOCKED; width * height];
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let p = origin + Vec2::new((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
+                let around = (0..8).map(|i| {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    p + Vec2::from_angle(a) * clearance
+                });
+                if free(p)
+                    && around.into_iter().all(free)
+                    && !blockers.iter().any(|f| f.contains(p, clearance))
+                {
+                    cost[y * width + x] = 10;
+                }
+            }
+        }
+        NavGrid {
+            road_cost: 0,
+            ..NavGrid::from_cost(origin, cell, width, height, cost)
+        }
+    }
+
+    /// This grid (for persons) with the diving areas added, and the waterside
+    /// next to them so that divers can get in and out.
+    pub fn with_diving(&self, map: &Map, areas: &[Vec<[f32; 3]>]) -> NavGrid {
+        /// How far from the area one still climbs in, cm.
+        const EDGE: f32 = 250.0;
+        let mut cost = self.cost.clone();
+        let near = |p: Vec2| {
+            areas.iter().any(|a| {
+                oe_formats::e4m::inside(a, p.x, p.y)
+                    || (0..a.len()).any(|i| {
+                        let (b, c) = (a[i], a[(i + 1) % a.len()]);
+                        let (b, c) = (Vec2::new(b[0], b[1]), Vec2::new(c[0], c[1]));
+                        let t = (p - b).dot(c - b) / (c - b).length_squared().max(1.0);
+                        p.distance(b.lerp(c, t.clamp(0.0, 1.0))) < EDGE
+                    })
+            })
+        };
+        if !areas.is_empty() {
+            for y in 1..self.height - 1 {
+                for x in 1..self.width - 1 {
+                    let c = &mut cost[y * self.width + x];
+                    let p = self.center(x, y);
+                    if *c == BLOCKED && near(p) && map.water_at(p.x, p.y).is_some() {
+                        *c = 10;
+                    }
+                }
+            }
+        }
+        NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
+    }
+
     pub fn is_road(&self, p: Vec2) -> bool {
         self.cell_of(p).is_some_and(|(x, y)| {
             let c = self.cost[y * self.width + x];
@@ -459,6 +539,21 @@ impl NavGrid {
             .max_by_key(|&i| sizes[i])
             .and_then(|main| self.nearest_in(label, main as u32, p, 0.0))
             .unwrap_or(p)
+    }
+
+    /// The nearest cell of the biggest connected part that `good` accepts.
+    pub fn nearest_where(&self, p: Vec2, good: impl Fn(Vec2) -> bool) -> Option<Vec2> {
+        let (label, sizes) = self.regions();
+        let main = (1..sizes.len()).max_by_key(|&i| sizes[i])? as u32;
+        let mut best: Option<(f32, Vec2)> = None;
+        for (i, _) in label.iter().enumerate().filter(|(_, l)| **l == main) {
+            let c = self.center(i % self.width, i / self.width);
+            let d = c.distance_squared(p);
+            if best.is_none_or(|b| d < b.0) && good(c) {
+                best = Some((d, c));
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// Path from `from` to `to`, straightened. If the two are not connected

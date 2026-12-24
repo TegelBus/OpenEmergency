@@ -369,3 +369,24 @@ walk by cutting the wall and furniture models at knee and chest height.
 `[Superstructures]` holds moving equipment, with names the engine knows:
 `base`, `l1` … `l4`, `basket` and `cannon` for a turntable ladder, `cannon` for
 a water cannon.
+
+## Water, boats and divers
+
+- `Specs/terrain.xml` (UTF-16) says for every terrain class which movers may be
+  there: `<terrain name="Deep Water"> <boat value="1.0"/> … </terrain>`. Movers
+  are car, truck, offroad, track, boat, ship, diver, airplane, civilian, squad,
+  squadcar, helilanding, animal, virtualfloor and traffic. Boats may be in
+  `Shallow Water`, `Deep Water` and `Diver`, ships in the last two, divers in
+  the water only in `Diver`.
+- `TerrainClass` of a vehicle prototype: 0 car, 1 truck, 2 offroad, 3 track,
+  4 rails, 5 boat, 6 ship, 8 airplane, 9 civilian, 10 squad.
+- Landing stages are map objects whose prototype has bit 14 (16384) in `Flags`.
+  Scripts get them by number (`FindLandingStage`, `IsInLandingStage`) together
+  with a place: in the water when the last argument is positive, on land when
+  it is negative. The first argument asks for one a transporter can reach.
+- The boat on a transporter is made of its superstructures called `FMB…`; they
+  disappear while the boat is in the water.
+- `<hidden value="1"/>` in a `unit.xml`: the unit is not in the menu, something
+  else brings it (the motor boat).
+- Some things that are no persons have bones too (the fire boat, for its radar).
+  Their `.vmo` has no `BindPose`; the first animation starts at rest.

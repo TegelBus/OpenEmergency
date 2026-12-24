@@ -706,6 +706,25 @@ fn cmd_world(args: &GameArgs, map: &str, routes: bool) -> Result<()> {
                 g.tiles_x, g.tiles_y
             ))
     );
+    let free = |n: &oe_assets::nav::NavGrid| {
+        let cells = n.cost.iter().filter(|c| **c != 0).count();
+        cells as f32 * n.cell * n.cell / 10_000.0
+    };
+    println!(
+        "  water:              {:.0} m2 for boats, {:.0} m2 for ships",
+        free(&world.nav_boat),
+        free(&world.nav_ship)
+    );
+    println!(
+        "  landing stages:     {} ({} with a road)",
+        world.stages.len(),
+        world.stages.iter().filter(|s| s.road.is_some()).count()
+    );
+    println!(
+        "  diving areas:       {}, reachable at {:?}",
+        world.dive_areas.len(),
+        world.dive_spots()
+    );
     println!(
         "  minimap:            {}",
         if world.minimap.is_some() { "yes" } else { "no" }

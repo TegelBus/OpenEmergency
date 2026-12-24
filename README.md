@@ -71,7 +71,9 @@ extinguishers, with the game's own flame and smoke effects.
 | Superstructures (ladders, cranes, water cannons) are drawn; people hold their equipment | ✅ |
 | Entering houses: roof off, door open, walk around walls and furniture, treat and carry out victims | ✅ |
 | Bridges over water | ✅ |
-| Boats and divers, breaking open doors | ⏳ |
+| Boats: fire boat, motor boat on its transporter, landing stages | ✅ |
+| Divers, drowning people | ✅ |
+| Flotsam, cars that fell into the water, breaking open doors | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher, with its scripts and models | ✅ |
 | Campaign missions | ⏳ |

@@ -8,6 +8,7 @@ use oe_formats::e4p::{Light, Prototype};
 use oe_formats::unit::UnitDef;
 use oe_vfs::Vfs;
 
+use crate::person::load_still;
 use crate::world::rotation_from_rows;
 use crate::{decode_texture, load_model, ModelAsset, Texture, TextureCache};
 
@@ -57,6 +58,26 @@ pub struct VehicleAsset {
     pub flags: i32,
     /// Patients or prisoners that fit in, when the prototype says so.
     pub transports: i32,
+    pub mover: Mover,
+}
+
+/// What kind of ground (or water) a vehicle moves on: `TerrainClass`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mover {
+    Land,
+    Boat,
+    /// Needs deep water.
+    Ship,
+}
+
+impl Mover {
+    fn of(terrain_class: i32) -> Mover {
+        match terrain_class {
+            5 => Mover::Boat,
+            6 => Mover::Ship,
+            _ => Mover::Land,
+        }
+    }
 }
 
 impl VehicleAsset {
@@ -86,7 +107,12 @@ impl Builder<'_> {
             return;
         };
         if let Some(model_path) = proto.model_name() {
-            if let Ok(model) = load_model(self.vfs, self.textures, model_path) {
+            let model = load_model(self.vfs, self.textures, model_path).ok();
+            let model = match model {
+                Some(m) if m.skinned => load_still(self.vfs, self.textures, model_path).ok(),
+                m => m,
+            };
+            if let Some(model) = model {
                 if !model.skinned {
                     self.parts.push(VehiclePart {
                         model: Arc::new(model),
@@ -163,6 +189,7 @@ pub fn load_vehicle(
         task_type: proto.int("TaskType").unwrap_or(0),
         flags: proto.int("Flags").unwrap_or(0),
         transports: proto.int("NumTransports").unwrap_or(0),
+        mover: Mover::of(proto.int("TerrainClass").unwrap_or(0)),
         name,
         parts: b.parts,
         lights: b.lights,
@@ -191,6 +218,8 @@ pub struct UnitEntry {
     pub loadspace: Option<i32>,
     /// Crew types: (personnel id, how many come with the vehicle).
     pub personnel: Vec<(String, u32)>,
+    /// Not in the menu; something else brings it.
+    pub hidden: bool,
 }
 
 /// All vehicle units of the game (and active mod) available in free play.
@@ -277,6 +306,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str]) -> Vec<UnitEntry> {
             space: params.space,
             loadspace: params.loadspace,
             personnel: params.personnel,
+            hidden: params.hidden,
         });
     }
     out.sort_by(|a, b| a.department.cmp(&b.department).then(a.key.cmp(&b.key)));

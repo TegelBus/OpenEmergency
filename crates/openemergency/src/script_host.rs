@@ -645,14 +645,10 @@ impl ScriptWorld<'_> {
     /// Everything that answers to `name` (case-insensitive), or starts with
     /// it when `prefix` is set: vehicles, persons and virtual objects.
     pub fn named(&self, name: &str, prefix: bool, areas: bool) -> Vec<Value> {
-        let name = name.to_lowercase();
-        let hit = |n: &str| {
-            let n = n.to_lowercase();
-            if prefix {
-                n.starts_with(&name)
-            } else {
-                n == name
-            }
+        // scripts ask for this all the time: no new strings
+        let hit = |n: &str| match n.get(..name.len()) {
+            Some(start) if prefix || n.len() == name.len() => start.eq_ignore_ascii_case(name),
+            _ => false,
         };
         let mut out = Vec::new();
         for v in self.vehicles.iter() {
@@ -778,7 +774,10 @@ impl ScriptWorld<'_> {
                     .iter()
                     .any(|v| v.ladder.is_some() && self.basket_of(v.id).is_none()),
             ),
-            ("CPE_DROWNING_PERSONS", false),
+            (
+                "CPE_DROWNING_PERSONS",
+                self.persons.iter().any(|p| p.drowning),
+            ),
             ("CPE_WOUNDED_SQUAD", false),
         ] {
             if let Some(b) = self.consts.get(name) {
@@ -962,6 +961,43 @@ impl ScriptWorld<'_> {
         false
     }
 
+    /// Room for a boat at this landing stage (and a road next to it)?
+    fn stage_free(&self, stage: usize, road: bool) -> bool {
+        let s = &self.world.stages[stage];
+        (!road || s.road.is_some())
+            && !self
+                .vehicles
+                .iter()
+                .any(|v| v.is_boat() && v.position.distance(s.water) < v.asset.size.x)
+    }
+
+    /// The landing stage nearest to `at`.
+    fn stage_near(&self, at: Vec2, reach: f32, road: bool, free: bool) -> Option<usize> {
+        let stages = self.world.stages.iter().enumerate();
+        stages
+            .filter(|(i, s)| {
+                if free {
+                    self.stage_free(*i, road)
+                } else {
+                    !road || s.road.is_some()
+                }
+            })
+            .map(|(i, s)| (s.water.distance(at).min(s.shore.distance(at)), i))
+            .filter(|(d, _)| *d < reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i)| i)
+    }
+
+    fn stage_point(&self, stage: usize, road: bool, water: bool) -> Value {
+        let s = &self.world.stages[stage];
+        let p = match (water, s.road) {
+            (true, _) => s.water,
+            (_, Some(r)) if road => r,
+            _ => s.shore,
+        };
+        vec3_value(p.extend(self.world.map.top_at(p.x, p.y)))
+    }
+
     fn exists_injured(&self) -> bool {
         self.persons
             .iter()
@@ -1104,6 +1140,10 @@ impl ScriptWorld<'_> {
                 Some(Action::Move(self.command_pos.truncate()))
             }
             Some(Value::Handle { id: t, .. }) => Some(Action::MoveToObject(*t as u32)),
+            Some(Value::Int(stage)) => usize::try_from(*stage)
+                .ok()
+                .and_then(|i| self.world.stages.get(i)?.road)
+                .map(Action::Move),
             _ => None,
         };
         match action {
@@ -1311,10 +1351,30 @@ impl Host for ScriptWorld<'_> {
                 let ids: Vec<i64> = self.vehicles.iter().map(|v| v.id as i64).collect();
                 Value::Bool(ids.into_iter().any(|id| self.has_flag(id, flag)))
             }
-            ("Game", "ExistsDrowningPerson")
-            | ("Game", "IsHomicideEventRunning")
-            | ("Game", "ExistsFreeLandingStage")
-            | ("Game", "ExistsDiveArea")
+            ("Game", "ExistsDrowningPerson") => {
+                Value::Bool(self.persons.iter().any(|p| p.drowning))
+            }
+            ("Game", "ExistsDiveArea") => Value::Bool(!self.world.dive_areas.is_empty()),
+            ("Game", "IsSubmergible") => Value::Bool(
+                args.first()
+                    .and_then(vec2)
+                    .is_some_and(|p| self.world.can_dive(p)),
+            ),
+            ("Game", "ExistsFreeLandingStage") => {
+                let road = args.first().is_some_and(|v| v.truthy());
+                Value::Bool((0..self.world.stages.len()).any(|i| self.stage_free(i, road)))
+            }
+            ("Game", "ExistsFreeFMB") => Value::Bool(self.vehicles.iter().any(|v| {
+                v.asset.mover == oe_assets::Mover::Boat
+                    && !v.leaving
+                    && !self.persons.iter().any(|p| p.in_vehicle == Some(v.id))
+            })),
+            ("Game", "ExistsFreeTFMB") => Value::Bool(
+                self.vehicles
+                    .iter()
+                    .any(|v| v.boat_transporter() && v.boat_gone),
+            ),
+            ("Game", "IsHomicideEventRunning")
             | ("Game", "ExistsInstalledJumppad")
             | ("Game", "ExistsPickableAnimal")
             | ("Game", "ExistsFreeRescueDog") => Value::Bool(false),
@@ -1346,12 +1406,14 @@ impl Host for ScriptWorld<'_> {
                     let x = args.first()?.as_float() as f32;
                     Some(glam::Vec2::new(x, args.get(1)?.as_float() as f32))
                 });
+                // not what lies on a bridge over it
                 Value::Bool(at.is_some_and(|p| {
-                    self.world
-                        .map
-                        .areas
-                        .iter()
-                        .any(|a| a.is_water() && crate::audio::inside(&a.points, p))
+                    let map = &self.world.map;
+                    map.water_at(p.x, p.y).is_some()
+                        && !(map
+                            .deck_at(p.x, p.y)
+                            .is_some_and(|d| self.command_pos.z > d - 50.0)
+                            && p == self.command_pos.truncate())
                 }))
             }
             ("Game", "GetActor") => Value::handle("Actor", args.first().map_or(-1, |v| v.as_int())),
@@ -1847,14 +1909,31 @@ impl Host for ScriptWorld<'_> {
             | "SetUpgradeLevel" => return Ok(Value::Void),
             "IsPhysicsSimulationEnabled"
             | "IsSmoking"
-            | "IsInsideWater"
-            | "IsInLandingStage"
             | "IsDoor"
             | "IsDoorLocked"
             | "IsJumppad"
             | "IsBridge"
             | "IsWoundedSquad"
             | "IsDecontaminating" => return Ok(Value::Bool(false)),
+            "IsInsideWater" => {
+                return Ok(Value::Bool(
+                    matches!(ent, Ent::Person(i) if self.persons[i].in_water),
+                ))
+            }
+            "SetInsideWater" => {
+                if let Ent::Person(i) = ent {
+                    self.persons[i].in_water = args.first().is_none_or(|v| v.truthy());
+                }
+                return Ok(Value::Void);
+            }
+            "PushActionDive" => {
+                let t = args.get(1).map_or(5.0, |v| v.as_float()) as f32;
+                return Ok(self.push(id, args, Action::Dive(t)));
+            }
+            "PushActionEmptyBoat" => return Ok(self.push(id, args, Action::EmptyBoat)),
+            "PushActionDrop" if matches!(ent, Ent::Vehicle(_)) => {
+                return Ok(self.push(id, args, Action::Drop))
+            }
             "IsPhysicsFreezed" | "IsAnimationFinished" => return Ok(Value::Bool(true)),
             "GetPhysicsLinearVelocity" | "GetPhysicsAngularVelocity" => {
                 return Ok(vec3_value(Vec3::ZERO))
@@ -1898,6 +1977,11 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, a));
             }
             "PushActionUnload" | "PushActionDropWithCrane" => {
+                // the number of a landing stage, or a place
+                if let Some(Value::Int(stage)) = args.get(1) {
+                    let stage = (*stage).max(0) as usize;
+                    return Ok(self.push(id, args, Action::LaunchBoat(stage)));
+                }
                 let at = args.get(1).and_then(vec2);
                 return Ok(self.push(id, args, Action::Unload(at)));
             }
@@ -2305,6 +2389,40 @@ impl ScriptWorld<'_> {
                 Value::list("GameObjectList", l)
             }
             "IsCarried" => Value::Bool(self.vehicles[i].loaded_on.is_some()),
+            "HasBoatUploaded" => {
+                let v = &self.vehicles[i];
+                Value::Bool(v.boat_transporter() && !v.boat_gone)
+            }
+            // the place is given back through the second argument: in the
+            // water when the third is positive, on land when it is negative
+            "FindLandingStage" | "IsInLandingStage" => {
+                let road = args.first().is_some_and(|v| v.truthy());
+                let at = if name == "IsInLandingStage" {
+                    self.vehicles[i].position
+                } else {
+                    args.get(1).and_then(vec2).unwrap_or_default()
+                };
+                let reach = if name == "IsInLandingStage" {
+                    600.0
+                } else {
+                    2500.0
+                };
+                let free = name == "FindLandingStage";
+                let found = self.stage_near(at, reach, road, free);
+                if let (Some(n), Some(a)) = (found, args.get(1).and_then(vec2).map(|_| 1)) {
+                    let water = args.get(2).is_some_and(|v| v.as_float() > 0.0);
+                    args[a] = self.stage_point(n, road, water);
+                }
+                Value::Int(found.map_or(-1, |n| n as i64))
+            }
+            "FindLandingStageFMB" => {
+                let at = args.first().and_then(vec2).unwrap_or_default();
+                let found = self.stage_near(at, 2500.0, false, false);
+                if let (Some(n), Some(a)) = (found, args.first_mut()) {
+                    *a = self.stage_point(n, false, true);
+                }
+                Value::Bool(found.is_some())
+            }
             "CheckUnloadPossible" | "CanBeDropped" => {
                 // the place is given back through the second argument
                 if let Some(a @ Value::Vec3(_)) = args.get_mut(1) {
@@ -2559,7 +2677,8 @@ impl ScriptWorld<'_> {
             "GetCarriedObjects" => Value::list("GameObjectList", vec![]),
             "CanBeAsked" => Value::Bool(self.persons[i].role == 1),
             "IsInDLKBasket" => Value::Bool(self.persons[i].basket.is_some()),
-            "IsPulling" | "IsDrowning" => Value::Bool(false),
+            "IsPulling" => Value::Bool(false),
+            "IsDrowning" => Value::Bool(self.persons[i].drowning),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(
                 self.persons[i]

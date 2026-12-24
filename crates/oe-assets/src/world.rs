@@ -4,15 +4,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::{Mat3, Mat4, Vec3};
-use oe_formats::e4m::Map;
+use glam::{Mat3, Mat4, Vec2, Vec3};
+use oe_formats::e4m::{Map, MapObject};
 use oe_formats::e4p::Prototype;
 use oe_formats::eft::GroundTexture;
+use oe_formats::modinfo::decode_text;
+use oe_formats::terrain::Terrains;
 use oe_vfs::Vfs;
 
 use crate::house::{self, House, Show};
 use crate::nav::{Footprint, NavGrid};
 
+use crate::vehicle::Mover;
 use crate::{load_model, ModelAsset, Texture, TextureCache};
 
 /// One model placed in the world.
@@ -55,6 +58,13 @@ pub struct WorldAsset {
     pub nav: NavGrid,
     /// Where persons can walk (finer, all ground the same cost).
     pub nav_person: NavGrid,
+    /// Where divers can go: like persons, and into the diving areas.
+    pub nav_diver: NavGrid,
+    pub nav_boat: NavGrid,
+    pub nav_ship: NavGrid,
+    /// Outlines of the areas one can dive in.
+    pub dive_areas: Vec<Vec<[f32; 3]>>,
+    pub stages: Vec<LandingStage>,
     /// DXT1 mip chains of the ground tiles in use (tile index -> levels).
     pub ground_mips: HashMap<usize, Vec<Vec<u8>>>,
     /// Decals by texture: vertices and indices, on the ground.
@@ -67,6 +77,52 @@ pub struct WorldAsset {
     /// Houses that can be entered.
     pub houses: Vec<House>,
     pub stats: WorldStats,
+}
+
+/// A place on the waterside where boats land.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandingStage {
+    /// Where the boat lies.
+    pub water: Vec2,
+    /// Where one gets out of it.
+    pub shore: Vec2,
+    /// Where a transporter stands to let a boat into the water, if it can
+    /// get near.
+    pub road: Option<Vec2>,
+}
+
+impl WorldAsset {
+    /// The grid for this kind of vehicle.
+    pub fn nav_for(&self, mover: Mover) -> &NavGrid {
+        match mover {
+            Mover::Land => &self.nav,
+            Mover::Boat => &self.nav_boat,
+            Mover::Ship => &self.nav_ship,
+        }
+    }
+
+    /// A spot in every diving area that a diver on the street or a boat can
+    /// get to.
+    pub fn dive_spots(&self) -> Vec<Vec2> {
+        self.dive_areas
+            .iter()
+            .filter_map(|a| {
+                let sum: Vec2 = a.iter().map(|p| Vec2::new(p[0], p[1])).sum();
+                let middle = sum / a.len().max(1) as f32;
+                let good = |p: &Vec2| self.can_dive(*p) && self.map.water_at(p.x, p.y).is_some();
+                Some(self.nav_diver.near_road(middle))
+                    .filter(good)
+                    .or_else(|| self.nav_boat.nearest_free(middle).filter(good))
+            })
+            .collect()
+    }
+
+    /// Can one dive at `p`?
+    pub fn can_dive(&self, p: Vec2) -> bool {
+        self.dive_areas
+            .iter()
+            .any(|a| oe_formats::e4m::inside(a, p.x, p.y))
+    }
 }
 
 pub struct DecalBatch {
@@ -159,8 +215,16 @@ impl Loader<'_> {
         }
         let result = match load_model(self.vfs, &mut self.textures, path) {
             Ok(asset) if asset.skinned => {
-                self.stats.skinned_skipped += 1;
-                None
+                match crate::person::load_still(self.vfs, &mut self.textures, path) {
+                    Ok(still) => {
+                        self.models.push(Arc::new(still));
+                        Some(self.models.len() - 1)
+                    }
+                    Err(_) => {
+                        self.stats.skinned_skipped += 1;
+                        None
+                    }
+                }
             }
             Ok(asset) => {
                 self.models.push(Arc::new(asset));
@@ -460,6 +524,31 @@ pub fn load_world(
         }
     }
 
+    let terrains = vfs
+        .read("Specs/terrain.xml")
+        .map(|d| Terrains::parse(&decode_text(&d)))
+        .ok()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_default();
+    // boats don't sail through the quays either
+    let places = stage_places(vfs, &map);
+    blockers.extend(places.iter().filter_map(|o| {
+        let model = loader.prototype(&o.prototype)?.model?;
+        let t = Mat4::from_translation(Vec3::from(o.position))
+            * Mat4::from_mat3(rotation_from_rows(&o.rotation));
+        Some(Footprint::from_bounds(loader.models[model].bounds, &t))
+    }));
+    let nav_boat = NavGrid::water(&map, &terrains, "boat", &blockers, 80.0, 90.0);
+    let nav_ship = NavGrid::water(&map, &terrains, "ship", &blockers, 80.0, 190.0);
+    let dive_areas: Vec<_> = map
+        .areas
+        .iter()
+        .filter(|a| terrains.allows(&a.class, "diver") == Some(true))
+        .map(|a| a.points.clone())
+        .collect();
+    let nav_diver = nav_person.with_diving(&map, &dive_areas);
+    let stages = landing_stages(&places, &nav, &nav_person, &nav_boat);
+
     progress(0.92, "Preparing ground");
     let mut ground_mips = HashMap::new();
     if let Some(g) = &ground {
@@ -500,6 +589,11 @@ pub fn load_world(
         water,
         nav,
         nav_person,
+        nav_diver,
+        nav_boat,
+        nav_ship,
+        dive_areas,
+        stages,
         ground_mips,
         decals,
         models: loader.models,
@@ -508,6 +602,48 @@ pub fn load_world(
         houses,
         stats,
     })
+}
+
+/// `Flags` bit of the objects boats can land at.
+const LANDING_STAGE: i32 = 1 << 14;
+
+fn stage_places<'a>(vfs: &Vfs, map: &'a Map) -> Vec<&'a MapObject> {
+    let mut known: HashMap<&str, bool> = HashMap::new();
+    let is_stage = |p: &str| {
+        let proto = vfs.read(p).ok().and_then(|d| Prototype::parse(&d).ok());
+        proto
+            .and_then(|p| p.int("Flags"))
+            .is_some_and(|f| f & LANDING_STAGE != 0)
+    };
+    map.objects
+        .iter()
+        .filter(|o| {
+            *known
+                .entry(&o.prototype)
+                .or_insert_with(|| is_stage(&o.prototype))
+        })
+        .collect()
+}
+
+/// Those of them that lie between water and land.
+fn landing_stages(
+    places: &[&MapObject],
+    nav: &NavGrid,
+    person: &NavGrid,
+    boat: &NavGrid,
+) -> Vec<LandingStage> {
+    places
+        .iter()
+        .filter_map(|o| {
+            let at = Vec2::new(o.position[0], o.position[1]);
+            let near = |g: &NavGrid, reach| g.nearest_free(at).filter(|p| p.distance(at) < reach);
+            let water = near(boat, 900.0)?;
+            let shore = near(person, 500.0)?;
+            // on the road, not in a fenced-in corner
+            let road = Some(nav.near_road(at)).filter(|p| p.distance(at) < 900.0);
+            Some(LandingStage { water, shore, road })
+        })
+        .collect()
 }
 
 /// (test) roughly what an object that isn't on this computer would block, to

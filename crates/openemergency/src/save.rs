@@ -75,6 +75,8 @@ struct SavedVehicle {
     altitude: f32,
     flight: Option<([f32; 2], bool)>,
     loaded_on: Option<u32>,
+    #[serde(default)]
+    boat_gone: bool,
     installed: bool,
     /// Map object of the house the ladder stands at.
     #[serde(default)]
@@ -123,6 +125,12 @@ struct SavedPerson {
     arrested_by: Option<u32>,
     hose: Option<u32>,
     trapped_in: Option<u32>,
+    #[serde(default)]
+    drowning: bool,
+    #[serde(default)]
+    in_water: bool,
+    #[serde(default)]
+    swim_from: Option<usize>,
     ambient: bool,
     on_route: bool,
     pace: f32,
@@ -219,6 +227,7 @@ impl App {
             altitude: v.altitude,
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
             loaded_on: v.loaded_on,
+            boat_gone: v.boat_gone,
             installed: v.installed,
             install_target: v.install_target.and_then(object_of),
             cannon: v.cannon,
@@ -269,6 +278,9 @@ impl App {
             arrested_by: p.arrested_by,
             hose: p.hose,
             trapped_in: p.trapped_in,
+            drowning: p.drowning,
+            in_water: p.in_water,
+            swim_from: p.swim_from,
             ambient: p.ambient,
             on_route: p.on_route,
             pace: p.pace,
@@ -439,6 +451,7 @@ impl App {
             v.altitude = s.altitude;
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
             v.loaded_on = s.loaded_on;
+            v.boat_gone = s.boat_gone;
             v.installed = s.installed;
             v.install_target = s
                 .install_target
@@ -490,6 +503,9 @@ impl App {
             p.arrested_by = s.arrested_by;
             p.hose = s.hose;
             p.trapped_in = s.trapped_in;
+            p.drowning = s.drowning;
+            p.in_water = s.in_water;
+            p.swim_from = s.swim_from;
             p.ambient = s.ambient;
             p.on_route = s.on_route;
             p.pace = s.pace;

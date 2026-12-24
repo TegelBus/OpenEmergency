@@ -12,6 +12,8 @@ pub enum Kind {
     Fire,
     /// A crashed car with somebody trapped inside.
     CarAccident,
+    /// Somebody in the water who can't get out.
+    Drowning,
     /// A thief or rowdy to arrest.
     Suspect,
 }
@@ -49,7 +51,7 @@ pub struct Params {
 
 /// (tag, score tag, kind, text). Events that need more than the engine can
 /// do yet are left out.
-const KNOWN: [(&str, &str, Kind, &str); 13] = [
+const KNOWN: [(&str, &str, Kind, &str); 14] = [
     (
         "EFPEventFall",
         "ScoreFall",
@@ -99,6 +101,12 @@ const KNOWN: [(&str, &str, Kind, &str); 13] = [
         "ScoreCarAccident",
         Kind::CarAccident,
         "Car accident, person trapped",
+    ),
+    (
+        "EFPEventSuicideDrowning",
+        "ScoreSuicideDrowning",
+        Kind::Drowning,
+        "Somebody is drowning",
     ),
     (
         "EFPEventShopLifting",
