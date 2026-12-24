@@ -47,6 +47,7 @@ pub struct ObjectDef {
     pub base: Option<String>,
     pub fields: Vec<Decl>,
     pub methods: Vec<Func>,
+    pub enums: Vec<(String, Option<Expr>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

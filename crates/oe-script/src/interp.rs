@@ -94,6 +94,7 @@ impl Program {
                 }
                 Item::Object(o) => {
                     p.object_order.push(o.name.clone());
+                    p.enums.extend(o.enums.iter().cloned());
                     p.objects.insert(o.name.clone(), Rc::new(o));
                 }
                 Item::Global(d) => p.global_decls.push(d),

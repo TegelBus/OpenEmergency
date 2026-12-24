@@ -81,6 +81,9 @@ impl Parser {
     fn is_kw(&self, k: &str) -> bool {
         matches!(self.peek(), Tok::Ident(s) if s == k)
     }
+    fn is_kw_at(&self, n: usize, k: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Ident(s) if s == k)
+    }
     fn ident(&mut self) -> Result<String, ScriptError> {
         match self.next() {
             Tok::Ident(s) => Ok(s),
@@ -142,6 +145,7 @@ impl Parser {
         self.expect("{")?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut enums = Vec::new();
         while !self.eat("}") {
             if self.eat(";") {
                 continue;
@@ -190,6 +194,10 @@ impl Parser {
                 });
                 continue;
             }
+            if self.is_kw("enum") {
+                enums.extend(self.enum_def()?);
+                continue;
+            }
             for item in self.declaration_or_function()? {
                 match item {
                     Item::Function(f) => methods.push(f),
@@ -204,6 +212,7 @@ impl Parser {
             base,
             fields,
             methods,
+            enums,
         })
     }
 
@@ -351,6 +360,11 @@ impl Parser {
         match self.peek_at(1) {
             Tok::Ident(s) => {
                 BUILTIN_TYPES.contains(&s.as_str())
+                    // Mission::MissionScoring *scoring
+                    || (self.is_at(2, "::")
+                        && matches!(self.peek_at(4), Tok::Punct("*") | Tok::Punct("&"))
+                        && matches!(self.peek_at(5), Tok::Ident(_))
+                        && matches!(self.peek_at(6), Tok::Punct(")") | Tok::Punct(",")))
                     || matches!(self.peek_at(2), Tok::Ident(_))
                     || (matches!(self.peek_at(2), Tok::Punct("*") | Tok::Punct("&"))
                         && matches!(
@@ -517,9 +531,7 @@ impl Parser {
             match k.as_str() {
                 "if" => {
                     self.next();
-                    self.expect("(")?;
-                    let c = self.expr()?;
-                    self.expect(")")?;
+                    let c = self.condition()?;
                     let then = Box::new(self.stmt()?);
                     let els = if self.is_kw("else") {
                         self.next();
@@ -595,11 +607,21 @@ impl Parser {
                             self.next();
                             self.expect(":")?;
                             cases.push((None, Vec::new()));
+                        } else if self.is_kw("const")
+                            && self.is_kw_at(1, "char")
+                            && self.is_at(3, ":")
+                        {
+                            // "const char NAME:" where "case NAME:" was meant
+                            self.next();
+                            self.next();
+                            let e = self.ternary()?;
+                            self.expect(":")?;
+                            cases.push((Some(e), Vec::new()));
                         } else {
                             let s = self.stmt()?;
-                            match cases.last_mut() {
-                                Some(c) => c.1.push(s),
-                                None => return self.err("statement before first case"),
+                            // what stands before the first case never runs
+                            if let Some(c) = cases.last_mut() {
+                                c.1.push(s);
                             }
                         }
                     }
@@ -613,6 +635,13 @@ impl Parser {
                     let e = self.expr()?;
                     self.expect(";")?;
                     return Ok(Stmt::Return(Some(e)));
+                }
+                "delete" => {
+                    // nothing to free here, but whatever it names is looked at
+                    self.next();
+                    let e = self.expr()?;
+                    self.expect(";")?;
+                    return Ok(Stmt::Expr(e));
                 }
                 "break" => {
                     self.next();
@@ -633,8 +662,36 @@ impl Parser {
             return Ok(Stmt::Decl(self.rest_of_declaration(ty, name)?));
         }
         let e = self.expr()?;
-        self.expect(";")?;
+        // the game's compiler overlooks a bracket too many, and a missing
+        // semicolon at the end of a block or line
+        while self.is(")") && self.is_at(1, ";") {
+            self.next();
+        }
+        if !self.eat(";") && !self.is("}") && self.line() == self.last_line() {
+            return self.err("expected ';'");
+        }
         Ok(Stmt::Expr(e))
+    }
+
+    /// Line of what was read last.
+    fn last_line(&self) -> u32 {
+        self.toks[self.pos.saturating_sub(1)].line
+    }
+
+    /// `if (a)) && b)`: brackets that close too early.
+    fn condition(&mut self) -> Result<Expr, ScriptError> {
+        self.expect("(")?;
+        let mut c = self.expr()?;
+        self.expect(")")?;
+        while matches!(self.peek(), Tok::Punct("&&" | "||")) {
+            let and = self.is("&&");
+            self.next();
+            let r = self.expr()?;
+            self.expect(")")?;
+            let op = if and { "&&" } else { "||" };
+            c = Expr::Binary(op, Box::new(c), Box::new(r));
+        }
+        Ok(c)
     }
 
     pub fn expr(&mut self) -> Result<Expr, ScriptError> {
@@ -778,6 +835,8 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr, ScriptError> {
         let mut e = self.primary()?;
+        // "v.!IsCivilCar()" is taken as "!v.IsCivilCar()"
+        let mut not = false;
         loop {
             if self.eat("(") {
                 let mut args = Vec::new();
@@ -789,6 +848,7 @@ impl Parser {
                 }
                 e = Expr::Call(Box::new(e), args);
             } else if self.eat(".") || self.eat("->") {
+                not ^= self.eat("!");
                 let name = self.ident()?;
                 e = Expr::Member(Box::new(e), name);
             } else if self.eat("[") {
@@ -803,7 +863,11 @@ impl Parser {
                 break;
             }
         }
-        Ok(e)
+        Ok(if not {
+            Expr::Unary("!", Box::new(e))
+        } else {
+            e
+        })
     }
 
     fn primary(&mut self) -> Result<Expr, ScriptError> {
@@ -826,6 +890,17 @@ impl Parser {
                     "true" => return Ok(Expr::Bool(true)),
                     "false" => return Ok(Expr::Bool(false)),
                     "NULL" | "nullptr" => return Ok(Expr::Null),
+                    "reinterpret_cast" | "static_cast" | "const_cast" | "dynamic_cast"
+                        if self.is("<") =>
+                    {
+                        self.next();
+                        let ty = self.type_ref()?;
+                        self.expect(">")?;
+                        self.expect("(")?;
+                        let e = self.expr()?;
+                        self.expect(")")?;
+                        return Ok(Expr::Cast(ty, Box::new(e)));
+                    }
                     "new" => {
                         // `new T(args)` behaves like constructing a value
                         let ty = self.ident()?;
@@ -905,6 +980,41 @@ object EmptyCar : CommandScript
             }
             _ => panic!(),
         }
+    }
+
+    /// Slips in the game's own missions that its parser lets pass.
+    #[test]
+    fn forgives_what_the_game_forgives() {
+        let items = parse(
+            r#"
+const char HALF[] = "halfway";
+object M : MissionScript
+{
+    enum State { ONE, TWO };
+    int s;
+    const char *Comment(Mission::MissionScoring *scoring) { return "a"; }
+    void OnTrigger(const char *T, Actor *A)
+    {
+        switch (T)
+        {
+            System::Log("before");
+            case "a": s = 1; break;
+            const char HALF: { s = 2; } break;
+        }
+        if (v.IsValid() && v.!IsCivilCar()) s = 3;
+        if (v.IsValid()) && s == 1) s = 4;
+        s = f(1)
+    }
+};
+"#,
+        );
+        let Item::Object(o) = &items[1] else { panic!() };
+        assert_eq!(o.enums.len(), 2);
+        let Stmt::Switch(_, cases) = &o.methods[1].body[0] else {
+            panic!()
+        };
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].1.len(), 2);
     }
 
     #[test]
