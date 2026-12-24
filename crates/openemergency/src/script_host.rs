@@ -700,6 +700,10 @@ impl ScriptWorld<'_> {
                 "CPE_ACCESSIBLE_HOUSE",
                 self.world.houses.iter().any(|h| h.accessible),
             ),
+            (
+                "CPE_HOUSE_FOR_JUMPPAD",
+                self.world.houses.iter().any(|h| h.jump.is_some()),
+            ),
             ("CPE_CUTABLE_OBJECTS", self.exists_thing_with(1 << 9)),
             ("CPE_OBJECTS_PULLABLE", self.exists_thing_with(1 << 5)),
         ] {
@@ -1369,10 +1373,17 @@ impl Host for ScriptWorld<'_> {
                     .iter()
                     .any(|v| v.boat_transporter() && v.boat_gone),
             ),
-            ("Game", "IsHomicideEventRunning")
-            | ("Game", "ExistsInstalledJumppad")
-            | ("Game", "ExistsPickableAnimal")
-            | ("Game", "ExistsFreeRescueDog") => Value::Bool(false),
+            ("Game", "IsHomicideEventRunning") | ("Game", "ExistsPickableAnimal") => {
+                Value::Bool(false)
+            }
+            ("Game", "ExistsInstalledJumppad") => {
+                let mut all = self.things.list.iter();
+                Value::Bool(all.any(|t| t.is_jumppad() && !t.gone && t.on.is_none()))
+            }
+            ("Game", "ExistsFreeRescueDog") => {
+                let mut all = self.persons.iter();
+                Value::Bool(all.any(|p| p.dog && p.on_foot() && p.arrested_by.is_none()))
+            }
             ("Input", "PriorityKeyPressed" | "LCtrlPressed" | "RCtrlPressed") => {
                 Value::Bool(self.ctrl)
             }
@@ -1798,6 +1809,51 @@ impl Host for ScriptWorld<'_> {
                 let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
                 return Ok(self.push(id, args, Action::LiftWithRope(t)));
             }
+            "HasJumppadTarget"
+            | "GetJumppadTarget"
+            | "HasJumppad"
+            | "GetJumppadID"
+            | "IsJumppadInstalled"
+            | "IsJumppadInstalling"
+            | "IsJumppadDeinstalling"
+                if self.house_of(id).is_some() =>
+            {
+                let n = self.house_of(id).unwrap_or(0);
+                let target = self.world.houses[n].jump;
+                let pad = target.and_then(|j| {
+                    let mut all = self.things.list.iter();
+                    all.find(|t| {
+                        t.is_jumppad() && !t.gone && t.center().truncate().distance(j) < 60.0
+                    })
+                });
+                return Ok(match name {
+                    "HasJumppadTarget" => Value::Bool(target.is_some()),
+                    "GetJumppadTarget" => vec3_value(
+                        target.map_or(Vec3::ZERO, |p| p.extend(self.world.map.height_at(p.x, p.y))),
+                    ),
+                    "GetJumppadID" => Value::Int(pad.map_or(-1, |t| t.id as i64)),
+                    "IsJumppadInstalled" => Value::Bool(pad.is_some_and(|t| t.blown >= 1.0)),
+                    "IsJumppadInstalling" => Value::Bool(pad.is_some_and(|t| t.blown < 1.0)),
+                    "IsJumppadDeinstalling" => Value::Bool(false),
+                    _ => Value::Bool(pad.is_some()),
+                });
+            }
+            "IsJumppad" => {
+                let is = self.things.get(id).is_some_and(|t| t.is_jumppad());
+                return Ok(Value::Bool(is));
+            }
+            "IsPulling" => {
+                let is = matches!(self.find(id), Ent::Person(i) if self.persons[i].pulls);
+                return Ok(Value::Bool(is));
+            }
+            "PushActionPull" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::Pull(t)));
+            }
+            "PushActionStopPulling" => return Ok(self.push(id, args, Action::StopPulling)),
+            "PushActionDogSearch" => return Ok(self.push(id, args, Action::DogSearch(None))),
+            "PushActionCallDog" => return Ok(self.push(id, args, Action::CallDog)),
+            "PushActionMoveWithDog" => return Ok(self.push_move(id, args)),
             "PushActionScoutArea" => return Ok(self.push(id, args, Action::ScoutArea)),
             "PushActionUse" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id());
@@ -1965,7 +2021,6 @@ impl Host for ScriptWorld<'_> {
             | "IsSmoking"
             | "IsDoor"
             | "IsDoorLocked"
-            | "IsJumppad"
             | "IsBridge"
             | "IsWoundedSquad"
             | "IsDecontaminating" => return Ok(Value::Bool(false)),
@@ -2178,7 +2233,13 @@ impl Host for ScriptWorld<'_> {
                 ));
             }
             "HasAnyAction" => {
-                return Ok(Value::Bool(self.actions(id).is_some_and(|a| !a.is_idle())))
+                if let Some(t) = self.things.get(id).filter(|t| t.is_jumppad()) {
+                    let at = t.center().truncate();
+                    let used =
+                        |p: &Person| p.jump.is_some_and(|j| j.to.truncate().distance(at) < 60.0);
+                    return Ok(Value::Bool(t.blown < 1.0 || self.persons.iter().any(used)));
+                }
+                return Ok(Value::Bool(self.actions(id).is_some_and(|a| !a.is_idle())));
             }
             "GetNumActions" => {
                 return Ok(Value::Int(
@@ -2808,17 +2869,21 @@ impl ScriptWorld<'_> {
                 self.carried(self.persons[i].id).map_or(-1, |p| p.id as i64),
             ),
             "IsAiming" => Value::Bool(self.persons[i].aiming),
-            "IsRescueDog" => Value::Bool(
-                self.persons[i]
-                    .asset
-                    .prototype
-                    .to_lowercase()
-                    .contains("dog"),
-            ),
+            "IsRescueDog" => Value::Bool(self.persons[i].dog),
             "GetCarriedObjects" => Value::list("GameObjectList", vec![]),
             "CanBeAsked" => Value::Bool(self.persons[i].role == 1),
             "IsInDLKBasket" => Value::Bool(self.persons[i].basket.is_some()),
-            "IsPulling" => Value::Bool(false),
+            "GetDogPerceptionRange" => Value::Float(self.persons[i].scent_range as f64),
+            "SetDogPerceptionRange" => {
+                let r = args.first().map_or(1500.0, |v| v.as_float()) as f32;
+                self.persons[i].scent_range = r;
+                Value::Void
+            }
+            "SetFoundByDog" => {
+                self.persons[i].found = args.first().is_none_or(|v| v.truthy());
+                Value::Void
+            }
+            "IsRescueDogLeader" => Value::Bool(self.persons[i].leads_dog()),
             "IsDrowning" => Value::Bool(self.persons[i].drowning),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
             "IsDoctor" => Value::Bool(

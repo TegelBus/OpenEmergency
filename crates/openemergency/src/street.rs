@@ -793,7 +793,9 @@ impl App {
         for p in &mut self.persons {
             if p.arrested_by == Some(officer) && p.in_vehicle.is_none() {
                 p.arrested_by = None;
-                if p.role == 3 {
+                if p.dog {
+                    p.stop();
+                } else if p.role == 3 {
                     p.pace = 0.7;
                 } else {
                     p.ambient = true;
@@ -816,6 +818,14 @@ impl App {
                 _ => None,
             };
             return false;
+        }
+        if is(self, "EQUIP_JUMPPAD") {
+            let working = self.persons[pi].actions.elapsed < time;
+            self.persons[pi].busy_anim = working.then_some("useobjlow");
+            if !working {
+                self.set_up_pad(pi, target);
+            }
+            return working;
         }
         let shears = is(self, "EQUIP_SHEARS");
         let saw = is(self, "EQUIP_CHAINSAW");
@@ -1139,6 +1149,9 @@ impl App {
             "dozer" => self.test_dozer(vid),
             "house" => self.test_house(&crew),
             "rope" => self.test_rope(vid),
+            "dog" => self.test_dog(&crew),
+            "jump" => self.test_jump(vid, &crew),
+            "pull" => self.test_pull(&crew),
             "doors" => self.test_doors(&crew),
             "window" => self.test_window(vid, &crew),
             "diver" => self.test_water(false, vid, &crew),

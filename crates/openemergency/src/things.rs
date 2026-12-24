@@ -41,6 +41,8 @@ pub struct Thing {
     pub gone: bool,
     /// Not where the map has it any more: drawn on its own.
     pub moved: bool,
+    /// How full of air it is, for jump pads: 0 to 1.
+    pub blown: f32,
     models: Vec<(Arc<ModelAsset>, Mat4)>,
     instances: Range<usize>,
     /// What it blocks, where it stands now.
@@ -63,6 +65,21 @@ impl Thing {
         let low = c.iter().copied().fold(Vec3::MAX, Vec3::min);
         let high = c.iter().copied().fold(Vec3::MIN, Vec3::max);
         (low, high)
+    }
+
+    /// Height of its lowest point when placed with `m`.
+    pub fn foot(&self, m: &Mat4) -> f32 {
+        let points = self.models.iter().flat_map(|(model, local)| {
+            let m = *m * *local;
+            let all = model.surfaces.iter().flat_map(|s| &s.vertices);
+            all.map(move |v| m.transform_point3(Vec3::new(v[0], v[1], v[2])).z)
+        });
+        let low = points.fold(f32::MAX, f32::min);
+        if low < f32::MAX {
+            low
+        } else {
+            self.extent(m).0.z
+        }
     }
 
     pub fn center(&self) -> Vec3 {
@@ -91,6 +108,10 @@ impl Thing {
             Vec2::new(b[3], b[4]) * k + gap,
         );
         self.transform.transform_point3(c.extend(0.0)).truncate()
+    }
+
+    pub fn is_jumppad(&self) -> bool {
+        self.prototype.to_lowercase().contains("/jumppad")
     }
 
     pub fn has(&self, flag: &str) -> bool {
@@ -173,6 +194,7 @@ impl Things {
                 turned: Mat4::IDENTITY,
                 gone: false,
                 moved: false,
+                blown: 1.0,
                 models,
                 instances: s.instances.clone(),
                 blocks: s.blocks.clone(),
@@ -200,6 +222,7 @@ impl Things {
             turned: Mat4::IDENTITY,
             gone: false,
             moved: true,
+            blown: 1.0,
             models: asset
                 .parts
                 .iter()
@@ -288,7 +311,8 @@ impl Things {
         let mask = FLAG_BITS.iter().fold(0, |m, f| m | 1 << f.1);
         self.list
             .iter()
-            .filter(|t| !t.gone && (t.flags & mask != 0 || !t.script.flags.is_empty()))
+            .filter(|t| !t.gone)
+            .filter(|t| t.flags & mask != 0 || !t.script.flags.is_empty() || t.is_jumppad())
             .filter_map(|t| Some((t.hit(origin, dir)?, t.id)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
@@ -296,10 +320,11 @@ impl Things {
     pub fn draw(&self, scene: &mut FrameScene) {
         scene.hidden = self.hidden.clone();
         for t in self.list.iter().filter(|t| t.moved && !t.gone) {
+            let air = Mat4::from_scale(Vec3::new(1.0, 1.0, t.blown));
             for (model, local) in &t.models {
                 scene.dynamic.push(DynamicModel {
                     model: model.clone(),
-                    transform: t.transform * *local,
+                    transform: t.transform * air * *local,
                 });
             }
         }
@@ -333,6 +358,9 @@ impl Things {
                 self.remove(id);
             } else if let Some(by) = s.on {
                 self.take(id, by, Mat4::from_cols_array(&s.turned));
+                if let Some(t) = self.get_mut(id) {
+                    t.transform = Mat4::from_cols_array(&s.transform);
+                }
             } else {
                 self.put(id, Mat4::from_cols_array(&s.transform));
             }
@@ -374,6 +402,7 @@ mod tests {
             turned: Mat4::IDENTITY,
             gone: false,
             moved: false,
+            blown: 1.0,
             models: Vec::new(),
             instances: 4..6,
             blocks: vec![Footprint {

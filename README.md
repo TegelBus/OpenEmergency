@@ -62,7 +62,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Weapons: draw, holster, shoot; flash grenade; negotiating | ✅ (grenade and negotiating not tried in play yet) |
 | Tow truck: load wrecks and broken-down vehicles, unload them | ✅ |
 | Vertex animations: turning rotors, support legs | ✅ |
-| Helicopters: fly, follow, land on free ground | ✅ (rope and engineer drops ⏳) |
+| Helicopters: fly, follow, land on free ground | ✅ |
 | Mission objectives and events that scripts announce | ✅ |
 | Named map objects can have commands, flags and action lists, as mods use them | ✅ |
 | Script audit for any mod: `OpenEmergency --mod NAME --play freeplay --spawn RTW --sim 5 --scenario audit` lists what the engine still misses | ✅ |
@@ -74,6 +74,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Boats: fire boat, motor boat on its transporter, landing stages | ✅ |
 | Locked doors, axe and chainsaw, scouting houses | ✅ |
 | Helicopter rope: let the engineer down, bring people up | ✅ |
+| Rescue dogs, jump pads, dragging things out of the way | ✅ |
 | Crane (lift and put down wrecks and containers), bulldozer on its truck (flatten, carry) | ✅ |
 | Divers, drowning people | ✅ |
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |

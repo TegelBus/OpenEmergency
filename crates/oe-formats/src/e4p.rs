@@ -305,6 +305,13 @@ impl Prototype {
         out
     }
 
+    /// Houses: where a jump pad has to lie, relative to the house.
+    pub fn jump_target(&self) -> Option<[f32; 3]> {
+        let t = self.root.child("JumppadTarget")?;
+        let used = t.attr_f32("IsUsed").is_some_and(|v| v != 0.0);
+        used.then(|| ["PosX", "PosY", "PosZ"].map(|a| t.attr_f32(a).unwrap_or(0.0)))
+    }
+
     /// Lights defined directly on this prototype (children have their own).
     /// Names of the commands the unit has (`[commands]/[command] name`),
     /// e.g. "MoveTo", "EmptyCar". They are the names of script objects.

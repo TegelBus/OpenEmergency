@@ -40,6 +40,8 @@ pub struct House {
     pub doors: Vec<HouseDoor>,
     /// One has to break the door open first.
     pub locked: bool,
+    /// Where a jump pad goes, if people can jump out here.
+    pub jump: Option<Vec2>,
     /// Crews may go in.
     pub accessible: bool,
 }
@@ -371,6 +373,7 @@ pub fn build(
         entrance,
         doors: Vec::new(),
         locked: false,
+        jump: None,
         accessible: true,
     })
 }

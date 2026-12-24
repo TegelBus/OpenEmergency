@@ -215,6 +215,7 @@ pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
 }
 
 struct ProtoInfo {
+    jump: Option<[f32; 3]>,
     flags: i32,
     model: Option<usize>,
     parts: Vec<PartInfo>,
@@ -307,6 +308,7 @@ impl Loader<'_> {
                     })
                     .collect();
                 Some(Arc::new(ProtoInfo {
+                    jump: proto.jump_target(),
                     flags: proto.int("Flags").unwrap_or(0),
                     model,
                     parts,
@@ -455,6 +457,9 @@ impl Loader<'_> {
         let flags = map.objects[object].flags.unwrap_or(info.flags);
         if let Some(h) = &mut found {
             h.doors = known;
+            h.jump = info
+                .jump
+                .map(|j| transform.transform_point3(Vec3::from(j)).truncate());
             h.locked = flags & 2 != 0;
             h.accessible = flags & 64 != 0;
             for d in h.doors.iter_mut().filter(|d| d.entrance) {

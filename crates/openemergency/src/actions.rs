@@ -56,6 +56,12 @@ pub enum Action {
     PlaceBarrier(Vec2),
     /// Take a road block along again.
     PickUp(u32),
+    /// Drag an object along, and let go of it.
+    Pull(u32),
+    StopPulling,
+    /// A dog looks for people around where it was let loose.
+    DogSearch(Option<Vec2>),
+    CallDog,
     Repair(u32),
     /// Hold up everybody within this radius.
     Halt(f32),
@@ -207,6 +213,10 @@ impl ActionList {
             Some(Action::UseEquipment(..)) => "EActionUseEquipment",
             Some(Action::PlaceBarrier(_)) => "EActionUseEquipment",
             Some(Action::PickUp(_)) => "EActionPickUp",
+            Some(Action::Pull(_)) => "EActionPull",
+            Some(Action::StopPulling) => "EActionStopPulling",
+            Some(Action::DogSearch(_)) => "EActionDogSearch",
+            Some(Action::CallDog) => "EActionCallDog",
             Some(Action::ScoutHouse(_)) => "EActionScoutHouse",
             Some(Action::LetDownEngineer) => "EActionLetDownEngineer",
             Some(Action::LiftWithRope(_)) => "EActionLiftWithRope",

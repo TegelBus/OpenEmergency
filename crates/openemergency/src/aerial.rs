@@ -17,6 +17,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("EQUIP_FLASHGRENADE", "flashgrenade"),
     ("EQUIP_REDIRECTSIGN", "scoop"),
     ("EQUIP_ROADBLOCK", "roadblock"),
+    ("EQUIP_JUMPPAD", "jumppad01"),
 ];
 
 /// Where the ladder has to go for the basket to hang in front of the

@@ -109,6 +109,18 @@ pub struct Person {
     pub work: f32,
     /// Slower than the crews when below 1.
     pub pace: f32,
+    /// A rescue dog.
+    pub dog: bool,
+    /// How far a dog smells somebody.
+    pub scent_range: f32,
+    /// A dog has found this person.
+    pub found: bool,
+    /// Drags something heavy …
+    pub pulls: bool,
+    /// … away from it, in this direction.
+    pub facing: Option<f32>,
+    /// On the way down to a jump pad.
+    pub jump: Option<crate::app::helpers::Jump>,
     /// Points for rescuing or arresting this person.
     pub score: i64,
     pub script: ScriptState,
@@ -249,13 +261,35 @@ impl Person {
             pause: 0.0,
             work: 0.0,
             pace: 1.0,
+            dog: false,
+            scent_range: 1500.0,
+            found: false,
+            pulls: false,
+            facing: None,
+            jump: None,
             score: 0,
             script: Default::default(),
             name: unit.to_string(),
             selectable: true,
         };
         p.commands = commands;
+        p.dog = p.file_name().starts_with("rescuedog");
         p
+    }
+
+    /// File name of the prototype, in lower case.
+    pub fn file_name(&self) -> String {
+        let path = self.asset.prototype.to_lowercase();
+        path.rsplit('/').next().unwrap_or_default().to_string()
+    }
+
+    pub fn leads_dog(&self) -> bool {
+        self.file_name().starts_with("leaderrescuedog")
+    }
+
+    /// Under snow or rubble: only a dog finds this person.
+    pub fn is_buried(&self) -> bool {
+        self.script.flags.contains(&crate::app::helpers::HIDDEN)
     }
 
     /// Trained to dive (and so to go into the water)?
@@ -383,7 +417,7 @@ impl Person {
 
     /// Sits in vehicle `v` as crew (not as a patient).
     pub fn rides_in(&self, v: u32) -> bool {
-        self.in_vehicle == Some(v) && !self.patient
+        self.in_vehicle == Some(v) && !self.patient && !self.dog
     }
 
     /// Standing or lying on the map by themselves.
@@ -428,6 +462,7 @@ impl Person {
         self.wade(map);
         let speed = match (self.in_water, self.running) {
             (true, _) => SWIM_SPEED,
+            _ if self.pulls => WALK_SPEED * 0.7,
             (_, true) => RUN_SPEED,
             _ => WALK_SPEED,
         };
@@ -497,6 +532,8 @@ impl Person {
             _ if self.is_down() => {
                 ["unconscious01", "unconscious02", "unconscious03"][self.id as usize % 3]
             }
+            _ if self.pulls && moving => "dragheavyobj",
+            _ if self.pulls && self.busy_anim.is_none() => "idleheavyobj",
             (false, _, _) => match self.busy_anim {
                 Some(a) => a,
                 None if equipped => "idleequipped",
@@ -521,7 +558,10 @@ impl Person {
             _ => map.height_at(x, y),
         };
         self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))
-            * Mat4::from_rotation_z(self.heading);
+            * Mat4::from_rotation_z(match self.facing {
+                Some(a) if self.pulls => a,
+                _ => self.heading,
+            });
         arrived
     }
 
@@ -607,7 +647,10 @@ impl Person {
 /// The person under a ray, if any: (distance along the ray, id).
 pub fn pick_person(persons: &[Person], origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
     let mut best: Option<(f32, u32)> = None;
-    for p in persons.iter().filter(|p| p.on_foot() && !p.unseen) {
+    for p in persons
+        .iter()
+        .filter(|p| p.on_foot() && !p.unseen && !p.is_buried())
+    {
         let c = p.center();
         let mut c = c;
         if p.is_down() {

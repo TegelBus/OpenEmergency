@@ -26,6 +26,8 @@ mod boats;
 pub mod crane;
 #[path = "dozer.rs"]
 mod dozer;
+#[path = "helpers.rs"]
+pub mod helpers;
 #[path = "houses.rs"]
 pub mod houses;
 #[path = "hud_game.rs"]
@@ -1497,10 +1499,15 @@ impl App {
                 if let Some(c) = &obj.commands {
                     p.commands = c.clone();
                 }
+                if obj.flags.unwrap_or(0) as i64 & helpers::HIDDEN != 0 {
+                    p.script.flags.push(helpers::HIDDEN);
+                }
                 // civilians belong to nobody
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
                 p.place(&world.map);
+                let id = p.id;
                 self.persons.push(p);
+                self.bring_dog(id);
                 persons += 1;
             } else {
                 let asset = match self.vehicle_asset(&obj.prototype) {
@@ -1565,7 +1572,9 @@ impl App {
             self.next_id += 1;
             person.in_vehicle = Some(vehicle);
             person.place(&world.map);
+            let id = person.id;
             self.persons.push(person);
+            self.bring_dog(id);
         }
         self.vehicles[vi].crew = kept;
     }
@@ -2190,6 +2199,13 @@ impl App {
                     p.busy_anim = busy.then_some("useobjmid");
                     busy
                 }
+                Some(Action::Pull(t)) => self.pull(pi, t),
+                Some(Action::StopPulling) => self.stop_pulling(pi),
+                Some(Action::DogSearch(from)) => {
+                    let start = from.unwrap_or(self.persons[pi].position);
+                    self.persons[pi].actions.current = Some(Action::DogSearch(Some(start)));
+                    self.dog_search(pi, start, dt)
+                }
                 Some(Action::PlaceBarrier(at)) => self.place_barrier(pi, at, dt),
                 Some(Action::Repair(v)) => self.repair(pi, v, dt),
                 Some(Action::Halt(radius)) => self.halt_persons(pi, radius),
@@ -2278,6 +2294,7 @@ impl App {
                             p.position = spot;
                             p.heading = heading;
                             p.place(&world.map);
+                            self.dog_out(pid, vid, &world);
                         }
                     }
                 }
@@ -2359,6 +2376,7 @@ impl App {
                         let reach = v.asset.size.x + if v.is_boat() { 500.0 } else { 0.0 };
                         let close = self.persons[pi].position.distance(v.position) < reach;
                         if close && used < v.capacity {
+                            self.dog_in(pid, *vid);
                             self.load_patient(pid, *vid);
                             self.persons[pi].in_vehicle = Some(*vid);
                             self.persons[pi].outdoors();
@@ -2380,7 +2398,11 @@ impl App {
                 }
                 Action::Aim(on) => self.persons[pi].aiming = *on,
                 Action::SendPeople(r, to) => self.send_people(pi, *r, *to),
-                Action::PickUp(id) => self.pick_up(pi, *id),
+                Action::PickUp(id) => {
+                    self.pick_up(pi, *id);
+                    self.pack_up_pad(pi, *id);
+                }
+                Action::CallDog => self.call_dog(pid),
                 Action::EnterBasket(vid) => self.enter_basket(pi, *vid),
                 Action::BasketDown(at) => {
                     if let Some(v) = self.persons[pi].basket {
@@ -2719,12 +2741,13 @@ impl App {
         self.ladders(dt);
         self.hold_equipment();
         self.look_inside();
+        self.drag_along();
         let mut boarded = Vec::new();
         for p in &mut self.persons {
             if p.in_vehicle.is_some() || p.carried_by.is_some() {
                 continue;
             }
-            if p.basket.is_some() || p.aloft.is_some() {
+            if p.basket.is_some() || p.aloft.is_some() || p.jump.is_some() {
                 // stands still up there
                 let at = p.transform;
                 p.update(dt, &world.map);
@@ -2737,6 +2760,7 @@ impl App {
                 }
             }
         }
+        self.jump_pads(dt);
         for (pid, vid) in boarded {
             let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) else {
                 if let Some(p) = self.persons.iter_mut().find(|p| p.id == pid) {
@@ -3364,7 +3388,7 @@ impl App {
         for p in self
             .persons
             .iter()
-            .filter(|p| p.in_vehicle.is_none() && !p.hidden && !p.unseen)
+            .filter(|p| p.in_vehicle.is_none() && !p.hidden && !p.unseen && !p.is_buried())
         {
             p.draw(&mut scene, self.selected_persons.contains(&p.id));
         }

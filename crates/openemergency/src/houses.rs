@@ -63,7 +63,7 @@ pub fn beside_door(h: &House, d: &HouseDoor, front: bool) -> Vec3 {
 const SCOUT: f32 = 4.0;
 
 impl App {
-    fn sound_at(&mut self, path: &str, at: Vec3) {
+    pub(super) fn sound_at(&mut self, path: &str, at: Vec3) {
         if let Some(vfs) = self.vfs.clone() {
             let id = self.next_sound;
             self.next_sound += 1;
@@ -277,17 +277,26 @@ impl App {
         })?;
         let id = self.new_civilian(door.front)?;
         let life = 500.0 + 300.0 * self.random();
+        // some are unharmed, wave at a window and can jump
+        let waves = !door.ground && h.jump.is_some() && self.random() < 0.5;
         let p = self.person_mut(id)?;
         p.stop();
         p.actions.clear();
         p.ambient = false;
         p.position = spot;
         p.house = Some((n, h.floor));
-        p.health.injure(life);
+        if waves {
+            p.busy_anim = Some("jumppad_wave");
+            p.position = door.back;
+        } else {
+            p.health.injure(life);
+        }
         p.score = score;
         p.place(&world.map);
         self.toast(if door.ground {
             "Somebody is still inside!"
+        } else if waves {
+            "Somebody at a window wants to jump: bring a jump pad!"
         } else {
             "Somebody is trapped upstairs: bring a ladder truck!"
         });
