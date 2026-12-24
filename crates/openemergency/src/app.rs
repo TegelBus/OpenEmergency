@@ -3112,19 +3112,32 @@ impl App {
                     .map_or("", |v| v.name.as_str()),
                 carrier.is_some()
             );
-            if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
-                v.commands.push("DUMMYHasStretcher".into());
-            }
-            for p in &mut self.persons {
-                if self.selected_persons.contains(&p.id) {
-                    p.commands.push("PCmdGetStretcher".into());
-                    p.commands.retain(|c| c != "Lift");
-                }
-            }
+            let button = |app: &mut App, name: &str| {
+                let all = app.available_commands();
+                all.iter().any(|c| c.0.eq_ignore_ascii_case(name))
+            };
+            println!(
+                "mod: button to get the stretcher: {}",
+                button(self, "PCmdGetStretcher")
+            );
             for (cmd, on) in [("PCmdGetStretcher", vid), ("Lift", patient)] {
                 let ok = self.run_command(cmd, Some(on as i64), target);
                 println!("mod: {cmd} -> {ok}");
                 step(self, 12.0);
+                let wheeled = self
+                    .persons
+                    .iter()
+                    .filter(|p| self.selected_persons.contains(&p.id))
+                    .any(|p| p.script.children.get("stryker_normal") == Some(&true));
+                if wheeled && std::env::var("OE_STOP").is_ok_and(|v| v == "empty") {
+                    self.test_look = self
+                        .persons
+                        .iter()
+                        .find(|p| self.selected_persons.contains(&p.id))
+                        .map(|p| p.position);
+                    self.test_stage = 0;
+                    return;
+                }
             }
             println!(
                 "mod: patient on the stretcher: {}",
