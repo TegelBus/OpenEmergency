@@ -64,6 +64,27 @@ impl Area {
     }
 }
 
+/// A place that tells the script when something gets there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    pub name: String,
+    /// What sets it off, see the constants below.
+    pub kind: u32,
+    /// With [`Trigger::NAMED`]: only things with this name.
+    pub only: String,
+    pub points: Vec<[f32; 3]>,
+    pub height: f32,
+}
+
+impl Trigger {
+    pub const OBJECTS: u32 = 1;
+    pub const VEHICLES: u32 = 2;
+    pub const PERSONS: u32 = 4;
+    pub const NAMED: u32 = 8;
+    pub const SQUAD_VEHICLES: u32 = 16;
+    pub const SQUAD_PERSONS: u32 = 32;
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapObject {
     /// Name given in the editor ("Unnamed" when none), used by scripts.
@@ -77,6 +98,33 @@ pub struct MapObject {
     pub commands: Option<Vec<String>>,
     /// `Flags` of this very object; the editor can change them.
     pub flags: Option<i32>,
+    /// Fire points (`ID` of the `FireChild`) that burn from the start.
+    pub burning: Vec<i32>,
+    /// For persons: how they are at the start.
+    pub person: Option<PersonStart>,
+}
+
+/// How the editor left a person.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PersonStart {
+    /// `PERSONSTATE_…`: 0 well, 1 injured, 3 dead.
+    pub state: u8,
+    /// 0 for the injured, 1000 for everybody else.
+    pub health: f32,
+    /// What is left of the life of an injured person, 0..1000.
+    pub life: f32,
+    /// `INJUREREASON_…`
+    pub reason: u8,
+}
+
+/// A place to look from, as the editor saves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapCamera {
+    pub eye: [f32; 3],
+    /// Degrees from the x axis in the direction one looks.
+    pub yaw: f32,
+    /// Degrees down from the horizon.
+    pub pitch: f32,
 }
 
 /// The command list stored after an object's transform: `u32 count`, then
@@ -116,7 +164,7 @@ fn commands_after(b: &[u8], pos: usize) -> Option<Vec<String>> {
 /// child ids, u32`, the name of the idle animation (`u32 len`, ASCII, 0), the
 /// commands (`u32 count`, strings like that one), `i32 -1, u32 0, u32 1`,
 /// again `u32 n` child ids, a byte, and then `u32 flags`.
-fn flags_after(b: &[u8], pos: usize) -> Option<i32> {
+fn flags_after(b: &[u8], pos: usize) -> Option<(i32, usize)> {
     let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
     let count = |o: usize, max: usize| u32_at(o).filter(|n| *n <= max);
     let mut o = pos + 8;
@@ -133,7 +181,36 @@ fn flags_after(b: &[u8], pos: usize) -> Option<i32> {
     }
     o += 4;
     o += 4 + 4 * count(o, 1000)? + 1;
-    Some(u32_at(o)? as u32 as i32)
+    Some((u32_at(o)? as u32 as i32, o + 4))
+}
+
+/// Behind the flags: `i32 -1, u8 1, u32 n`, n times a fire point (`u32 id,
+/// u8 burning, u8`), and for persons `16 bytes, u8 state, 3 bytes, f32
+/// health, f32 life, u8 reason`.
+fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<PersonStart>)> {
+    let i32_at = |o: usize| Some(i32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    if i32_at(o)? != -1 {
+        return None;
+    }
+    let n = i32_at(o + 5).filter(|n| (0..=64).contains(n))? as usize;
+    let list = o + 9;
+    let mut burning = Vec::new();
+    for k in 0..n {
+        if *b.get(list + 6 * k + 4)? == 1 {
+            burning.push(i32_at(list + 6 * k)?);
+        }
+    }
+    let q = list + 6 * n;
+    let start = person && b.len() > q + 40;
+    let start = start.then(|| PersonStart {
+        state: b[q + 16],
+        health: f32_at(b, q + 20),
+        life: f32_at(b, q + 24),
+        reason: b[q + 28],
+    });
+    let start = start
+        .filter(|p| p.state < 16 && [p.health, p.life].iter().all(|v| (0.0..=1e5).contains(v)));
+    Some((burning, start))
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +226,7 @@ pub struct Map {
     pub prototypes: Vec<String>,
     pub objects: Vec<MapObject>,
     pub areas: Vec<Area>,
+    pub triggers: Vec<Trigger>,
     /// Named routes (`traffic_car02`, `traffic_person01`, `train1`, …).
     pub paths: Vec<MapPath>,
     pub streets: Vec<Street>,
@@ -160,6 +238,12 @@ pub struct Map {
     pub decks: std::collections::HashMap<(i32, i32), f32>,
     /// The water areas, ready to look up heights in.
     pub waters: Vec<Water>,
+    /// Where the player looks at the start.
+    pub camera: Option<MapCamera>,
+    /// Named places to look at, for cut scenes.
+    pub cameras: Vec<(String, MapCamera)>,
+    /// What people say when asked: name of the group, and the texts.
+    pub talks: Vec<(String, Vec<String>)>,
 }
 
 /// The surface of a stretch of water.
@@ -379,6 +463,7 @@ impl Map {
             prototypes.push(r.wstr0()?);
         }
         let objects = find_objects(data, r.o);
+        let (camera, cameras, talks) = find_cameras(data, r.o);
         let areas = find_areas(data, r.o);
         let paths = find_lines(data, r.o, 0x105)
             .into_iter()
@@ -443,12 +528,16 @@ impl Map {
             prototypes,
             objects,
             areas,
+            triggers: find_triggers(data, r.o),
             paths,
             streets,
             spawners: find_spawners(data, r.o),
             sounds,
             decals: find_decals(data, r.o),
             decks: Default::default(),
+            camera,
+            cameras,
+            talks,
         })
     }
 
@@ -591,13 +680,20 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                 if f.iter().all(|v| v.is_finite() && v.abs() < 1.0e6) && is_rotation(&f[3..]) {
                     let label =
                         name_before(b, i - 4, last_end).unwrap_or_else(|| "Unnamed".to_string());
+                    let person = name.to_lowercase().contains("/persons/");
+                    let flags = flags_after(b, end + 4 + 48);
+                    let (burning, person) = flags
+                        .and_then(|f| start_after(b, f.1, person))
+                        .unwrap_or_default();
                     out.push(MapObject {
+                        burning,
+                        person,
                         name: label,
                         prototype: name,
                         position: [f[0], f[1], f[2]],
                         rotation: f[3..12].try_into().unwrap(),
                         commands: commands_after(b, end + 4 + 48),
-                        flags: flags_after(b, end + 4 + 48),
+                        flags: flags.map(|f| f.0),
                     });
                     i = end + 4 + 48;
                     last_end = i;
@@ -608,6 +704,80 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
         i += 1;
     }
     out
+}
+
+type Cameras = (
+    Option<MapCamera>,
+    Vec<(String, MapCamera)>,
+    Vec<(String, Vec<String>)>,
+);
+
+/// The cameras, behind all objects and areas: the start camera (eye, yaw,
+/// pitch, roll as f32), `u32 n`, n times a name (`u32 len`, ASCII, 0) and
+/// such a camera. Then `u32 n` groups of texts: name, `u32 m`, m UTF-16
+/// strings.
+fn find_cameras(b: &[u8], start: usize) -> Cameras {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
+    let camera = |o: usize| {
+        b.get(o..o + 24)?;
+        let v: [f32; 6] = std::array::from_fn(|k| f32_at(b, o + 4 * k));
+        let sane = v[..3].iter().all(|x| x.abs() < 40000.0)
+            && v[0] != v[3]
+            && v[3].abs() <= 360.0
+            && (5.0..=90.0).contains(&v[4])
+            && v[5].abs() < 0.5;
+        sane.then_some(MapCamera {
+            eye: [v[0], v[1], v[2]],
+            yaw: v[3],
+            pitch: v[4],
+        })
+    };
+    let name = |o: usize| {
+        let n = u32_at(o).filter(|n| (1..64).contains(n))?;
+        let s = b.get(o + 4..o + 4 + n)?;
+        let text = s.iter().all(|c| (32..127).contains(c)) && b.get(o + 4 + n) == Some(&0);
+        text.then(|| (String::from_utf8_lossy(s).into_owned(), o + 5 + n))
+    };
+    let list = |p: usize| {
+        let n = u32_at(p).filter(|n| (1..=99).contains(n))?;
+        name(p + 4)?;
+        let first = camera(p - 24)?;
+        let mut o = p + 4;
+        let mut all = Vec::new();
+        for _ in 0..n {
+            let (label, at) = name(o)?;
+            all.push((label, camera(at)?));
+            o = at + 24;
+        }
+        Some((first, all, o))
+    };
+    let from = start.max(24);
+    let Some((first, all, mut o)) = (from..b.len().saturating_sub(40)).find_map(list) else {
+        return Default::default();
+    };
+    let mut talks = Vec::new();
+    let mut group = |o: usize| {
+        let (label, at) = name(o)?;
+        let n = u32_at(at).filter(|n| *n < 200)?;
+        let mut o = at + 4;
+        let mut texts = Vec::new();
+        for _ in 0..n {
+            let (text, next) = wstr_at(b, o)?;
+            texts.push(text);
+            o = next;
+        }
+        talks.push((label, texts));
+        Some(o)
+    };
+    let groups = u32_at(o).filter(|n| *n < 100).unwrap_or(0);
+    o += 4;
+    for _ in 0..groups {
+        match group(o) {
+            Some(next) => o = next,
+            None => break,
+        }
+    }
+    (Some(first), all, talks)
 }
 
 /// A UTF-16 string at `at`: `u32 len`, characters, `u16 0`. Gives the text
@@ -867,6 +1037,47 @@ fn find_areas(b: &[u8], start: usize) -> Vec<Area> {
     out
 }
 
+/// Triggers: name and bounding box as with every virtual object, `u32
+/// 0x102, f32 height, u32 kind`, a UTF-16 name, and the polygon (`u32
+/// 0x102, u32 n`, n points).
+fn find_triggers(b: &[u8], start: usize) -> Vec<Trigger> {
+    const MARK: [u8; 4] = [2, 1, 0, 0];
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let read = |i: usize| {
+        let kind = u32_at(i + 8).filter(|k| *k < 64)?;
+        let height = f32_at(b, i + 4);
+        if !(1.0..1.0e5).contains(&height) {
+            return None;
+        }
+        let (only, o) = match u32_at(i + 12)? {
+            0 => (String::new(), i + 18),
+            _ => wstr_at(b, i + 12)?,
+        };
+        if b.get(o - 2..o + 4)? != [0, 0, 2, 1, 0, 0] {
+            return None;
+        }
+        let n = u32_at(o + 4).filter(|n| (3..20_000).contains(n))? as usize;
+        let p = o + 8;
+        b.get(p..p + 12 * n)?;
+        let points: Vec<[f32; 3]> = (0..n)
+            .map(|k| std::array::from_fn(|c| f32_at(b, p + 12 * k + 4 * c)))
+            .collect();
+        let sane = points.iter().flatten().all(|v| v.abs() < 1.0e6);
+        sane.then_some(Trigger {
+            // the name stands right in front of the box
+            name: name_before(b, i + 1, start)?,
+            kind,
+            only,
+            points,
+            height,
+        })
+    };
+    (start..b.len().saturating_sub(40))
+        .filter(|&i| b[i..i + 4] == MARK)
+        .filter_map(read)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1210,83 @@ mod tests {
     #[test]
     fn bad_magic() {
         assert!(matches!(Map::parse(b"NOPE"), Err(E4mError::BadMagic)));
+    }
+
+    #[test]
+    fn finds_triggers() {
+        let mut b = vec![9u8; 40];
+        wstr0(&mut b, "chokingarea");
+        let f = |b: &mut Vec<u8>, v: &[f32]| {
+            v.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        };
+        f(&mut b, &[0.0, 0.0, -800.0, 100.0, 100.0, -288.0]);
+        b.extend_from_slice(&0x102u32.to_le_bytes());
+        f(&mut b, &[512.0]);
+        b.extend_from_slice(&12u32.to_le_bytes());
+        wstr0(&mut b, "customer");
+        b.extend_from_slice(&0x102u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        f(
+            &mut b,
+            &[0.0, 0.0, -800.0, 100.0, 0.0, -800.0, 0.0, 100.0, -800.0],
+        );
+        b.extend_from_slice(&[1; 40]);
+        let t = find_triggers(&b, 0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            (t[0].name.as_str(), t[0].kind, t[0].only.as_str()),
+            ("chokingarea", Trigger::PERSONS | Trigger::NAMED, "customer")
+        );
+        assert_eq!(t[0].points[1], [100.0, 0.0, -800.0]);
+    }
+
+    #[test]
+    fn finds_cameras_and_talks() {
+        let mut b = vec![9u8; 31];
+        let cam = |b: &mut Vec<u8>, x: f32| {
+            for v in [x, 200.0, 600.0, 72.3, 47.0, 0.0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        };
+        cam(&mut b, 1.0);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        text(&mut b, "Cutscene1");
+        cam(&mut b, 2.0);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        text(&mut b, "Civil");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        wstr0(&mut b, "M02_CIVIL01");
+        wstr0(&mut b, "M02_CIVIL02");
+        let (first, all, talks) = find_cameras(&b, 0);
+        assert_eq!(first.unwrap().eye[0], 1.0);
+        assert_eq!((all[0].0.as_str(), all[0].1.eye[0]), ("Cutscene1", 2.0));
+        assert_eq!(talks[0].1, ["M02_CIVIL01", "M02_CIVIL02"]);
+    }
+
+    #[test]
+    fn reads_how_things_start() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.push(1);
+        b.extend_from_slice(&2u32.to_le_bytes());
+        for (id, on) in [(3941i32, 1u8), (12, 0)] {
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&[on, on]);
+        }
+        b.extend_from_slice(&[0; 16]);
+        b.extend_from_slice(&[1, 0, 0, 0]);
+        b.extend_from_slice(&0f32.to_le_bytes());
+        b.extend_from_slice(&800f32.to_le_bytes());
+        b.extend_from_slice(&[3; 20]);
+        let (burning, person) = start_after(&b, 0, true).unwrap();
+        assert_eq!(burning, [3941]);
+        let p = person.unwrap();
+        assert_eq!((p.state, p.life, p.reason), (1, 800.0, 3));
     }
 
     #[test]

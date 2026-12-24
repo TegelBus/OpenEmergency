@@ -454,6 +454,30 @@ fn cmd_map(path: &Path) -> Result<()> {
     }
     let named_areas = map.areas.iter().filter(|a| !a.name.is_empty()).count();
     println!("  named areas:    {named_areas}");
+    let burning = map.objects.iter().filter(|o| !o.burning.is_empty()).count();
+    let state = |s| {
+        let people = map.objects.iter().filter_map(|o| o.person);
+        people.filter(|p| p.state == s).count()
+    };
+    println!(
+        "  at the start:   {burning} on fire, {} injured, {} dead",
+        state(1),
+        state(3)
+    );
+    let cameras: Vec<&str> = map.cameras.iter().map(|c| c.0.as_str()).collect();
+    println!("  cameras:        {}", cameras.join(", "));
+    let triggers: Vec<String> = map
+        .triggers
+        .iter()
+        .map(|t| format!("{} {}", t.name, t.kind))
+        .collect();
+    println!("  triggers:       {}", triggers.join(", "));
+    let talks: Vec<String> = map
+        .talks
+        .iter()
+        .map(|t| format!("{} {}", t.0, t.1.len()))
+        .collect();
+    println!("  talks:          {}", talks.join(", "));
     Ok(())
 }
 
