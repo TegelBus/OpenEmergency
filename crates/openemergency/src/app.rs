@@ -2973,7 +2973,12 @@ impl App {
                 app.simulate(1.0 / 30.0);
             }
         };
-        let Some(v) = self.vehicles.iter().find(|v| v.transports > 0) else {
+        let Some(v) = self
+            .vehicles
+            .iter()
+            .rev()
+            .find(|v| v.transports > 0 && v.selectable && !v.flies)
+        else {
             println!("no ambulance here (use --spawn)");
             return;
         };
@@ -3041,6 +3046,15 @@ impl App {
                 "mod: patient on the stretcher: {}",
                 self.persons.iter().any(|p| p.id == patient && p.hidden)
             );
+            if std::env::var("OE_STOP").is_ok_and(|v| v == "stretcher") {
+                self.test_look = self
+                    .persons
+                    .iter()
+                    .find(|p| self.selected_persons.contains(&p.id))
+                    .map(|p| p.position);
+                self.test_stage = 0;
+                return;
+            }
         }
         let ok = self.default_command(vid as i64, target);
         println!("stretcher team into the ambulance -> {ok}");

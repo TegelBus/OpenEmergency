@@ -102,6 +102,8 @@ pub struct Vehicle {
     pub energy: f32,
     /// Driving around this parked vehicle, for so many more seconds.
     pub passing: Option<(u32, f32)>,
+    /// Seconds left in which parked vehicles are no obstacle.
+    pub squeeze: f32,
     pub actions: crate::actions::ActionList,
     /// Commands from the prototype, changed by scripts.
     pub commands: Vec<String>,
@@ -118,6 +120,15 @@ pub struct Vehicle {
 fn wrap_angle(a: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
+}
+
+/// Is `to` (seen from the vehicle) inside the tightest circle it can drive?
+/// Then steering towards it only leads around it, for ever.
+fn inside_turn(to: Vec2, heading: f32, wheelbase: f32) -> bool {
+    let radius = wheelbase / MAX_STEER.tan();
+    let left = Vec2::from_angle(heading).perp();
+    let side = if to.dot(left) < 0.0 { -left } else { left };
+    to.distance(side * radius) < radius * 0.95
 }
 
 impl Vehicle {
@@ -190,6 +201,7 @@ impl Vehicle {
             ladder,
             energy: MAX_ENERGY,
             passing: None,
+            squeeze: 0.0,
             actions: Default::default(),
             commands: Vec::new(),
             light_on: false,
@@ -260,7 +272,7 @@ impl Vehicle {
             } else {
                 (self.speed * 0.45).max(90.0)
             };
-            if dist < reach {
+            if dist < reach || inside_turn(to, self.heading, self.wheelbase) {
                 self.next += 1;
                 continue;
             }
@@ -470,6 +482,7 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
                 // crews on a call find their way through the traffic
                 .filter(|b| b.id != a.id && (a.ambient || !b.ambient))
                 .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
+                .filter(|b| a.squeeze <= 0.0 || b.is_moving())
                 .filter_map(|b| {
                     let gap = ahead(a, b)?;
                     // two vehicles waiting for each other: the older one goes
@@ -495,6 +508,7 @@ pub fn overtake(vehicles: &mut [Vehicle], nav: &NavGrid, dt: f32) {
         if let Some((id, left)) = vehicles[i].passing {
             vehicles[i].passing = (left > dt).then_some((id, left - dt));
         }
+        vehicles[i].squeeze = (vehicles[i].squeeze - dt).max(0.0);
         if held_for < if vehicles[i].ambient { 6.0 } else { 2.0 } {
             continue;
         }
@@ -537,6 +551,15 @@ pub fn overtake(vehicles: &mut [Vehicle], nav: &NavGrid, dt: f32) {
         let past = b.position.dot(fwd) + reach;
         let other = b.id;
         let v = &mut vehicles[i];
+        if way.is_none() && !v.ambient {
+            // boxed in, as in a full station: a unit on a call does not wait
+            // there for ever but squeezes past
+            if held_for > 4.0 {
+                v.squeeze = 4.0;
+                v.held = 0.0;
+            }
+            continue;
+        }
         v.held = 0.0;
         if let Some((p, q)) = way {
             // skip the corners beside the obstacle
@@ -664,6 +687,17 @@ pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn points_beside_the_car_cannot_be_reached() {
+        let r = 300.0 / MAX_STEER.tan();
+        assert!(inside_turn(Vec2::new(0.0, r), 0.0, 300.0));
+        assert!(inside_turn(Vec2::new(0.0, -r), 0.0, 300.0));
+        // ahead, or far enough to the side to turn to
+        assert!(!inside_turn(Vec2::new(400.0, 0.0), 0.0, 300.0));
+        assert!(!inside_turn(Vec2::new(0.0, 2.5 * r), 0.0, 300.0));
+        assert!(!inside_turn(Vec2::new(-400.0, 0.0), 0.0, 300.0));
+    }
 
     #[test]
     fn angles_wrap() {

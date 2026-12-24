@@ -369,16 +369,49 @@ impl App {
                 t.is_some_and(|p| p.carried_by.is_some()),
                 p.map_or(0.0, |p| p.transform.w_axis.z),
             );
+            if let Some(v) = v {
+                println!(
+                    "  truck {} at {:.0}, {} waypoints to go, {:.0} cm from the window",
+                    v.actions.current_name(),
+                    v.position,
+                    v.path.len() - v.next,
+                    house
+                        .entrance
+                        .map_or(0.0, |e| e.door.truncate().distance(v.position))
+                );
+            }
         };
         self.selected_persons.clear();
         self.selected = Some(vid);
         let ok = self.default_command(id as i64, house.footprint.center.extend(0.0));
-        run(self, 40);
+        // it may have to come from far
+        for _ in 0..30 {
+            if self
+                .vehicles
+                .iter()
+                .any(|v| v.id == vid && v.install_target == n)
+            {
+                break;
+            }
+            run(self, 5);
+        }
+        run(self, 5);
         state(self, &format!("ladder truck to the house -> {ok}"));
         self.selected = None;
         self.selected_persons = vec![me];
         let ok = self.default_command(vid as i64, Vec3::ZERO);
-        run(self, 45);
+        for _ in 0..24 {
+            if self
+                .persons
+                .iter()
+                .any(|p| p.id == me && p.basket.is_some())
+            {
+                break;
+            }
+            run(self, 5);
+        }
+        // and the ladder goes up
+        run(self, 25);
         state(self, &format!("into the basket -> {ok}"));
         if std::env::var("OE_STOP").is_ok_and(|v| v == "basket") {
             self.test_look = Some(back);
