@@ -692,6 +692,11 @@ impl App {
                 )
             };
             let ctx = ui.ctx().clone();
+            let shown: Vec<&crate::units::Vehicle> = self
+                .vehicles
+                .iter()
+                .filter(|v| v.selectable && !v.leaving && !self.waits_outside(v))
+                .collect();
             let mut dot = |path: &str, p: Pos2, px: f32| {
                 if let Some((t, _)) = self.hud.textures.get(&ctx, vfs, path) {
                     painter.image(
@@ -711,7 +716,7 @@ impl App {
             const V: [&str; 4] = ["fir_v", "pol_v", "amb_v", "tec_v"];
             const P: [&str; 4] = ["fir_p", "pol_p", "amb_p", "tec_p"];
             if !hide[3] {
-                for v in self.vehicles.iter().filter(|v| v.selectable && !v.leaving) {
+                for v in &shown {
                     let k = dept_of(&v.asset.prototype);
                     dot(
                         &format!("UI/Game/radar/e3gui_radar_map_{}_nos3tc.tga", V[k]),

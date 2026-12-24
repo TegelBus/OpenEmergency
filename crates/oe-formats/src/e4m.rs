@@ -653,6 +653,12 @@ impl Map {
         ]
     }
 
+    /// Not behind the outer border, where mods park what waits for a call.
+    pub fn in_sight(&self, x: f32, y: f32) -> bool {
+        let b = self.bounds();
+        (b[0]..=b[3]).contains(&x) && (b[1]..=b[4]).contains(&y)
+    }
+
     /// The outer border's bounding box (min xyz, max xyz).
     pub fn bounds(&self) -> [f32; 6] {
         self.borders.first().map_or(

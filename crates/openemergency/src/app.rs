@@ -1821,7 +1821,7 @@ impl App {
         let vehicles: Vec<u32> = self
             .vehicles
             .iter()
-            .filter(|v| !v.leaving)
+            .filter(|v| !v.leaving && !self.waits_outside(v))
             .filter(|v| on_screen(v.center()).is_some_and(|s| area.contains(s)))
             .map(|v| v.id)
             .collect();
@@ -1844,11 +1844,17 @@ impl App {
         }
     }
 
+    /// Parked behind the border of the map until it is called.
+    fn waits_outside(&self, v: &Vehicle) -> bool {
+        let map = self.world.as_ref().map(|w| &w.map);
+        !v.is_moving() && map.is_some_and(|m| !m.in_sight(v.position.x, v.position.y))
+    }
+
     /// The person or vehicle under the pointer, nearest first.
     fn pick_actor(&self, origin: Vec3, dir: Vec3) -> Option<u32> {
         let vehicle = units::pick_vehicle(&self.vehicles, origin, dir).and_then(|id| {
             let v = self.vehicles.iter().find(|v| v.id == id)?;
-            Some(((v.center() - origin).dot(dir), id))
+            (!self.waits_outside(v)).then(|| ((v.center() - origin).dot(dir), id))
         });
         let person = persons::pick_person(&self.persons, origin, dir);
         let unit = match (person, vehicle) {
@@ -3565,7 +3571,10 @@ impl App {
                 });
             }
         }
-        for v in self.vehicles.iter().filter(|v| !v.hidden) {
+        for v in self.vehicles.iter() {
+            if v.hidden || self.waits_outside(v) {
+                continue;
+            }
             v.draw(&mut scene, self.sim_time, Some(v.id) == self.selected);
         }
         for p in self
@@ -4556,16 +4565,7 @@ impl App {
         cam.distance = cam
             .distance
             .clamp(RtsCamera::MIN_DISTANCE, RtsCamera::MAX_DISTANCE);
-        if let Some(b) = world
-            .map
-            .borders
-            .get(1)
-            .or(world.map.borders.first())
-            .map(|b| b.bounds)
-        {
-            cam.target.x = cam.target.x.clamp(b[0], b[3]);
-            cam.target.y = cam.target.y.clamp(b[1], b[4]);
-        }
+        cam.stay_within(world.map.bounds(), rect.width() / rect.height().max(1.0));
         let ground = world.map.height_at(cam.target.x, cam.target.y);
         cam.target.z += (ground - cam.target.z) * (dt * 8.0).min(1.0);
     }
@@ -4620,7 +4620,7 @@ impl App {
         ));
         painter.circle_filled(c, 3.5, ACCENT);
         // own units, and every fire (blinking)
-        for v in &self.vehicles {
+        for v in self.vehicles.iter().filter(|v| !self.waits_outside(v)) {
             painter.circle_filled(
                 to_map(v.position.x, v.position.y),
                 2.5,

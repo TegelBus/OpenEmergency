@@ -50,6 +50,39 @@ impl RtsCamera {
         (forward, right)
     }
 
+    /// Like the original: whatever is in view stays within `b` (min xyz,
+    /// max xyz), so nobody sees the edge of the map or what waits behind it.
+    pub fn stay_within(&mut self, b: [f32; 6], aspect: f32) {
+        loop {
+            let (mut lo, mut hi) = (Vec3::ZERO, Vec3::ZERO);
+            // the bottom of the screen is covered by the panels
+            for (x, y) in [(-1.0, 1.0), (1.0, 1.0), (-1.0, -0.5), (1.0, -0.5)] {
+                let (from, dir) = self.ray(x, y, aspect);
+                let t = (self.target.z - from.z) / dir.z.min(-0.001);
+                let off = from + dir * t - self.target;
+                // looking far ahead does not count in full
+                let off = off.clamp_length_max(self.distance * 1.2);
+                lo = lo.min(off);
+                hi = hi.max(off);
+            }
+            let fits = hi.x - lo.x <= b[3] - b[0] && hi.y - lo.y <= b[4] - b[1];
+            if !fits && self.distance > Self::MIN_DISTANCE {
+                self.distance = (self.distance * 0.97).max(Self::MIN_DISTANCE);
+                continue;
+            }
+            let keep = |v: f32, from: f32, to: f32| {
+                if from <= to {
+                    v.clamp(from, to)
+                } else {
+                    (from + to) * 0.5
+                }
+            };
+            self.target.x = keep(self.target.x, b[0] - lo.x, b[3] - hi.x);
+            self.target.y = keep(self.target.y, b[1] - lo.y, b[4] - hi.y);
+            return;
+        }
+    }
+
     /// World-space ray through a point of the screen given in normalized
     /// device coordinates (-1..1, y up).
     pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
@@ -1744,5 +1777,39 @@ impl WorldRenderer {
             }
             gl.delete_program(self.program);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_view_stops_at_the_border() {
+        let b = [-15000.0, -15000.0, 0.0, 15000.0, 15000.0, 0.0];
+        for (distance, yaw, pitch) in [(5000.0, 0.7, 0.9), (14000.0, 2.0, 0.35), (3000.0, 4.0, 1.5)]
+        {
+            let mut c = RtsCamera {
+                target: Vec3::new(20000.0, -20000.0, 0.0),
+                yaw,
+                pitch,
+                distance,
+            };
+            c.stay_within(b, 1.6);
+            for x in [-1.0, 1.0] {
+                let (from, dir) = c.ray(x, -0.5, 1.6);
+                let p = from - dir * (from.z / dir.z);
+                assert!(p.x.abs() < 15001.0 && p.y.abs() < 15001.0, "{p}");
+            }
+        }
+        // in the middle nothing changes
+        let mut c = RtsCamera {
+            target: Vec3::ZERO,
+            yaw: 1.0,
+            pitch: 0.9,
+            distance: 4000.0,
+        };
+        c.stay_within(b, 1.6);
+        assert_eq!((c.target, c.distance), (Vec3::ZERO, 4000.0));
     }
 }
