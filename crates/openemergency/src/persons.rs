@@ -72,6 +72,8 @@ pub struct Person {
     pub hidden: bool,
     /// Standing in the basket of this ladder.
     pub basket: Option<u32>,
+    /// Hanging on a rope, with the feet at this height.
+    pub aloft: Option<f32>,
     /// Wants to get out of it, and go there.
     pub basket_exit: Option<Vec2>,
     /// What it holds: equipment number and model.
@@ -228,6 +230,7 @@ impl Person {
             patient: false,
             hidden: false,
             basket: None,
+            aloft: None,
             basket_exit: None,
             in_hand: (0, None),
             aiming: false,
@@ -393,6 +396,10 @@ impl Person {
         self.health.injured || self.health.dead()
     }
 
+    pub fn is_engineer(&self) -> bool {
+        self.asset.prototype.to_lowercase().contains("/engineer")
+    }
+
     pub fn is_paramedic_team(&self) -> bool {
         self.asset.prototype.to_lowercase().contains("paramedic") && self.asset.bones.len() > 30
     }
@@ -467,6 +474,8 @@ impl Person {
             .map(|(t, long)| (t + dt, long))
             .filter(|(t, long)| t < long && self.in_water);
         let anim: &'static str = match (moving, self.running, equipped) {
+            _ if self.aloft.is_some() && self.is_down() => "victim_roping",
+            _ if self.aloft.is_some() => "engineer_roping",
             _ if self.drowning && self.in_water && !self.health.dead() => {
                 ["drown1", "drown2", "drown3"][self.id as usize % 3]
             }

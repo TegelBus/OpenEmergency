@@ -48,15 +48,10 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-fn attr_in(block: &str, tag: &str, attr: &str) -> Option<String> {
-    let start = block.find(&format!("<{tag} "))?;
-    let rest = &block[start..];
-    let end = rest.find('>')?;
-    let tag_text = &rest[..end];
-    let key = format!("{attr}=\"");
-    let a = tag_text.find(&key)? + key.len();
-    let b = tag_text[a..].find('"')? + a;
-    Some(tag_text[a..b].to_string())
+fn attr_in(text: &str, tag: &str, attr: &str) -> Option<String> {
+    let tags = crate::emitter::xml_tags(text);
+    let found = tags.iter().find(|t| t.name.eq_ignore_ascii_case(tag))?;
+    found.attrs.get(&attr.to_ascii_lowercase()).cloned()
 }
 
 fn section(text: &str, name: &str) -> Option<UnitParams> {
@@ -141,7 +136,7 @@ mod tests {
             <prototype name="mod:Prototypes/Vehicles/Ambulance/rtw.e4p" />
             <!-- <prototype name="old.e4p" /> -->
             <personnel>
-                <unit id="DOCTOR"><defaultcount value="1" /></unit>
+                <unit id="DOCTOR"><defaultcount value   =   "1" /></unit>
                 <unit id="PARAMEDICS">
                     <defaultcount value="2" />
                 </unit>

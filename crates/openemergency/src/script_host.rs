@@ -1793,6 +1793,11 @@ impl Host for ScriptWorld<'_> {
                     None => Value::Void,
                 });
             }
+            "PushActionLetDownEngineer" => return Ok(self.push(id, args, Action::LetDownEngineer)),
+            "PushActionLiftWithRope" | "PushActionEvacuatePerson" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::LiftWithRope(t)));
+            }
             "PushActionScoutArea" => return Ok(self.push(id, args, Action::ScoutArea)),
             "PushActionUse" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id());
@@ -2410,6 +2415,18 @@ impl ScriptWorld<'_> {
             "GetVehicleType" => Value::Int(self.vehicles[i].asset.task_type as i64),
             "GetNumPassengers" => Value::Int(self.passengers(vid).len() as i64),
             "GetPassengers" => Value::list("PersonList", self.passengers(vid)),
+            "HasEngineerOnBoard" => {
+                let mut all = self.persons.iter();
+                Value::Bool(all.any(|p| p.rides_in(vid) && p.is_engineer()))
+            }
+            "HasTransportOnStretcher" => {
+                let mut all = self.persons.iter();
+                Value::Bool(all.any(|p| p.patient && p.in_vehicle == Some(vid) && p.health.injured))
+            }
+            "IsValidEngineerDropPosition" => {
+                let at = args.get(1).and_then(vec2).unwrap_or_default();
+                Value::Bool(self.world.nav_person.is_free(at))
+            }
             "GetFreeTransports" => {
                 let used = self.transported(vid).len();
                 Value::Int(self.vehicles[i].transports.saturating_sub(used) as i64)

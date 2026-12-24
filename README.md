@@ -73,6 +73,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Bridges over water | ✅ |
 | Boats: fire boat, motor boat on its transporter, landing stages | ✅ |
 | Locked doors, axe and chainsaw, scouting houses | ✅ |
+| Helicopter rope: let the engineer down, bring people up | ✅ |
 | Crane (lift and put down wrecks and containers), bulldozer on its truck (flatten, carry) | ✅ |
 | Divers, drowning people | ✅ |
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |

@@ -86,6 +86,8 @@ struct SavedVehicle {
     #[serde(default)]
     crane: Option<[f32; 4]>,
     #[serde(default)]
+    rope: Option<rope::Rope>,
+    #[serde(default)]
     bucket_down: bool,
     #[serde(default)]
     boat_gone: bool,
@@ -240,6 +242,7 @@ impl App {
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
             loaded_on: v.loaded_on,
             hangs: v.hangs,
+            rope: v.rope.clone(),
             crane: v
                 .crane
                 .as_ref()
@@ -474,6 +477,7 @@ impl App {
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
             v.hangs = s.hangs;
+            v.rope = s.rope;
             if let (Some(c), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
                 c.now = crane::Pose {
                     yaw,

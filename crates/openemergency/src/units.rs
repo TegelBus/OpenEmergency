@@ -112,6 +112,9 @@ pub struct Vehicle {
     pub cannon: bool,
     /// Animation of its parts (rotor, support legs) and the time into it, ms.
     pub part_anim: Option<(String, f32)>,
+    /// The same for a helicopter's door and winch.
+    pub hatch: Option<(bool, f32)>,
+    pub rope: Option<crate::app::rope::Rope>,
     pub ladder: Option<crate::ladder::Ladder>,
     pub crane: Option<crate::app::crane::Crane>,
     pub bucket: Option<Bucket>,
@@ -237,6 +240,8 @@ impl Vehicle {
             install_target: None,
             cannon: false,
             part_anim: None,
+            hatch: None,
+            rope: None,
             ladder,
             crane,
             bucket,
@@ -414,6 +419,11 @@ impl Vehicle {
 
     /// Turn the rotor, put the support legs out or in.
     pub fn animate(&mut self, dt: f32) {
+        match (&mut self.hatch, self.rope.is_some()) {
+            (Some((open, t)), want) if *open == want => *t += dt * 1000.0,
+            (None, false) => {}
+            (h, want) => *h = Some((want, 0.0)),
+        }
         let playing = self.part_anim.as_ref().map_or("", |a| a.0.as_str());
         let legs = |way: &str| {
             let mut all = self.asset.parts.iter().flat_map(|p| &p.model.animations);
@@ -482,6 +492,16 @@ impl Vehicle {
                 let again = matches!(name.as_str(), "fly" | "bulldoze");
                 part.model.posed(name, *t, again)
             });
+            let posed = posed.or_else(|| {
+                let (open, t) = self.hatch?;
+                let names = if open {
+                    ["open", "out"]
+                } else {
+                    ["close", "in"]
+                };
+                let mut all = names.iter();
+                all.find_map(|n| part.model.posed(n, t, false))
+            });
             match posed {
                 Some(surfaces) => scene.skinned.push(SkinnedModel {
                     model: part.model.clone(),
@@ -499,6 +519,13 @@ impl Vehicle {
             scene.ribbons.push(crate::world_renderer::Ribbon {
                 points: points.to_vec(),
                 width: 3.0,
+                color: [0.08, 0.08, 0.08],
+            });
+        }
+        if let Some(points) = crate::app::rope::line(self) {
+            scene.ribbons.push(crate::world_renderer::Ribbon {
+                points: points.to_vec(),
+                width: 2.5,
                 color: [0.08, 0.08, 0.08],
             });
         }
@@ -544,7 +571,8 @@ impl Vehicle {
             }
         }
         if selected {
-            let c = self.transform.transform_point3(Vec3::ZERO);
+            // below a helicopter, not around it
+            let c = self.transform.transform_point3(Vec3::ZERO) - Vec3::Z * self.altitude;
             scene.rings.push(Ring {
                 center: c,
                 radius: self.asset.size.x * 0.58,

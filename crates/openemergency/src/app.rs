@@ -30,6 +30,8 @@ mod dozer;
 pub mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "rope.rs"]
+pub mod rope;
 #[path = "save.rs"]
 mod save;
 #[path = "street.rs"]
@@ -1974,6 +1976,7 @@ impl App {
                 Some(Action::ReturnToBase) => false,
                 Some(Action::FlyTo(..)) => v.flight.is_none(),
                 Some(Action::HeliFollow(_)) => v.follow.is_none(),
+                Some(Action::LetDownEngineer | Action::LiftWithRope(_)) => v.rope.is_none(),
                 Some(Action::Install(_) | Action::InstallAt(_)) => {
                     let busy = v
                         .crane
@@ -2032,6 +2035,8 @@ impl App {
                         v.drive_to(world.nav_for(v.asset.mover), *p);
                     }
                 }
+                Action::LetDownEngineer => self.rope_down(vi, None),
+                Action::LiftWithRope(t) => self.rope_down(vi, Some(*t)),
                 Action::HeliFollow(t) => v.follow = v.flies.then_some(*t),
                 Action::Install(on) => {
                     v.installed = *on;
@@ -2237,6 +2242,13 @@ impl App {
                             if v.is_moving() {
                                 v.stop();
                                 v.leaving = false;
+                            }
+                            if v.flies && v.altitude > 5.0 {
+                                if v.flight.is_none_or(|f| !f.1) {
+                                    v.flight = Some((v.position, true));
+                                }
+                                self.persons[pi].actions.queue.push_front(next);
+                                continue;
                             }
                             if v.speed > 1.0 {
                                 self.persons[pi].actions.queue.push_front(next);
@@ -2691,6 +2703,7 @@ impl App {
             v.update(dt, &world.map, gap);
         }
         self.fly(dt);
+        self.ropes(dt);
         self.vehicles.iter_mut().for_each(|v| v.animate(dt));
         self.crane_step(dt);
         self.carry_loads();
@@ -2711,7 +2724,7 @@ impl App {
             if p.in_vehicle.is_some() || p.carried_by.is_some() {
                 continue;
             }
-            if p.basket.is_some() {
+            if p.basket.is_some() || p.aloft.is_some() {
                 // stands still up there
                 let at = p.transform;
                 p.update(dt, &world.map);

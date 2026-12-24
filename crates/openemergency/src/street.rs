@@ -1138,6 +1138,7 @@ impl App {
             "crane" => self.test_crane(vid),
             "dozer" => self.test_dozer(vid),
             "house" => self.test_house(&crew),
+            "rope" => self.test_rope(vid),
             "doors" => self.test_doors(&crew),
             "window" => self.test_window(vid, &crew),
             "diver" => self.test_water(false, vid, &crew),

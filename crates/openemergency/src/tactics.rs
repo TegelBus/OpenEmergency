@@ -36,6 +36,11 @@ impl App {
             if !self.vehicles[i].flies {
                 continue;
             }
+            // somebody hangs on the rope: keep still
+            if self.vehicles[i].rope.is_some() {
+                self.vehicles[i].speed = 0.0;
+                continue;
+            }
             // following somebody
             if let Some(t) = self.vehicles[i].follow {
                 let at = self

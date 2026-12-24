@@ -71,6 +71,10 @@ pub enum Action {
     HaltVehicles(f32),
     FlyTo(Vec2, bool),
     HeliFollow(u32),
+    /// Helicopter: the engineer goes down the rope, and stays there or
+    /// fetches somebody.
+    LetDownEngineer,
+    LiftWithRope(u32),
     /// Tow truck and crane.
     LoadUp(u32),
     Unload(Option<Vec2>),
@@ -204,6 +208,8 @@ impl ActionList {
             Some(Action::PlaceBarrier(_)) => "EActionUseEquipment",
             Some(Action::PickUp(_)) => "EActionPickUp",
             Some(Action::ScoutHouse(_)) => "EActionScoutHouse",
+            Some(Action::LetDownEngineer) => "EActionLetDownEngineer",
+            Some(Action::LiftWithRope(_)) => "EActionLiftWithRope",
             Some(Action::ScoutArea) => "EActionScoutArea",
             Some(Action::Use(_)) => "EActionUse",
             Some(Action::Repair(_)) => "EActionRepair",
