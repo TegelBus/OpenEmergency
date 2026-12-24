@@ -120,7 +120,10 @@ See [docs/formats.md](docs/formats.md) for everything we know about the file for
 
 ## Download
 
-Every push to `main` builds `OpenEmergency.exe` for Windows. Open the
+Test versions for Windows, Mac and Linux are on the
+[Releases page](https://github.com/TegelBus/OpenEmergency/releases).
+
+For the very newest version: every push to `main` builds `OpenEmergency.exe` for Windows. Open the
 [Actions tab](https://github.com/TegelBus/OpenEmergency/actions/workflows/build.yml),
 click the newest green run and download **OpenEmergency-windows**. Unzip it
 anywhere and run `OpenEmergency.exe`; it finds a Steam or GOG install by
