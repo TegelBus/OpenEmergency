@@ -16,7 +16,7 @@ use crate::world_renderer::{DynamicModel, FrameScene};
 
 /// `Flags` bits of object prototypes, found by comparing the prototypes that
 /// have them (bushes and trees can be cut, wrecks can be lifted, …).
-pub const FLAG_BITS: [(&str, u32); 8] = [
+const FLAG_BITS: [(&str, u32); 8] = [
     ("OF_USABLE", 2),
     ("OF_BULLDOZABLE", 3),
     ("OF_TRANSPORTABLE", 4),
@@ -73,6 +73,24 @@ impl Thing {
     pub fn radius(&self) -> f32 {
         let b = self.bounds;
         Vec2::new(b[3] - b[0], b[4] - b[1]).length() * 0.5
+    }
+
+    /// Next to it on the side of `me`, `gap` away from its box.
+    pub fn beside(&self, me: Vec2, gap: f32) -> Vec2 {
+        let m = self.transform.inverse();
+        let p = m.transform_point3(me.extend(self.transform.w_axis.z));
+        let b = self.bounds;
+        // trees are wide at the top only
+        let k = if self.prototype.to_lowercase().contains("trees/") {
+            0.1
+        } else {
+            1.0
+        };
+        let c = p.truncate().clamp(
+            Vec2::new(b[0], b[1]) * k - gap,
+            Vec2::new(b[3], b[4]) * k + gap,
+        );
+        self.transform.transform_point3(c.extend(0.0)).truncate()
     }
 
     pub fn has(&self, flag: &str) -> bool {
@@ -250,6 +268,11 @@ impl Things {
         if !t.blocks.is_empty() {
             self.changes.push((t.blocks.clone(), true));
         }
+    }
+
+    /// Don't draw these models of the map any more.
+    pub fn hide(&mut self, instances: &[usize]) {
+        Arc::make_mut(&mut self.hidden).extend(instances.iter().copied());
     }
 
     pub fn remove(&mut self, id: i64) {

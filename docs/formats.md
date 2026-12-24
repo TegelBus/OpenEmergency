@@ -339,12 +339,6 @@ one, side doors stand wide open.
 
 Ordinary XML.
 
-## Vehicle `Flags` 🟡
-Bits of a vehicle prototype's `Flags` match the scripts' `OF_…` constants. By
-comparing vehicles: 16 extinguisher, 23 hose. 17-20 are fire axe, shears,
-chainsaw and jump pad and 21-22 road block and flash grenade, but their order
-is an assumption.
-
 ## Vertex animation in `.v3o` (`M` and `A`)
 
 `M, fly12, 67` starts frame 12 of animation `fly`, 67 ms long. The `A, vertex,
@@ -391,23 +385,33 @@ a water cannon.
 - Some things that are no persons have bones too (the fire boat, for its radar).
   Their `.vmo` has no `BindPose`; the first animation starts at rest.
 
-## Object `Flags` 🟡
+## Object `Flags` ✅
 
-Bits of the `Flags` attribute of an object prototype, found by comparing the
-prototypes that carry them:
+Bits of `Flags` in object, vehicle and house prototypes; the script constants
+`OF_…` have the same values (all of them: `crates/openemergency/src/constants.rs`).
 
-| Bit | Script flag | Seen on |
-|---|---|---|
-| 2 | `OF_USABLE` | switches, levers |
-| 3 | `OF_BULLDOZABLE` | bushes, hedges, tents |
-| 4 | `OF_TRANSPORTABLE` | cars, wrecks, containers |
-| 5 | `OF_PULLABLE` | small things |
-| 7, 8 | burnable, explosive | |
-| 9 | `OF_CUTABLE` | trees, hedges, bushes |
-| 11 | `OF_RECOVERABLE` | vehicles, debris, wrecks, containers |
-| 12 | `OF_FLOTSAM` | |
-| 14 | walkable | landing stages |
-| 15 | `OF_CARRYABLE_BY_BULLDOZER` | barrels, rubble heaps |
+| Bit | Flag | Bit | Flag |
+|---|---|---|---|
+| 0 | person enclosed | 11 | recoverable |
+| 1 | locked | 12 | flotsam |
+| 2 | usable | 13 | hidden |
+| 3 | bulldozable | 15 | carryable by bulldozer |
+| 4 | transportable | 16 | has fire extinguisher |
+| 5 | pullable | 17 | has shears |
+| 6 | accessible | 18 | has chainsaw |
+| 7 | coolable | 19 | has hose |
+| 8 | shootable | 20 | has jump pad |
+| 9 | cutable | 21 | has road block |
+| 10 | usable with megaphone | 22, 23 | has flash grenade, fire axe |
+
+A map keeps the flags of every object of its own, so that the editor can lock
+one villa. They follow the transform: `u32, f32, u32 n, n × u32 child ids,
+u32`, the idle animation (`u32 len`, ASCII, `0`), the commands (`u32 count`,
+strings like that), `i32 -1, u32 0, u32 1, u32 n, n × u32 child ids, u8`,
+`u32 flags`.
+
+Doors in `[Doors]` have an `ID` for scripts and an `ActionType`: 1 to 3 on
+vehicles, 16 to 18 in houses, where 17 is a locked door.
 
 ## Crane and bulldozer
 

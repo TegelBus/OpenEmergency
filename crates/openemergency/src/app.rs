@@ -27,7 +27,7 @@ pub mod crane;
 #[path = "dozer.rs"]
 mod dozer;
 #[path = "houses.rs"]
-mod houses;
+pub mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
 #[path = "save.rs"]
@@ -166,6 +166,9 @@ pub struct App {
     test_alarm: Option<String>,
     /// Houses the crews have been in: roof off, door open.
     open_houses: std::collections::HashSet<usize>,
+    locks: houses::Locks,
+    /// The locked door under the mouse: house and child.
+    door_under_mouse: std::cell::Cell<Option<(i64, i64)>>,
     /// (test) how long to follow the alarmed vehicles, in seconds
     test_secs: u32,
     warned: std::collections::HashSet<String>,
@@ -306,6 +309,8 @@ impl App {
             test_extinguish: args.extinguish,
             test_alarm: args.alarm.clone(),
             open_houses: Default::default(),
+            locks: Default::default(),
+            door_under_mouse: Default::default(),
             test_secs: args.sim_seconds as u32,
             warned: Default::default(),
             unknown: Default::default(),
@@ -1131,7 +1136,7 @@ impl App {
             }
         }
 
-        let mut consts = Constants::new(&vfs);
+        let mut consts = Constants::new();
         let commands = Commands::load(
             &vfs,
             &mut LoadHost {
@@ -1171,6 +1176,10 @@ impl App {
         self.rescued = 0;
         self.civilians = None;
         self.open_houses.clear();
+        self.locks = self
+            .world
+            .as_ref()
+            .map_or_else(Default::default, |w| houses::Locks::of(w));
         self.hud.menu = None;
         self.hud.layouts = None;
         self.hud.textures.clear();
@@ -1615,6 +1624,7 @@ impl App {
                 next_id: &mut self.next_id,
                 hydrants: &self.street.hydrants,
                 open_houses: &self.open_houses,
+                locks: &mut self.locks,
                 dummies: &mut self.dummies,
                 things: &mut self.things,
                 next_sound: &mut self.next_sound,
@@ -1793,6 +1803,7 @@ impl App {
             (_, Some(v)) => Some(v),
             _ => None,
         };
+        self.door_under_mouse.set(None);
         // persons and vehicles come before the (big) objects behind them
         // the pick spheres of houses are large: a hydrant wins
         unit.or_else(|| {
@@ -1809,6 +1820,14 @@ impl App {
             // a house hides what lies behind it
             let thing = self.things.pick(origin, dir);
             let house = self.pick_house(origin, dir);
+            let door = self.pick_door(origin, dir);
+            let house = match (house, door) {
+                (h, Some((t, id, child))) if h.is_none_or(|h| t < h.0) => {
+                    self.door_under_mouse.set(Some((id, child)));
+                    Some((t, id as u32))
+                }
+                (h, _) => h,
+            };
             match (thing, house) {
                 (Some(t), h) if h.is_none_or(|h| t.0 < h.0) => Some(t),
                 (_, h) => h,
@@ -1843,6 +1862,7 @@ impl App {
             }
             let caller = id as i64;
             let target = target.unwrap_or(caller);
+            let child = self.clicked_door(target);
             let ok = self
                 .with_scripts(command_pos, |c, w| {
                     let engine = c
@@ -1851,10 +1871,10 @@ impl App {
                     if !engine || !c.check_possible(command, caller, w) {
                         return false;
                     }
-                    if !c.check_target(command, caller, target, 0, w) {
+                    if !c.check_target(command, caller, target, child, w) {
                         return false;
                     }
-                    c.push_actions(command, caller, target, 0, w);
+                    c.push_actions(command, caller, target, child, w);
                     true
                 })
                 .unwrap_or(false);
@@ -1866,6 +1886,7 @@ impl App {
     /// Right-click: each selected unit does the best command for the target.
     fn default_command(&mut self, target: i64, command_pos: Vec3) -> bool {
         let mut any = false;
+        let child = self.clicked_door(target);
         for id in self.selected_ids() {
             let names = match &self.commands {
                 Some(c) => script_host::by_priority(c, &self.unit_commands(id)),
@@ -1887,9 +1908,9 @@ impl App {
                         });
                         if engine
                             && c.check_possible(name, caller, w)
-                            && c.check_target(name, caller, target, 0, w)
+                            && c.check_target(name, caller, target, child, w)
                         {
-                            c.push_actions(name, caller, target, 0, w);
+                            c.push_actions(name, caller, target, child, w);
                             return true;
                         }
                     }
@@ -2153,7 +2174,17 @@ impl App {
                 Some(Action::Heal(t)) => self.treat(pi, t),
                 Some(Action::Lift(t)) => self.lift(pi, t),
                 Some(Action::Arrest(t)) => self.arrest(pi, t, dt),
-                Some(Action::UseEquipment(t, time)) => self.use_equipment(pi, t, time),
+                Some(Action::UseEquipment(t, child, time)) => {
+                    self.use_equipment(pi, t, child, time)
+                }
+                Some(Action::ScoutHouse(h)) => self.scout_house(pi, h),
+                Some(Action::ScoutArea) => self.scout_area(pi),
+                Some(Action::Use(_)) => {
+                    let p = &mut self.persons[pi];
+                    let busy = p.actions.elapsed < 1.5;
+                    p.busy_anim = busy.then_some("useobjmid");
+                    busy
+                }
                 Some(Action::PlaceBarrier(at)) => self.place_barrier(pi, at, dt),
                 Some(Action::Repair(v)) => self.repair(pi, v, dt),
                 Some(Action::Halt(radius)) => self.halt_persons(pi, radius),
@@ -2294,10 +2325,17 @@ impl App {
                             b
                         })
                     } else {
-                        self.persons.iter().find(|p| p.id == *t).map(|p| {
-                            let d = (me - p.position).normalize_or_zero();
-                            p.position + d * 60.0
-                        })
+                        self.persons
+                            .iter()
+                            .find(|p| p.id == *t)
+                            .map(|p| {
+                                let d = (me - p.position).normalize_or_zero();
+                                p.position + d * 60.0
+                            })
+                            .or_else(|| {
+                                let t = self.things.get(*t as i64)?;
+                                Some(t.beside(me, 45.0))
+                            })
                     };
                     if let Some(spot) = spot {
                         self.persons[pi].walk_to(&world, spot);
@@ -2618,10 +2656,16 @@ impl App {
     /// Routes take into account what was moved. Only possible while nobody
     /// else looks at the world; otherwise a moment later.
     fn settle_ground(&mut self) {
-        if self.things.changes.is_empty() {
+        if self.things.changes.is_empty() && self.locks.opened.is_empty() {
             return;
         }
         if let Some(world) = self.world.as_mut().and_then(Arc::get_mut) {
+            for (h, child) in self.locks.opened.drain(..) {
+                let house = &mut world.houses[h];
+                let doors = house.doors.iter().filter(|d| d.child == child);
+                let walls: Vec<_> = doors.map(|d| d.wall).collect();
+                house.nav.take(&walls);
+            }
             for (what, there) in self.things.changes.drain(..) {
                 world.block(&what, there);
             }

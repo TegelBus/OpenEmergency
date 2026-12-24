@@ -34,6 +34,8 @@ pub struct Save {
     /// Map objects of the houses somebody has been in.
     #[serde(default)]
     open_houses: Vec<usize>,
+    #[serde(default)]
+    locks: Option<super::houses::Locks>,
     fires: Vec<crate::fire::SavedPoint>,
     fire_events: Vec<(u32, i64)>,
     objects: Vec<SavedObject>,
@@ -337,6 +339,7 @@ impl App {
                 .iter()
                 .filter_map(|&h| object_of(h))
                 .collect(),
+            locks: Some(self.locks.clone()),
             fires: self.fires.save(),
             fire_events: self.street.fires.clone(),
             objects: objects.collect(),
@@ -506,6 +509,13 @@ impl App {
             .iter()
             .filter_map(|&o| Some(house_at(o)?.0))
             .collect();
+        if let Some(l) = save.locks {
+            for (h, child) in l.broken.clone() {
+                self.open_door(h, child);
+            }
+            self.locks.houses = l.houses;
+            self.locks.inner = l.inner;
+        }
         for s in save.persons {
             let Some(asset) = self.person_asset(&s.prototype) else {
                 missing += 1;

@@ -82,12 +82,6 @@ impl App {
         }
     }
 
-    fn dust(&mut self, name: &str, at: Vec3) {
-        if let Some(vfs) = self.vfs.clone() {
-            self.fires.effect(&vfs, name, at);
-        }
-    }
-
     /// Lower the bucket of bulldozer `vi`, or raise it; false when done.
     pub(super) fn move_bucket(&mut self, vi: usize, up: bool) -> bool {
         let v = &mut self.vehicles[vi];
@@ -135,14 +129,14 @@ impl App {
         };
         let started = !std::mem::replace(&mut b.working, elapsed < FLATTEN);
         if started && elapsed < FLATTEN {
-            self.dust("rockdust01", center);
+            self.effect_at("rockdust01", center);
         }
         if elapsed < FLATTEN {
             return true;
         }
         self.fires.douse(target as i64);
         self.things.remove(target as i64);
-        self.dust("thud01", center);
+        self.effect_at("thud01", center);
         false
     }
 

@@ -92,6 +92,8 @@ pub struct Part {
     /// Wheels only: this wheel steers.
     pub steering: bool,
     pub door: Option<Door>,
+    /// `ID`: what scripts call the child by.
+    pub id: i32,
 }
 
 /// How a door swings.
@@ -102,6 +104,15 @@ pub struct Door {
     pub angle: f32,
     /// The way into the house.
     pub entrance: bool,
+    /// `ActionType`: 1 to 3 on vehicles (equipment, crew, patients), 16 to 18
+    /// in houses; 17 is a locked door.
+    pub action: i32,
+}
+
+impl Door {
+    pub fn locked(&self) -> bool {
+        self.action == 17
+    }
 }
 
 /// A light on an object (`lights/light`): headlights, blue lights, indicators…
@@ -273,10 +284,12 @@ impl Prototype {
                     axis: ["AxisX", "AxisY", "AxisZ"].map(|a| d.attr_f32(a).unwrap_or(0.0)),
                     angle: d.attr_f32("OpenAngle").unwrap_or(90.0),
                     entrance: d.attr_f32("Entrance").is_some_and(|v| v != 0.0),
+                    action: d.attr_f32("ActionType").unwrap_or(0.0) as i32,
                 });
                 out.push(Part {
                     steering,
                     door,
+                    id: c.attr_f32("ID").unwrap_or(0.0) as i32,
                     group: group.to_string(),
                     name: c.attr_str("Name").unwrap_or_default().trim().to_lowercase(),
                     prototype: file.to_string(),

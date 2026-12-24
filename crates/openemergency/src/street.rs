@@ -803,7 +803,7 @@ impl App {
     }
 
     /// Work with the equipment in hand; false when done.
-    pub(super) fn use_equipment(&mut self, pi: usize, target: i64, time: f32) -> bool {
+    pub(super) fn use_equipment(&mut self, pi: usize, target: i64, child: i64, time: f32) -> bool {
         let equip = self.persons[pi].equipment;
         let is = |app: &mut App, name: &str| {
             app.consts.as_mut().and_then(|c| c.get(name)) == Some(equip)
@@ -818,6 +818,10 @@ impl App {
             return false;
         }
         let shears = is(self, "EQUIP_SHEARS");
+        let saw = is(self, "EQUIP_CHAINSAW");
+        if saw || is(self, "EQUIP_FIREAXE") {
+            return self.chop(pi, target, child, time, saw);
+        }
         let p = &mut self.persons[pi];
         if p.actions.elapsed < time {
             p.busy_anim = Some(if shears { "usescissors" } else { "useaxe" });
@@ -1134,6 +1138,7 @@ impl App {
             "crane" => self.test_crane(vid),
             "dozer" => self.test_dozer(vid),
             "house" => self.test_house(&crew),
+            "doors" => self.test_doors(&crew),
             "window" => self.test_window(vid, &crew),
             "diver" => self.test_water(false, vid, &crew),
             "boat" => self.test_water(true, vid, &crew),
@@ -1262,8 +1267,11 @@ impl App {
                 }
                 if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
                     v.position = place;
+                    if let Some(w) = &self.world {
+                        v.update_transform(&w.map);
+                    }
                 }
-                for (cmd, target, wait) in [("GetShears", vid, 8.0), ("UseShears", car, 18.0)] {
+                for (cmd, target, wait) in [("GetShears", vid, 16.0), ("UseShears", car, 18.0)] {
                     let ok = self.run_command(cmd, Some(target as i64), Vec3::ZERO);
                     println!("{cmd} -> {ok}");
                     if !ok && cmd == "GetShears" {

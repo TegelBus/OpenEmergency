@@ -225,6 +225,7 @@ struct PartInfo {
     local: Mat4,
     group: String,
     door: Option<oe_formats::e4p::Door>,
+    id: i32,
 }
 
 struct Loader<'a> {
@@ -301,6 +302,7 @@ impl Loader<'_> {
                             local: m,
                             group: p.group,
                             door: p.door,
+                            id: p.id,
                         }
                     })
                     .collect();
@@ -419,7 +421,7 @@ impl Loader<'_> {
                     .for_each(|i| i.show = Show::Closed(number)),
                 "Doors" => {
                     if let Some(d) = part.door {
-                        doors.extend((from..out.len()).map(|i| (i, d, t)));
+                        doors.extend((from..out.len()).map(|i| (i, d, t, part.id)));
                     }
                 }
                 _ => furniture.extend(from..out.len()),
@@ -433,9 +435,13 @@ impl Loader<'_> {
         let furniture: Vec<_> = furniture.iter().map(placed).collect();
         let entrance = doors
             .iter()
-            .find(|(_, d, _)| d.entrance)
+            .find(|(_, d, ..)| d.entrance)
             .map(|(i, ..)| placed(i));
-        let found = house::build(
+        let known: Vec<_> = doors
+            .iter()
+            .map(|(i, d, _, id)| house::door(*id as i64, d.entrance, d.locked(), &placed(i), *i))
+            .collect();
+        let mut found = house::build(
             object,
             &house::Placed {
                 model: &floor,
@@ -446,8 +452,22 @@ impl Loader<'_> {
             entrance.as_ref(),
             |p| map.height_at(p.x, p.y),
         );
-        // every door once closed and once open
-        for (i, d, t) in doors {
+        let flags = map.objects[object].flags.unwrap_or(info.flags);
+        if let Some(h) = &mut found {
+            h.doors = known;
+            h.locked = flags & 2 != 0;
+            h.accessible = flags & 64 != 0;
+            for d in h.doors.iter_mut().filter(|d| d.entrance) {
+                d.locked = h.locked;
+            }
+            let shut = h.doors.iter().filter(|d| d.locked && !d.entrance);
+            h.nav.put(&shut.map(|d| d.wall).collect::<Vec<_>>());
+        }
+        // every door once closed and once open; a locked one stays closed
+        for (n, (i, d, t, _)) in doors.into_iter().enumerate() {
+            if found.as_ref().is_some_and(|h| h.doors[n].locked) {
+                continue;
+            }
             let axis = Vec3::from(d.axis).normalize_or(Vec3::Z);
             let swing = t * Mat4::from_axis_angle(axis, d.angle.to_radians()) * t.inverse();
             let mut open = out[i].clone();
@@ -532,7 +552,7 @@ pub fn load_world(
         };
         scenery.push(Scenery {
             object: i,
-            flags: info.flags,
+            flags: obj.flags.unwrap_or(info.flags),
             instances: first..instances.len(),
             bounds: info.model.map_or([0.0; 6], |m| loader.models[m].bounds),
             blocks,

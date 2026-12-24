@@ -44,8 +44,14 @@ pub enum Action {
     Arrest(u32),
     /// Let the arrested person go.
     Release,
-    /// Use what the person carries on a target: (target, seconds).
-    UseEquipment(i64, f32),
+    /// Use what the person carries on a target: (target, child, seconds).
+    UseEquipment(i64, i64, f32),
+    /// Look through the door of this house: the roof comes off.
+    ScoutHouse(usize),
+    /// Look for mines around here.
+    ScoutArea,
+    /// Pull a lever, press a button.
+    Use(i64),
     /// Put the road block down here.
     PlaceBarrier(Vec2),
     /// Take a road block along again.
@@ -114,6 +120,11 @@ pub enum Push {
     NewList,
     Append,
     Insert,
+    /// Behind the first one still to do.
+    Second,
+    BeforeLast,
+    /// Instead of the one being carried out.
+    ReplaceFirst,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +152,16 @@ impl ActionList {
             Push::Append => self.queue.push_back(action),
             Push::Insert => {
                 // in front of everything still to do, after the current one
+                self.queue.push_front(action);
+            }
+            Push::Second => self.queue.insert(self.queue.len().min(1), action),
+            Push::BeforeLast => self
+                .queue
+                .insert(self.queue.len().saturating_sub(1), action),
+            Push::ReplaceFirst => {
+                if self.current.take().is_some() {
+                    self.interrupted = true;
+                }
                 self.queue.push_front(action);
             }
         }
@@ -182,6 +203,9 @@ impl ActionList {
             Some(Action::UseEquipment(..)) => "EActionUseEquipment",
             Some(Action::PlaceBarrier(_)) => "EActionUseEquipment",
             Some(Action::PickUp(_)) => "EActionPickUp",
+            Some(Action::ScoutHouse(_)) => "EActionScoutHouse",
+            Some(Action::ScoutArea) => "EActionScoutArea",
+            Some(Action::Use(_)) => "EActionUse",
             Some(Action::Repair(_)) => "EActionRepair",
             Some(Action::Halt(_)) => "EActionHalt",
             Some(Action::SwitchAnim(_)) => "EActionSwitchAnim",

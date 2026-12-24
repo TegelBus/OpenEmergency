@@ -16,8 +16,8 @@ use oe_script::{Host, Instance, Program, Value};
 use oe_vfs::Vfs;
 
 use crate::actions::{Action, Push};
+use crate::constants::CONSTANTS;
 use crate::persons::Person;
-use crate::things::FLAG_BITS;
 use crate::units::Vehicle;
 
 /// `Vehicle::SetSpeed` value to our speed.
@@ -27,21 +27,6 @@ const SCRIPT_SPEED: f32 = 88.0;
 pub const CANNON_RANGE: f32 = 1500.0;
 /// The cannon on a ladder reaches further, from up there.
 pub const LADDER_CANNON_RANGE: f32 = 2600.0;
-
-/// Bits of a vehicle prototype's `Flags`. Extinguisher and hose follow from
-/// comparing the game's vehicles; the order of axe, shears, chainsaw and
-/// jump pad is an assumption (rescue vehicles have all four), just like the
-/// order of road block and flash grenade.
-const EQUIPMENT_BITS: [(&str, u32); 8] = [
-    ("OF_HAS_FIRE_EXTINGUISHER", 16),
-    ("OF_HAS_FIREAXE", 17),
-    ("OF_HAS_SHEARS", 18),
-    ("OF_HAS_CHAINSAW", 19),
-    ("OF_HAS_JUMPPAD", 20),
-    ("OF_HAS_ROADBLOCK", 21),
-    ("OF_HAS_FLASHGRENADE", 22),
-    ("OF_HAS_HOSE", 23),
-];
 
 /// `SetMedicalLifeGain(2.5)` and the like: engine steps in a second. An
 /// estimate: it gives treatment times of about ten seconds.
@@ -56,87 +41,6 @@ pub struct Constants {
     values: HashMap<String, i64>,
     next: i64,
 }
-
-const ACTORS: [&str; 8] = [
-    "ACTOR_FLOOR",
-    "ACTOR_OBJECT",
-    "ACTOR_PERSON",
-    "ACTOR_VEHICLE",
-    "ACTOR_HOUSE",
-    "ACTOR_OPEN_HOUSE",
-    "ACTOR_VIRTUAL",
-    "ACTOR_STREET",
-];
-
-/// Base prototypes of the vehicle types.
-const VEHICLE_TYPES: [(&str, &str); 30] = [
-    ("VT_AMBULANCE_NEF", "Prototypes/Vehicles/Ambulance/nef.e4p"),
-    ("VT_AMBULANCE_RTW", "Prototypes/Vehicles/Ambulance/rtw.e4p"),
-    ("VT_AMBULANCE_RHF", "Prototypes/Vehicles/Ambulance/rhf.e4p"),
-    ("VT_AMBULANCE_ITW", "Prototypes/Vehicles/Ambulance/itw.e4p"),
-    ("VT_AMBULANCE_RHC", "Prototypes/Vehicles/Ambulance/rhc.e4p"),
-    (
-        "VT_FIREFIGHTERS_RW",
-        "Prototypes/Vehicles/Fire Department/rw.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_GTF",
-        "Prototypes/Vehicles/Fire Department/gtf.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_TLF",
-        "Prototypes/Vehicles/Fire Department/tlf.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_DLK",
-        "Prototypes/Vehicles/Fire Department/dlk.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_LPF",
-        "Prototypes/Vehicles/Fire Department/lpf.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_DEKONP",
-        "Prototypes/Vehicles/Fire Department/dekonp.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_FMB",
-        "Prototypes/Vehicles/Fire Department/fmb.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_TFMB",
-        "Prototypes/Vehicles/Fire Department/tfmb.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_FLB",
-        "Prototypes/Vehicles/Fire Department/flb.e4p",
-    ),
-    (
-        "VT_FIREFIGHTERS_LF",
-        "Prototypes/Vehicles/Fire Department/lf.e4p",
-    ),
-    ("VT_FIREFIGHTERS_ASF", "Prototypes/Vehicles/TEC/asf.e4p"),
-    ("VT_POLICE_STW", "Prototypes/Vehicles/Police/stw.e4p"),
-    ("VT_POLICE_MTW", "Prototypes/Vehicles/Police/mtw.e4p"),
-    ("VT_POLICE_SW", "Prototypes/Vehicles/Police/sw.e4p"),
-    ("VT_POLICE_WAW", "Prototypes/Vehicles/Police/waw.e4p"),
-    ("VT_POLICE_GTW", "Prototypes/Vehicles/Police/gtw.e4p"),
-    ("VT_POLICE_PHC", "Prototypes/Vehicles/Police/phc.e4p"),
-    (
-        "VT_POLICE_GETAWAY",
-        "Prototypes/Vehicles/Police/getawaycar.e4p",
-    ),
-    ("VT_THW_FGRI_EKW", "Prototypes/Vehicles/TEC/fgri.e4p"),
-    ("VT_THW_FGRR_BKF", "Prototypes/Vehicles/TEC/fgr.e4p"),
-    ("VT_THW_FGRR_RL", "Prototypes/Vehicles/TEC/fgr_rb_dozer.e4p"),
-    ("VT_THW_FGRR_TRL", "Prototypes/Vehicles/TEC/fgr_rb.e4p"),
-    ("VT_THW_FGRB_BLF", "Prototypes/Vehicles/TEC/fgrb.e4p"),
-    ("VT_THW_FGRT_BH", "Prototypes/Vehicles/TEC/fgr_t.e4p"),
-    (
-        "VT_AMBULANCE_TRANSEVAC",
-        "Prototypes/Vehicles/TEC/transevac.e4p",
-    ),
-];
 
 /// Person types by the prototype's file name.
 const PERSON_TYPES: [(&str, &str); 13] = [
@@ -156,49 +60,8 @@ const PERSON_TYPES: [(&str, &str); 13] = [
 ];
 
 impl Constants {
-    pub fn new(vfs: &Vfs) -> Constants {
-        let mut values = HashMap::new();
-        for (i, a) in ACTORS.iter().enumerate() {
-            values.insert(a.to_string(), 1i64 << i);
-        }
-        for (k, v) in [
-            ("ACTION_NEWLIST", 0),
-            ("ACTION_APPEND", 1),
-            ("ACTION_INSERT", 2),
-            ("MOVE_ABORT", 0),
-            ("MOVE_TO_POSITION", 1),
-            ("MOVE_INTO_HOUSE", 2),
-            ("MOVE_HOUSE_TO_HOUSE", 3),
-            ("MOVE_HOUSE_TO_POSITION", 4),
-            ("ROLE_CIVILIAN", 1),
-            ("ROLE_SQUAD", 2),
-            ("ROLE_GANGSTER", 3),
-            ("ROLE_ANIMAL", 4),
-            ("EQUIP_NONE", 0),
-            ("VT_NOSQUAD", 0),
-            ("TYPE_PERSON", 4),
-            ("TYPE_VEHICLE", 8),
-        ] {
-            values.insert(k.to_string(), v);
-        }
-        // vehicle types as the game's prototypes number them
-        let mut next_vt = 1000;
-        for (name, proto) in VEHICLE_TYPES {
-            let tt = vfs
-                .read(proto)
-                .ok()
-                .and_then(|d| oe_formats::e4p::Prototype::parse(&d).ok())
-                .and_then(|p| p.int("TaskType"))
-                .map(|t| t as i64);
-            let v = match tt {
-                Some(t) => t,
-                None => {
-                    next_vt += 1;
-                    next_vt
-                }
-            };
-            values.entry(name.to_string()).or_insert(v);
-        }
+    pub fn new() -> Constants {
+        let values = CONSTANTS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         Constants {
             values,
             next: 10_000,
@@ -253,6 +116,10 @@ impl Constants {
     }
 }
 
+/// Commands that name no priority; those on lights and engines have 50, so
+/// that anything else goes first.
+const DEFAULT_PRIORITY: i64 = 100;
+
 /// A command script ready to run.
 pub struct CommandDef {
     pub name: String,
@@ -267,7 +134,15 @@ impl CommandDef {
         self.instance
             .setting("SetPriority")
             .and_then(|a| a.first())
-            .map_or(0, |v| v.as_int())
+            .map_or(DEFAULT_PRIORITY, |v| v.as_int())
+    }
+
+    /// Can it be given on the bare ground, like `MoveTo`?
+    fn for_the_floor(&self) -> bool {
+        let targets = self.instance.setting("SetValidTargets");
+        targets
+            .and_then(|a| a.first())
+            .is_some_and(|v| v.as_int() & 1 != 0)
     }
 
     fn flag(&self, setting: &str, consts: &mut Constants, name: &str) -> bool {
@@ -337,6 +212,18 @@ impl CommandDef {
             ("RESTRICT_CUTABLE", "OF_CUTABLE"),
             ("RESTRICT_PULLABLE", "OF_PULLABLE"),
             ("RESTRICT_USABLE", "OF_USABLE"),
+            ("RESTRICT_LOCKED", "OF_LOCKED"),
+            ("RESTRICT_ACCESSIBLE", "OF_ACCESSIBLE"),
+            ("RESTRICT_FLOTSAM", "OF_FLOTSAM"),
+            ("RESTRICT_CARRYABLE_BD", "OF_CARRYABLE_BY_BULLDOZER"),
+            ("RESTRICT_HASFIREEXT", "OF_HAS_FIRE_EXTINGUISHER"),
+            ("RESTRICT_HASSHEARS", "OF_HAS_SHEARS"),
+            ("RESTRICT_HASCHAINSAW", "OF_HAS_CHAINSAW"),
+            ("RESTRICT_HASJUMPPAD", "OF_HAS_JUMPPAD"),
+            ("RESTRICT_HASROADBLOCK", "OF_HAS_ROADBLOCK"),
+            ("RESTRICT_HASFLASHGRENADE", "OF_HAS_FLASHGRENADE"),
+            ("RESTRICT_HASFIREAXE", "OF_HAS_FIREAXE"),
+            ("RESTRICT_HASFIREHOSE", "OF_HAS_HOSE"),
         ] {
             if self.flag("SetRestrictions", w.consts, rule) {
                 let flag = w.consts.get(flag).unwrap_or(-1);
@@ -347,6 +234,10 @@ impl CommandDef {
         }
         if self.flag("SetRestrictions", w.consts, "RESTRICT_NOTBURNING")
             && w.fires.is_burning(target)
+        {
+            return false;
+        }
+        if self.flag("SetRestrictions", w.consts, "RESTRICT_BURNING") && !w.fires.is_burning(target)
         {
             return false;
         }
@@ -569,6 +460,7 @@ pub struct ScriptWorld<'a> {
     pub next_id: &'a mut u32,
     pub hydrants: &'a [(u32, Vec3)],
     pub open_houses: &'a HashSet<usize>,
+    pub locks: &'a mut crate::app::houses::Locks,
     pub dummies: &'a mut Vec<Dummy>,
     pub things: &'a mut crate::things::Things,
     pub next_sound: &'a mut i64,
@@ -614,8 +506,11 @@ enum Ent {
 
 fn push_mode(v: Option<&Value>) -> Push {
     match v.map_or(0, |v| v.as_int()) {
-        1 => Push::Append,
-        2 => Push::Insert,
+        0 => Push::Append,
+        1 => Push::Insert,
+        2 => Push::Second,
+        3 => Push::BeforeLast,
+        5 => Push::ReplaceFirst,
         _ => Push::NewList,
     }
 }
@@ -800,6 +695,13 @@ impl ScriptWorld<'_> {
                 self.persons.iter().any(|p| p.drowning),
             ),
             ("CPE_WOUNDED_SQUAD", false),
+            ("CPE_LOCKED_HOUSE", self.locks.any()),
+            (
+                "CPE_ACCESSIBLE_HOUSE",
+                self.world.houses.iter().any(|h| h.accessible),
+            ),
+            ("CPE_CUTABLE_OBJECTS", self.exists_thing_with(1 << 9)),
+            ("CPE_OBJECTS_PULLABLE", self.exists_thing_with(1 << 5)),
         ] {
             if let Some(b) = self.consts.get(name) {
                 known |= b;
@@ -859,8 +761,16 @@ impl ScriptWorld<'_> {
         let h = &self.world.houses[house];
         let e = h.entrance?;
         Some(if front {
-            let z = self.world.map.height_at(e.front.x, e.front.y);
-            e.front.extend(z)
+            // as close to the door as one can walk
+            let nav = &self.world.nav_person;
+            let step = (e.door.truncate() - e.front).clamp_length_max(25.0);
+            let n = (e.door.truncate().distance(e.front) / 25.0) as usize;
+            let way = (1..n).map(|i| e.front + step * i as f32);
+            let p = way
+                .take_while(|p| nav.is_free(*p))
+                .last()
+                .unwrap_or(e.front);
+            p.extend(self.world.map.height_at(p.x, p.y))
         } else {
             e.back.extend(h.floor)
         })
@@ -949,14 +859,19 @@ impl ScriptWorld<'_> {
         {
             return true;
         }
-        if let Some(h) = self.house_of(id) {
-            return self.consts.get("OF_ACCESSIBLE") == Some(flag)
-                && self.world.houses[h].entrance.is_some();
+        if let Some(n) = self.house_of(id) {
+            if self.consts.get("OF_LOCKED") == Some(flag) {
+                return self.locks.houses.contains(&n);
+            }
+            let h = &self.world.houses[n];
+            if self.consts.get("OF_ACCESSIBLE") == Some(flag) {
+                return h.accessible && h.entrance.is_some();
+            }
+            let flags = self.world.map.objects[h.object].flags;
+            return flags.unwrap_or(0) as i64 & flag != 0;
         }
         if let Some(t) = self.things.get(id) {
-            let mut bits = FLAG_BITS.iter().chain(&EQUIPMENT_BITS);
-            let bit = bits.find(|(n, _)| self.consts.get(n) == Some(flag));
-            return bit.is_some_and(|(_, b)| t.flags >> b & 1 != 0);
+            return t.flags as i64 & flag != 0;
         }
         let Ent::Vehicle(i) = self.find(id) else {
             return false;
@@ -980,12 +895,8 @@ impl ScriptWorld<'_> {
             return self.persons.iter().any(|p| p.trapped_in == Some(id));
         }
         let bits = self.vehicles[i].asset.flags;
-        for (name, bit) in EQUIPMENT_BITS {
-            if self.consts.get(name) == Some(flag) {
-                return bits & (1 << bit) != 0;
-            }
-        }
-        false
+        // what it carries; the rest says what can be done with the vehicle
+        flag >= 1 << 16 && bits as i64 & flag != 0
     }
 
     /// Room for a boat at this landing stage (and a road next to it)?
@@ -1044,16 +955,9 @@ impl ScriptWorld<'_> {
             .collect()
     }
 
-    fn exists_thing_with(&mut self, flag: i64) -> bool {
-        let mut bits = FLAG_BITS.iter().chain(&EQUIPMENT_BITS);
-        let bit = bits.find(|(n, _)| self.consts.get(n) == Some(flag));
-        let there = |b: u32| {
-            self.things
-                .list
-                .iter()
-                .any(|t| !t.gone && t.flags >> b & 1 != 0)
-        };
-        bit.is_some_and(|(_, b)| there(*b))
+    fn exists_thing_with(&self, flag: i64) -> bool {
+        let mut things = self.things.list.iter();
+        things.any(|t| !t.gone && t.flags as i64 & flag != 0)
     }
 
     /// Where the hook of a crane has to go to take this.
@@ -1852,14 +1756,47 @@ impl Host for ScriptWorld<'_> {
                 let h = &self.world.houses[n];
                 return Ok(match name {
                     "IsOpen" => Value::Bool(self.open_houses.contains(&n)),
-                    "IsLocked" => Value::Bool(false),
+                    "IsLocked" => Value::Bool(self.locks.houses.contains(&n)),
                     "HasGroundEntrance" => Value::Bool(h.ground_entrance().is_some()),
-                    "GetEntranceDoorID" => Value::Int(h.entrance.is_some() as i64),
+                    "GetEntranceDoorID" => {
+                        let d = h.doors.iter().find(|d| d.entrance);
+                        Value::Int(d.map_or(0, |d| d.child.max(1)))
+                    }
                     _ => {
                         let front = args.first().is_some_and(|v| v.truthy());
                         vec3_value(self.house_door(n, front).unwrap_or_default())
                     }
                 });
+            }
+            "IsDoor" | "IsDoorLocked" | "GetDoorPosition" | "GetChildPosition"
+                if self.house_of(id).is_some() =>
+            {
+                let n = self.house_of(id).unwrap_or(0);
+                let child = args.first().map_or(0, |v| v.as_int());
+                let h = &self.world.houses[n];
+                let door = h.doors.iter().find(|d| d.child == child);
+                return Ok(match name {
+                    "IsDoor" => Value::Bool(door.is_some()),
+                    "IsDoorLocked" => Value::Bool(self.locks.inner.contains(&(n, child))),
+                    "GetChildPosition" => vec3_value(door.map_or(Vec3::ZERO, |d| d.center)),
+                    _ => {
+                        let front = args.get(1).is_none_or(|v| v.truthy());
+                        let p = door.map(|d| crate::app::houses::beside_door(h, d, front));
+                        vec3_value(p.unwrap_or_default())
+                    }
+                });
+            }
+            "PushActionScoutHouse" => {
+                let h = args.get(1).map_or(-1, |v| v.handle_id());
+                return Ok(match self.house_of(h) {
+                    Some(h) => self.push(id, args, Action::ScoutHouse(h)),
+                    None => Value::Void,
+                });
+            }
+            "PushActionScoutArea" => return Ok(self.push(id, args, Action::ScoutArea)),
+            "PushActionUse" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                return Ok(self.push(id, args, Action::Use(t)));
             }
             "GetHydrant" => {
                 let h = match ent {
@@ -1881,13 +1818,20 @@ impl Host for ScriptWorld<'_> {
                         self.persons[i].hidden = on;
                     }
                 }
-                let known = FLAG_BITS
-                    .iter()
-                    .chain(&EQUIPMENT_BITS)
-                    .find(|(n, _)| self.consts.get(n) == Some(flag));
-                if let (Some((_, bit)), Some(t)) = (known, self.things.get_mut(id)) {
-                    t.flags = t.flags & !(1 << bit) | (on as i32) << bit;
+                if let Some(t) = self.things.get_mut(id) {
+                    let flag = flag as i32;
+                    t.flags = if on { t.flags | flag } else { t.flags & !flag };
                     return Ok(Value::Void);
+                }
+                if self.consts.get("OF_LOCKED") == Some(flag) {
+                    if let Some(h) = self.house_of(id) {
+                        if on {
+                            self.locks.houses.insert(h);
+                        } else {
+                            self.locks.houses.remove(&h);
+                        }
+                        return Ok(Value::Void);
+                    }
                 }
                 if let Some(s) = self.script_state(id) {
                     if on {
@@ -2301,8 +2245,9 @@ impl Host for ScriptWorld<'_> {
                     let at = self.position_of(id).unwrap_or_default().truncate();
                     return Ok(self.push(id, args, Action::PlaceBarrier(at)));
                 }
+                let child = args.get(2).map_or(0, |v| v.as_int());
                 let time = args.get(3).map_or(1.0, |v| v.as_float()) as f32;
-                return Ok(self.push(id, args, Action::UseEquipment(t, time)));
+                return Ok(self.push(id, args, Action::UseEquipment(t, child, time)));
             }
             "PushActionMoveWithHose" => return Ok(self.push_move(id, args)),
             "PushActionCheckFreeConnector" => return Ok(self.push(id, args, Action::Wait(0.0))),
@@ -2970,9 +2915,11 @@ fn format_printf(args: &[Value]) -> String {
 
 /// A list of command names with a priority, for the right-click default.
 pub fn by_priority(commands: &Commands, names: &[String]) -> Vec<String> {
-    let mut v: Vec<(i64, String)> = names
+    // of two that are as important, simply walking there comes last
+    let mut v: Vec<((i64, bool), String)> = names
         .iter()
-        .filter_map(|n| commands.get(n).map(|d| (d.priority(), d.name.clone())))
+        .filter_map(|n| commands.get(n))
+        .map(|d| ((d.priority(), !d.for_the_floor()), d.name.clone()))
         .collect();
     v.sort_by_key(|b| std::cmp::Reverse(b.0));
     v.into_iter().map(|(_, n)| n).collect()

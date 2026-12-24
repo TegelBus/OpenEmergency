@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod audio;
+mod constants;
 mod detect;
 mod events;
 mod fire;

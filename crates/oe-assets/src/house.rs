@@ -37,6 +37,46 @@ pub struct House {
     pub height: [f32; 2],
     /// The entrance: in front of it, the door itself, and behind it.
     pub entrance: Option<Entrance>,
+    pub doors: Vec<HouseDoor>,
+    /// One has to break the door open first.
+    pub locked: bool,
+    /// Crews may go in.
+    pub accessible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HouseDoor {
+    /// What scripts call it by.
+    pub child: i64,
+    pub entrance: bool,
+    pub locked: bool,
+    /// Middle of the door.
+    pub center: Vec3,
+    /// The way one walks through it.
+    pub through: Vec2,
+    /// What it blocks while it is locked.
+    pub wall: Footprint,
+    pub height: f32,
+    /// Its models in `WorldAsset::instances`.
+    pub instances: Vec<usize>,
+}
+
+impl HouseDoor {
+    /// Distance along a ray to the door.
+    pub fn hit(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let n = self.through.extend(0.0);
+        let along = dir.dot(n);
+        if along.abs() < 1e-4 {
+            return None;
+        }
+        let t = (self.center - origin).dot(n) / along;
+        let p = origin + dir * t - self.center;
+        let half = self.wall.half.max_element() + 15.0;
+        (t > 0.0
+            && p.z.abs() < self.height * 0.5 + 15.0
+            && p.truncate().dot(self.through.perp()).abs() < half)
+            .then_some(t)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -329,7 +369,39 @@ pub fn build(
         footprint,
         height: [lo.z, hi.z],
         entrance,
+        doors: Vec::new(),
+        locked: false,
+        accessible: true,
     })
+}
+
+/// What scripts need to know of a door that was placed.
+pub fn door(child: i64, entrance: bool, locked: bool, d: &Placed, instance: usize) -> HouseDoor {
+    let b = d.model.bounds;
+    let thin = if b[3] - b[0] < b[4] - b[1] {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let wall = Footprint::from_bounds(b, &d.transform);
+    HouseDoor {
+        child,
+        entrance,
+        locked,
+        center: d.transform.transform_point3(Vec3::from(d.model.center())),
+        through: d
+            .transform
+            .transform_vector3(thin)
+            .truncate()
+            .normalize_or(Vec2::X),
+        // a little wider: nobody squeezes past
+        wall: Footprint {
+            half: wall.half + Vec2::splat(SHOULDERS),
+            ..wall
+        },
+        height: b[5] - b[2],
+        instances: vec![instance],
+    }
 }
 
 #[cfg(test)]

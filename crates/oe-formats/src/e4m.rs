@@ -75,6 +75,8 @@ pub struct MapObject {
     /// Commands set on this object in the editor (they replace the
     /// prototype's), e.g. the alarm commands of a mod's dispatch person.
     pub commands: Option<Vec<String>>,
+    /// `Flags` of this very object; the editor can change them.
+    pub flags: Option<i32>,
 }
 
 /// The command list stored after an object's transform: `u32 count`, then
@@ -108,6 +110,30 @@ fn commands_after(b: &[u8], pos: usize) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// The flags stored after an object's transform: `u32, f32, u32 n, n u32
+/// child ids, u32`, the name of the idle animation (`u32 len`, ASCII, 0), the
+/// commands (`u32 count`, strings like that one), `i32 -1, u32 0, u32 1`,
+/// again `u32 n` child ids, a byte, and then `u32 flags`.
+fn flags_after(b: &[u8], pos: usize) -> Option<i32> {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
+    let count = |o: usize, max: usize| u32_at(o).filter(|n| *n <= max);
+    let mut o = pos + 8;
+    o += 4 + 4 * count(o, 1000)? + 4;
+    o += 4 + count(o, 64)? + 1;
+    let commands = count(o, 100)?;
+    o += 4;
+    for _ in 0..commands {
+        o += 4 + count(o, 64)? + 1;
+    }
+    o += 8;
+    if u32_at(o)? != 1 {
+        return None;
+    }
+    o += 4;
+    o += 4 + 4 * count(o, 1000)? + 1;
+    Some(u32_at(o)? as u32 as i32)
 }
 
 #[derive(Debug, Clone)]
@@ -571,6 +597,7 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         position: [f[0], f[1], f[2]],
                         rotation: f[3..12].try_into().unwrap(),
                         commands: commands_after(b, end + 4 + 48),
+                        flags: flags_after(b, end + 4 + 48),
                     });
                     i = end + 4 + 48;
                     last_end = i;
