@@ -8,8 +8,9 @@ use glam::Mat4;
 const WINCH: f32 = 260.0;
 /// Seconds to fasten somebody.
 const FASTEN: f32 = 2.5;
-/// From the hands on the rope down to the feet.
-const BODY: f32 = 170.0;
+/// From the hands on the rope down to the feet; the roping animations hang
+/// from the hands.
+const BODY: f32 = 190.0;
 /// Where the rope leaves the helicopter: out of the side door.
 const WINCH_AT: Vec3 = Vec3::new(-10.0, 45.0, 78.0);
 
@@ -70,7 +71,7 @@ impl App {
             let at = top.truncate();
             let floor = world.map.height_at(at.x, at.y);
             let mut done = false;
-            // the person at the hook hangs with the hands at its end
+            // they hang from the end of the rope
             let hang = |app: &mut App, who: u32, lower: f32, out: f32| {
                 if let Some(p) = app.person_mut(who) {
                     p.stop();
@@ -79,7 +80,7 @@ impl App {
                     let ahead = V2::from_angle(heading) * if lower > 0.0 { 40.0 } else { 0.0 };
                     p.position = at + ahead;
                     p.heading = heading;
-                    let z = (top.z - out - BODY - lower).max(floor);
+                    let z = top.z - out - lower;
                     p.aloft = Some(z);
                     p.transform = Mat4::from_translation(p.position.extend(z))
                         * Mat4::from_rotation_z(heading);
@@ -210,7 +211,7 @@ impl App {
                 run(self, 60, &|a| {
                     let v = a.vehicles.iter().find(|v| v.id == vid);
                     let r = v.and_then(|v| v.rope.as_ref());
-                    r.is_some_and(|r| r.loaded && r.out < 380.0)
+                    r.is_some_and(|r| r.loaded && r.out < 330.0)
                 });
                 self.test_look = Some(spot);
                 return;

@@ -72,7 +72,7 @@ pub struct Person {
     pub hidden: bool,
     /// Standing in the basket of this ladder.
     pub basket: Option<u32>,
-    /// Hanging on a rope, with the feet at this height.
+    /// Hanging on a rope, with the hands at this height.
     pub aloft: Option<f32>,
     /// Wants to get out of it, and go there.
     pub basket_exit: Option<Vec2>,
