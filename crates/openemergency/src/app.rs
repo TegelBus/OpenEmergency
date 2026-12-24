@@ -2973,11 +2973,22 @@ impl App {
                 app.simulate(1.0 / 30.0);
             }
         };
-        let Some(v) = self
-            .vehicles
-            .iter()
-            .rev()
-            .find(|v| v.transports > 0 && v.selectable && !v.flies)
+        // rather a crew with a stretcher of its own, as mods have
+        let has_stretcher =
+            |p: &Person| p.asset.children.iter().any(|c| c.name == "stryker_normal");
+        let ambulances = || {
+            self.vehicles
+                .iter()
+                .rev()
+                .filter(|v| v.transports > 0 && v.selectable && !v.flies)
+        };
+        let Some(v) = ambulances()
+            .find(|v| {
+                self.persons
+                    .iter()
+                    .any(|p| p.rides_in(v.id) && has_stretcher(p))
+            })
+            .or_else(|| ambulances().next())
         else {
             println!("no ambulance here (use --spawn)");
             return;
@@ -3028,6 +3039,22 @@ impl App {
             .as_ref()
             .is_some_and(|c| c.get("PCmdGetStretcher").is_some());
         if mod_stretcher {
+            let carrier = crew.iter().map(|c| c.0).find(|id| {
+                self.persons
+                    .iter()
+                    .any(|p| p.id == *id && has_stretcher(p) && p.on_foot())
+            });
+            if let Some(id) = carrier {
+                self.selected_persons = vec![id];
+            }
+            println!(
+                "mod: {} has its own stretcher: {}",
+                self.vehicles
+                    .iter()
+                    .find(|v| v.id == vid)
+                    .map_or("", |v| v.name.as_str()),
+                carrier.is_some()
+            );
             if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vid) {
                 v.commands.push("DUMMYHasStretcher".into());
             }
