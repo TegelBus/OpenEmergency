@@ -75,6 +75,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher scripts (the stretcher model itself is not drawn yet) | 🚧 |
 | Campaign missions | ⏳ |
+| Installing an unpacked mod folder (Mods → Install mod folder, or `oe install`) | ✅ |
 | `.e4mod` packages | ⏳ |
 
 Developer tools: a model viewer (Options → Model viewer) and the `oe`
@@ -146,6 +147,7 @@ $env:OE_GAME_DIR = "C:\Program Files (x86)\Steam\steamapps\common\EMERGENCY 4 De
 
 ```sh
 oe mods                                  # list installed mods
+oe install path/to/mod                   # copy an unpacked mod into Mods/
 oe scan                                  # read every model of the base game
 oe scan --mod egmond                     # same, with a mod active
 oe api --mod egmond --out api-egmond.md  # which script functions a mod uses

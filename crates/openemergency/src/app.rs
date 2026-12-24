@@ -2,7 +2,7 @@
 //! and the game view.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{self, channel, Receiver};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, Vec2};
@@ -88,6 +88,8 @@ pub struct App {
 
     screen: Screen,
     message: Option<(String, Color32)>,
+    /// A mod being copied into the game folder, and that game folder.
+    installing: Option<(PathBuf, mpsc::Receiver<Result<String, String>>)>,
 
     loading: Option<Loading>,
     world: Option<Arc<WorldAsset>>,
@@ -227,6 +229,7 @@ impl App {
             missions: Vec::new(),
             screen: Screen::Menu,
             message: None,
+            installing: None,
             loading: None,
             world: None,
             world_renderer: Arc::new(Mutex::new(world_renderer)),
@@ -724,6 +727,46 @@ impl App {
         }
     }
 
+    fn install_mod(&mut self, ctx: &egui::Context) {
+        let Some(game) = self.game.clone() else {
+            return;
+        };
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Unpacked mod folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.installing = Some((game.root.clone(), rx));
+        self.message = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(game.install_mod_folder(&dir).map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_install(&mut self) {
+        let Some((root, rx)) = &self.installing else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("installing stopped".to_string()),
+        };
+        // the player may have chosen another game folder in the meantime
+        if let Some(game) = self.game.as_ref().filter(|g| &g.root == root) {
+            self.mods = game.mods();
+        }
+        self.installing = None;
+        self.message = Some(match result {
+            Ok(name) => (format!("Installed: {name}"), Color32::GRAY),
+            Err(e) => (format!("Could not install the mod: {e}"), WARN),
+        });
+    }
+
     fn page<R>(
         ui: &mut egui::Ui,
         title: &str,
@@ -815,14 +858,31 @@ impl App {
             )
         }))
         .collect();
+        self.poll_install();
         let active = self.active_mod.clone();
+        let installing = self.installing.is_some();
+        let message = self.message.clone();
+        let mut install = false;
         let (back, choice) = Self::page(ui, "Mods", |ui| {
             ui.label(
                 RichText::new(
-                    "Mods are installed with the original ModInstaller. Pick the one to play.",
+                    "Pick the mod to play. Mods from the original ModInstaller are listed too; \
+                     .e4mod packages still need that installer.",
                 )
                 .color(Color32::GRAY),
             );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                install = ui
+                    .add_enabled(!installing, egui::Button::new("Install mod folder…"))
+                    .clicked();
+                if installing {
+                    ui.spinner();
+                    ui.label("Copying the mod…");
+                } else if let Some((text, color)) = &message {
+                    ui.label(RichText::new(text).color(*color));
+                }
+            });
             ui.add_space(10.0);
             let mut choice = None;
             for (folder, name, author, comment) in &mods {
@@ -863,6 +923,10 @@ impl App {
             }
             choice
         });
+        if install {
+            let ctx = ui.ctx().clone();
+            self.install_mod(&ctx);
+        }
         if let Some(c) = choice {
             self.select_mod(c);
             self.message = Some((

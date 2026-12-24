@@ -31,6 +31,10 @@ pub enum VfsError {
     },
     #[error("no Data folder found in {0}")]
     NoDataFolder(PathBuf),
+    #[error("{0} is not a mod folder (no e4mod.info, Prototypes, Models, … inside)")]
+    NotAMod(PathBuf),
+    #[error("a mod folder named \"{0}\" is already installed")]
+    AlreadyInstalled(String),
 }
 
 /// One folder that contributes files (the base `Data/` folder or a mod).
@@ -179,6 +183,76 @@ impl Vfs {
     }
 }
 
+/// Folders of `Data/` that mods replace files in.
+const MOD_FOLDERS: [&str; 13] = [
+    "audio",
+    "emitters",
+    "fonts",
+    "lang",
+    "maps",
+    "models",
+    "prototypes",
+    "scripts",
+    "specs",
+    "speech",
+    "textures",
+    "ui",
+    "units",
+];
+
+/// Start of the folder name of a mod that is still being copied.
+const INSTALLING: &str = ".installing-";
+
+fn is_mod_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name == "e4mod.info" || (e.path().is_dir() && MOD_FOLDERS.contains(&name.as_str()))
+        })
+    })
+}
+
+/// The mod in `dir`: the folder itself, or the only mod folder directly in
+/// it (archives often wrap a mod in one more folder).
+fn locate_mod(dir: &Path) -> Option<PathBuf> {
+    if is_mod_dir(dir) {
+        return Some(dir.to_path_buf());
+    }
+    let mut inner = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && is_mod_dir(p));
+    match (inner.next(), inner.next()) {
+        (Some(p), None) => Some(p),
+        _ => None,
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), VfsError> {
+    let io_error = |path: &Path, source: io::Error| VfsError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    for entry in WalkDir::new(from) {
+        let entry = entry.map_err(|e| {
+            let path = e.path().unwrap_or(from).to_path_buf();
+            io_error(&path, e.into())
+        })?;
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(from) else {
+            continue;
+        };
+        let target = to.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target).map_err(|e| io_error(&target, e))?;
+        } else if entry.file_type().is_file() {
+            fs::copy(path, &target).map_err(|e| io_error(path, e))?;
+        }
+    }
+    Ok(())
+}
+
 /// An installed copy of Emergency 4 (e.g. the Steam "EMERGENCY 4 Deluxe" folder).
 #[derive(Debug, Clone)]
 pub struct GameInstall {
@@ -214,6 +288,7 @@ impl GameInstall {
         let mut mods: Vec<InstalledMod> = entries
             .filter_map(Result::ok)
             .filter(|e| e.path().is_dir())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with(INSTALLING))
             .map(|e| {
                 let path = e.path();
                 let info = fs::read(path.join("e4mod.info"))
@@ -228,6 +303,43 @@ impl GameInstall {
             .collect();
         mods.sort_by(|a, b| a.folder.cmp(&b.folder));
         mods
+    }
+
+    /// Copy an unpacked mod folder into `Mods/`; returns its folder name.
+    /// The mod only shows up once everything is copied, and an installed mod
+    /// is never overwritten.
+    pub fn install_mod_folder(&self, source: &Path) -> Result<String, VfsError> {
+        let not_a_mod = || VfsError::NotAMod(source.to_path_buf());
+        let from = locate_mod(source)
+            .and_then(|p| p.canonicalize().ok())
+            .ok_or_else(not_a_mod)?;
+        // the game's own Data folder looks just like a mod
+        if self.data_dir().canonicalize().is_ok_and(|d| d == from) {
+            return Err(not_a_mod());
+        }
+        let name = from
+            .file_name()
+            .ok_or_else(not_a_mod)?
+            .to_string_lossy()
+            .into_owned();
+        let mods = self.root.join("Mods");
+        let target = mods.join(&name);
+        if target.exists() {
+            return Err(VfsError::AlreadyInstalled(name));
+        }
+        let partial = mods.join(format!("{INSTALLING}{name}"));
+        // left behind when an earlier copy was interrupted
+        let _ = fs::remove_dir_all(&partial);
+        let result = copy_dir(&from, &partial).and_then(|()| {
+            fs::rename(&partial, &target).map_err(|source| VfsError::Io {
+                path: target.clone(),
+                source,
+            })
+        });
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&partial);
+        }
+        result.map(|()| name)
     }
 
     /// Find a mod by folder name or e4mod.info name. An exact match wins;
@@ -309,6 +421,43 @@ mod tests {
         );
         assert_eq!(normalize("MOD:/Models/x.V3O"), "models/x.v3o");
         assert_eq!(normalize("./Specs/a.xml"), "specs/a.xml");
+    }
+
+    #[test]
+    fn installs_mod_folders() {
+        let root = temp_game();
+        let game = GameInstall::open(&root).unwrap();
+        let source = root.join("download");
+        write(&source.join("New Mod/PROTOTYPES/a/b.e4p"), b"b");
+        write(&source.join("New Mod/readme.txt"), b"hi");
+
+        // a wrapper folder around the mod is fine
+        assert_eq!(game.install_mod_folder(&source).unwrap(), "New Mod");
+        let m = game.find_mod("New Mod").unwrap();
+        assert_eq!(
+            game.vfs(Some(&m)).read("mod:Prototypes/a/b.e4p").unwrap(),
+            b"b"
+        );
+        assert_eq!(game.mods().len(), 2);
+
+        // never overwrites, and refuses what is not a mod
+        assert!(matches!(
+            game.install_mod_folder(&source.join("New Mod")),
+            Err(VfsError::AlreadyInstalled(_))
+        ));
+        write(&root.join("photos/a.jpg"), b"");
+        for dir in ["photos", "Data", ""] {
+            assert!(matches!(
+                game.install_mod_folder(&root.join(dir)),
+                Err(VfsError::NotAMod(_))
+            ));
+        }
+
+        // a copy that was cut off is not listed
+        write(&root.join("Mods/.installing-Half/Models/x.v3o"), b"");
+        assert_eq!(game.mods().len(), 2);
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
