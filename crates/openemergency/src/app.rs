@@ -2404,6 +2404,16 @@ impl App {
             (!self.waits_outside(v)).then(|| ((v.center() - origin).dot(dir), id))
         });
         let person = persons::pick_person(&self.persons, origin, dir);
+        // with a jump pad in hand the house is meant, not who stands at the window
+        let pad = |p: &Person| {
+            let has = p.equipment & 8 != 0; // EQUIP_JUMPPAD
+            has && self.selected_persons.contains(&p.id)
+        };
+        let brings_pad = self.persons.iter().any(pad);
+        let person = person.filter(|(_, id)| {
+            let mut all = self.persons.iter();
+            !(brings_pad && all.any(|p| p.id == *id && p.ledge.is_some()))
+        });
         let unit = match (person, vehicle) {
             (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => Some(p),
             (_, Some(v)) => Some(v),

@@ -135,6 +135,19 @@ impl App {
             }
             return Some((id as i64, p.center()));
         }
+        // the house the first event's person may jump from
+        if what == "house" {
+            let at = self.street.incidents.first()?.at;
+            let world = self.world.as_ref()?;
+            let far =
+                |h: &&oe_assets::house::House| h.jump.map_or(f32::MAX, |j| j.distance(at.into()));
+            let h = world
+                .houses
+                .iter()
+                .min_by(|a, b| far(a).total_cmp(&far(b)))?;
+            let id = crate::fire::OBJECT_ID_BASE as i64 + h.object as i64;
+            return Some((id, h.jump?.extend(0.0)));
+        }
         // whoever needs a doctor most nearby
         if what == "patient" {
             let hurt = self.persons.iter().filter(|p| p.is_down() && p.role != 2);
