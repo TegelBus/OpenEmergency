@@ -2058,21 +2058,31 @@ impl App {
             .collect()
     }
 
-    /// Where the n-th person getting out of a vehicle stands.
+    /// Where the n-th person getting out of a vehicle stands: beside it, and
+    /// not on somebody who lies there already.
     fn exit_spot(&self, vehicle: &Vehicle, n: usize, world: &WorldAsset) -> (V2, f32) {
-        let side = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
-        let along = ((n / 2) as f32 - 0.5) * 55.0;
-        let local = Vec3::new(
-            vehicle.asset.center.x + along,
-            side * (vehicle.asset.size.y * 0.5 + 40.0),
-            0.0,
-        );
-        let p = vehicle.transform.transform_point3(local);
-        let mut spot = V2::new(p.x, p.y);
-        if !world.nav_person.is_free(spot) {
-            spot = world.nav_person.nearest_free(spot).unwrap_or(spot);
-        }
-        (spot, vehicle.heading + side * std::f32::consts::FRAC_PI_2)
+        let place = |n: usize| {
+            let side = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
+            let along = ((n / 2) as f32 - 0.5) * 55.0;
+            let local = Vec3::new(
+                vehicle.asset.center.x + along,
+                side * (vehicle.asset.size.y * 0.5 + 40.0),
+                0.0,
+            );
+            let p = vehicle.transform.transform_point3(local);
+            let mut spot = V2::new(p.x, p.y);
+            if !world.nav_person.is_free(spot) {
+                spot = world.nav_person.nearest_free(spot).unwrap_or(spot);
+            }
+            (spot, vehicle.heading + side * std::f32::consts::FRAC_PI_2)
+        };
+        let lying: Vec<V2> = self
+            .persons
+            .iter()
+            .filter(|p| p.is_down() && p.on_foot())
+            .map(|p| p.position)
+            .collect();
+        units::nth_clear((0..n + 12).map(place), &lying, n).unwrap_or_else(|| place(n))
     }
 
     /// Run script code with the world borrowed.

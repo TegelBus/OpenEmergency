@@ -1177,6 +1177,16 @@ pub fn exit_point(nav: &NavGrid, from: Vec2) -> Option<Vec2> {
         .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
 }
 
+/// The n-th of these places (with a heading) where nobody lies.
+pub fn nth_clear(
+    places: impl Iterator<Item = (Vec2, f32)>,
+    lying: &[Vec2],
+    n: usize,
+) -> Option<(Vec2, f32)> {
+    let clear = |at: Vec2| lying.iter().all(|l| l.distance(at) > 45.0);
+    places.filter(|p| clear(p.0)).nth(n)
+}
+
 /// Is whoever goes from `was` to `is` below a bridge there? One gets there
 /// from the ground beside it.
 pub fn goes_below(map: &Map, was: Vec2, is: Vec2, below: bool) -> bool {
@@ -1266,6 +1276,20 @@ mod tests {
         assert!(!inside_turn(Vec2::new(400.0, 0.0), 0.0, 300.0));
         assert!(!inside_turn(Vec2::new(0.0, 2.5 * r), 0.0, 300.0));
         assert!(!inside_turn(Vec2::new(-400.0, 0.0), 0.0, 300.0));
+    }
+
+    #[test]
+    fn nobody_gets_out_on_somebody_lying_there() {
+        let places = || (0..6).map(|n| (Vec2::new(n as f32 * 55.0, 0.0), 0.0));
+        let mut lying = Vec::new();
+        for n in 0..3 {
+            let (at, _) = nth_clear(places(), &lying, 0).unwrap();
+            assert_eq!(at.x, n as f32 * 55.0);
+            lying.push(at);
+        }
+        // the crew keeps apart as well, and a full row has no place left
+        assert_eq!(nth_clear(places(), &lying, 1).unwrap().0.x, 220.0);
+        assert!(nth_clear(places(), &lying, 3).is_none());
     }
 
     #[test]
