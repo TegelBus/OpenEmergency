@@ -201,6 +201,14 @@ impl App {
         }
     }
 
+    /// Not much is left of them; whoever jumped is a patient already.
+    pub(super) fn hit_by_train(&mut self, id: u32) {
+        self.strike_down(id);
+        if let Some(p) = self.person_mut(id) {
+            p.health.life = p.health.life.min(200.0);
+        }
+    }
+
     /// Passers-by within `radius`, the nearest first.
     fn people_near(&self, at: V2, radius: f32) -> Vec<u32> {
         let mut near: Vec<(f32, u32)> = self

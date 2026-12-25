@@ -444,6 +444,9 @@ pub struct Requests {
     /// Actors to take off the map.
     pub remove: Vec<i64>,
     pub explode: Vec<i64>,
+    /// Engines and the wagons they pull from now on, and wagons left alone.
+    pub couple: Vec<(i64, i64)>,
+    pub uncouple: Vec<i64>,
     /// Who has to follow which path of the map.
     pub follow: Vec<(u32, usize, Option<f32>)>,
     /// Sound zones and how loud they are now.

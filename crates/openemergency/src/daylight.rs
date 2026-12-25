@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use oe_assets::house::Show;
+use oe_assets::world::Lamp;
 use oe_assets::{Texture, WorldAsset};
 use oe_formats::e4p::Shines;
 
@@ -113,6 +114,11 @@ impl Sky {
         sky.snow = weather.snow.shown();
         sky.fog = weather.fog.shown();
         sky.storm = weather.storm.shown();
+        // clouds: less sun, softer shadows
+        let clouds = (sky.fog.max(sky.rain * 1.6)).min(1.0);
+        sky.shade += sky.sun * clouds * 0.3;
+        sky.sun *= 1.0 - clouds * 0.75;
+        sky.level *= 1.0 - clouds * 0.15;
         if let Some(c) = weather.fog_color {
             sky.fog_color = Vec3::from(c) / 255.0;
         }
@@ -213,30 +219,46 @@ impl Lamps {
             if !on || !there {
                 continue;
             }
-            let flash = l.flash;
-            let place = |p: [f32; 3]| lamp.transform.transform_point3(Vec3::from(p));
-            if let Some((map, corners)) = &l.pool {
-                if let Some(map) = world.lightmaps.get(map) {
-                    let what = Pool {
-                        corners: corners.map(place),
-                        color: rgb(l.color),
-                        map: map.clone(),
-                    };
-                    self.pools.push(Burning { what, flash });
-                }
-            }
-            if l.corona {
-                let what = Corona {
-                    position: place(l.offset),
-                    color: lamp.glow.map(|c| c * 1.1),
-                    size: l.corona_size.clamp(4.0, 200.0) * 0.6,
-                };
-                self.coronas.push(Burning { what, flash });
-            }
-            let faces = l.panes.iter();
-            panes.extend(faces.map(|(c, p)| (rgb(*c), p.iter().map(|p| place(*p)).collect())));
+            self.put_on(world, lamp, &mut panes);
         }
         self.panes = Arc::new(panes);
+    }
+
+    /// Exactly those that `on` says.
+    pub fn of(world: &WorldAsset, on: impl Fn(&Lamp) -> bool) -> Lamps {
+        let mut lamps = Lamps::default();
+        let mut panes = Vec::new();
+        for lamp in world.lamps.iter().filter(|l| on(l)) {
+            lamps.put_on(world, lamp, &mut panes);
+        }
+        lamps.panes = Arc::new(panes);
+        lamps
+    }
+
+    fn put_on(&mut self, world: &WorldAsset, lamp: &Lamp, panes: &mut Vec<(Vec3, Vec<Vec3>)>) {
+        let l = &lamp.light;
+        let flash = l.flash;
+        let place = |p: [f32; 3]| lamp.transform.transform_point3(Vec3::from(p));
+        if let Some((map, corners)) = &l.pool {
+            if let Some(map) = world.lightmaps.get(map) {
+                let what = Pool {
+                    corners: corners.map(place),
+                    color: rgb(l.color),
+                    map: map.clone(),
+                };
+                self.pools.push(Burning { what, flash });
+            }
+        }
+        if l.corona {
+            let what = Corona {
+                position: place(l.offset),
+                color: lamp.glow.map(|c| c * 1.1),
+                size: l.corona_size.clamp(4.0, 200.0) * 0.6,
+            };
+            self.coronas.push(Burning { what, flash });
+        }
+        let faces = l.panes.iter();
+        panes.extend(faces.map(|(c, p)| (rgb(*c), p.iter().map(|p| place(*p)).collect())));
     }
 
     pub fn draw(&self, time: f32, pools: &mut Vec<Pool>, coronas: &mut Vec<Corona>) {

@@ -24,6 +24,9 @@ pub struct Save {
     time: f32,
     #[serde(default)]
     clock: Option<f32>,
+    /// Which weather, and for how long still.
+    #[serde(default)]
+    weather: Option<(usize, f32)>,
     next_id: u32,
     next_incident: f32,
     money: i64,
@@ -355,6 +358,11 @@ impl App {
             title: self.map_title.clone(),
             time: self.sim_time,
             clock: Some(self.state.clock),
+            weather: self
+                .street
+                .climate
+                .kind
+                .map(|k| (k, self.street.climate.left)),
             next_id: self.next_id,
             next_incident: self.next_incident,
             money: self.hud.money,
@@ -672,6 +680,10 @@ impl App {
         if let Some(c) = save.clock {
             self.state.clock = c;
         }
+        if let Some((kind, left)) = save.weather {
+            self.street.climate = super::sky::Changing::resume(kind, left);
+        }
+        self.prepare_train();
         self.toast(match missing {
             0 => "Game loaded".to_string(),
             n => format!("Game loaded; {n} units could not be placed"),

@@ -31,6 +31,9 @@ mod campaign;
 pub mod crane;
 #[path = "crew_panel.rs"]
 mod crew_panel;
+/// Traffic lights, level crossings and trains.
+#[path = "crossings.rs"]
+mod crossings;
 #[path = "deeds.rs"]
 mod deeds;
 #[path = "dozer.rs"]
@@ -1210,6 +1213,7 @@ impl App {
         self.hud.textures.clear();
         self.name_map_objects();
         self.spawn_map_actors();
+        self.prepare_train();
         self.stage_crashes();
         self.hide_props();
         self.groups = Default::default();
@@ -1741,6 +1745,12 @@ impl App {
             if let Some(m) = requests.music {
                 self.audio.soundtrack(&vfs, &m);
             }
+        }
+        for (engine, wagon) in requests.couple {
+            self.couple(engine, wagon);
+        }
+        for wagon in requests.uncouple {
+            self.uncouple(wagon);
         }
         if let Some(l) = requests.music_level {
             self.audio.music_level(l);
@@ -2578,7 +2588,10 @@ impl App {
                 Action::Disappear(_) => self.persons[pi].hidden = true,
                 Action::EquipWeapon(on) => {
                     let pistol = self.consts.as_mut().and_then(|c| c.get("EQUIP_PISTOL"));
-                    self.persons[pi].equipment = if *on { pistol.unwrap_or(0) } else { 0 };
+                    let p = &mut self.persons[pi];
+                    p.equipment = if *on { pistol.unwrap_or(0) } else { 0 };
+                    // no longer aiming either
+                    p.busy_anim = None;
                 }
                 Action::Aim(on) => self.persons[pi].aiming = *on,
                 Action::SendPeople(r, to) => self.send_people(pi, *r, *to),
@@ -2920,10 +2933,11 @@ impl App {
         self.incidents(dt);
         let gaps = units::gaps(&self.vehicles);
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
-            let gap = match street::barrier_gap(v, &self.dummies) {
-                Some(b) => Some(gap.map_or(b, |g| g.min(b))),
-                None => gap,
-            };
+            let more = [
+                street::barrier_gap(v, &self.dummies),
+                self.street.signals.gap(v),
+            ];
+            let gap = more.into_iter().flatten().chain(gap).reduce(f32::min);
             v.update(dt, &world.map, gap);
         }
         self.fly(dt);
@@ -2940,6 +2954,7 @@ impl App {
         }
         self.crane_step(dt);
         self.carry_loads();
+        self.crossings_step(dt);
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world, dt);
         self.update_street(dt);
@@ -3675,6 +3690,9 @@ impl App {
             scene.lightmaps = w.lightmaps.clone();
         }
         scene.panes = self.lamps.panes.clone();
+        let signals = &self.street.signals.lamps;
+        scene.signals = signals.panes.clone();
+        signals.draw(self.sim_time, &mut scene.pools, &mut scene.coronas);
         self.lamps
             .draw(self.sim_time, &mut scene.pools, &mut scene.coronas);
         self.fires.draw(&mut scene.particles);
@@ -3783,7 +3801,14 @@ impl App {
         self.update_audio(dt, self.paused || self.paused_by_speed || waits);
 
         let renderer = self.world_renderer.clone();
-        let camera = self.camera;
+        let mut camera = self.camera;
+        if self.street.quake > 0.0 && !self.paused {
+            // the earth shakes
+            let t = self.sim_time;
+            let much = 14.0 * self.street.quake.min(1.0);
+            let by = Vec3::new((t * 47.0).sin(), (t * 39.0).cos(), (t * 53.0).sin() * 0.6);
+            camera.target += by * much;
+        }
         let opts = WorldDrawOptions {
             fog: self.fog,
             shadows: self.shadows,

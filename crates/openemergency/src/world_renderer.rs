@@ -169,6 +169,8 @@ pub struct FrameScene {
     pub pools: Vec<Pool>,
     /// Lit windows: colour and corners.
     pub panes: Arc<Vec<(Vec3, Vec<Vec3>)>>,
+    /// The same of traffic lights, which change all the time.
+    pub signals: Arc<Vec<(Vec3, Vec<Vec3>)>>,
     /// Pictures for the pools, by file name.
     pub lightmaps: Arc<HashMap<String, Arc<Texture>>>,
     pub sky: Sky,
@@ -245,7 +247,7 @@ pub struct WorldRenderer {
     lamplight: Option<LightMap>,
     lamplight_tried: bool,
     /// Lit windows, and the list they were made from.
-    panes: Option<(usize, Option<Mesh>)>,
+    panes: [Option<(usize, Option<Mesh>)>; 2],
     post: Option<crate::post::PostFx>,
     post_tried: bool,
     anisotropy: Option<f32>,
@@ -914,7 +916,7 @@ impl WorldRenderer {
             shadow_tried: false,
             lamplight: None,
             lamplight_tried: false,
-            panes: None,
+            panes: [None, None],
             post: None,
             post_tried: false,
             anisotropy,
@@ -1279,14 +1281,20 @@ impl WorldRenderer {
         Some(half)
     }
 
-    unsafe fn draw_panes(&mut self, gl: &glow::Context, scene: &FrameScene, glow: f32) {
-        let key = Arc::as_ptr(&scene.panes) as usize;
-        if self.panes.as_ref().is_none_or(|p| p.0 != key) {
-            if let Some((_, Some(m))) = self.panes.take() {
+    unsafe fn draw_panes(
+        &mut self,
+        gl: &glow::Context,
+        kind: usize,
+        panes: &Arc<Vec<(Vec3, Vec<Vec3>)>>,
+        glow: f32,
+    ) {
+        let key = Arc::as_ptr(panes) as usize;
+        if self.panes[kind].as_ref().is_none_or(|p| p.0 != key) {
+            if let Some((_, Some(m))) = self.panes[kind].take() {
                 delete_mesh(gl, &m);
             }
             let mut q: (Vec<[f32; 8]>, Vec<u32>) = Default::default();
-            for (c, points) in scene.panes.iter() {
+            for (c, points) in panes.iter() {
                 let base = q.0.len() as u32;
                 q.0.extend(
                     points
@@ -1300,9 +1308,9 @@ impl WorldRenderer {
                 true => None,
                 false => upload_mesh(gl, &q.0, &q.1),
             };
-            self.panes = Some((key, mesh));
+            self.panes[kind] = Some((key, mesh));
         }
-        let Some((_, Some(m))) = &self.panes else {
+        let Some((_, Some(m))) = &self.panes[kind] else {
             return;
         };
         let loc = |name: &str| gl.get_uniform_location(self.program, name);
@@ -1570,7 +1578,9 @@ impl WorldRenderer {
             // objects and vehicles
             self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
 
-            self.draw_panes(gl, scene, if enhanced { 1.3 } else { 1.0 });
+            let glow = if enhanced { 1.3 } else { 1.0 };
+            self.draw_panes(gl, 0, &scene.panes, glow);
+            self.draw_panes(gl, 1, &scene.signals, glow);
             gl.uniform_1_f32(loc("u_glow").as_ref(), glow);
 
             // water, blended over everything below it
@@ -1781,8 +1791,10 @@ impl WorldRenderer {
             if let Some(mut p) = self.post.take() {
                 p.destroy(gl);
             }
-            if let Some((_, Some(m))) = self.panes.take() {
-                delete_mesh(gl, &m);
+            for (_, m) in self.panes.iter_mut().filter_map(Option::take) {
+                if let Some(m) = m {
+                    delete_mesh(gl, &m);
+                }
             }
             if let Some(l) = self.lamplight.take() {
                 gl.delete_framebuffer(l.fbo);

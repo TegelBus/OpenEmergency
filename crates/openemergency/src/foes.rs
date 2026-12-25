@@ -55,6 +55,10 @@ impl Weapon {
         }
     }
 
+    fn deadly(self) -> bool {
+        !matches!(self, Weapon::Fists | Weapon::Stones)
+    }
+
     pub(super) fn animation(self) -> &'static str {
         match self {
             Weapon::Gun => "pistolshoot",
@@ -225,7 +229,8 @@ impl App {
         }
     }
 
-    /// Officers with a weapon in their hands shoot back.
+    /// Officers with a weapon in their hands shoot at whoever is a danger to
+    /// life; fists and stones are no reason to.
     pub(super) fn cover(&mut self) {
         let weapon = |app: &App, e: i64| {
             let c = app.consts.as_ref();
@@ -250,7 +255,7 @@ impl App {
             let foe = self
                 .persons
                 .iter()
-                .filter(|q| q.danger.is_some_and(|d| d.weapon != Weapon::Stones))
+                .filter(|q| q.danger.is_some_and(|d| d.weapon.deadly()))
                 .filter(|q| q.on_foot() && !q.is_down() && !q.hidden && q.arrested_by.is_none())
                 .filter(|q| q.held <= 0.0 && q.house.map(|h| h.0) == house)
                 .map(|q| (q.id, q.position.distance(me)))

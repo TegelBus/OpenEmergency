@@ -34,6 +34,8 @@ struct Source {
 #[derive(Default)]
 pub struct Street {
     pub params: crate::events::Params,
+    pub signals: crossings::Signals,
+    pub climate: super::sky::Changing,
     /// Can be walked to from the road.
     reachable: Vec<bool>,
     gates: Vec<V2>,
@@ -170,6 +172,8 @@ impl Street {
             .collect();
         Street {
             params: crate::events::Params::load(vfs, mode),
+            signals: crossings::Signals::of(&world.map),
+            climate: Default::default(),
             reachable,
             gates,
             head_start: sources.iter().filter(|s| !s.cars).count().min(WALKERS / 2),
@@ -967,6 +971,10 @@ impl App {
         p.work = 0.0;
         if let Some(t) = self.person_mut(target) {
             t.arrested_by = Some(pid);
+            // on their feet, whatever they were at
+            t.stop();
+            t.actions.clear();
+            t.busy_anim = None;
             t.ambient = false;
             t.pace = 1.0;
             t.danger = None;

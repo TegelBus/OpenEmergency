@@ -12,7 +12,7 @@ use oe_assets::{ModelAsset, VehicleAsset, WorldAsset};
 use oe_formats::e4m::Map;
 
 use crate::fire::OBJECT_ID_BASE;
-use crate::world_renderer::{DynamicModel, FrameScene};
+use crate::world_renderer::{DynamicModel, FrameScene, SkinnedModel};
 
 /// `Flags` bits of object prototypes, found by comparing the prototypes that
 /// have them (bushes and trees can be cut, wrecks can be lifted, …).
@@ -45,6 +45,8 @@ pub struct Thing {
     pub moved: bool,
     /// How full of air it is, for jump pads: 0 to 1.
     pub blown: f32,
+    /// The way a gate moves, and since how many seconds.
+    pub pose: Option<(&'static str, f32)>,
     models: Vec<(Arc<ModelAsset>, Mat4)>,
     instances: Range<usize>,
     /// What it blocks, where it stands now.
@@ -211,6 +213,7 @@ impl Things {
                 hidden: false,
                 moved: false,
                 blown: 1.0,
+                pose: None,
                 models,
                 instances: s.instances.clone(),
                 blocks: s.blocks.clone(),
@@ -240,6 +243,7 @@ impl Things {
             hidden: false,
             moved: true,
             blown: 1.0,
+            pose: None,
             models: asset
                 .parts
                 .iter()
@@ -376,6 +380,29 @@ impl Things {
         }
     }
 
+    /// Show object `id` moving (`open` or `close`), or as the map has it.
+    pub fn set_pose(&mut self, id: i64, pose: Option<(&'static str, f32)>) {
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        let t = &mut self.list[i];
+        if t.moved || t.hidden || t.pose.is_none() && pose.is_none() {
+            return;
+        }
+        let was = t.pose.is_some();
+        t.pose = pose;
+        if was != pose.is_some() {
+            // drawn on its own while it moves
+            let all = Arc::make_mut(&mut self.hidden);
+            for n in t.instances.clone() {
+                match pose.is_some() {
+                    true => all.insert(n),
+                    false => all.remove(&n),
+                };
+            }
+        }
+    }
+
     /// Don't draw these models of the map any more.
     pub fn hide(&mut self, instances: &[usize]) {
         Arc::make_mut(&mut self.hidden).extend(instances.iter().copied());
@@ -402,6 +429,23 @@ impl Things {
 
     pub fn draw(&self, scene: &mut FrameScene) {
         scene.hidden = self.hidden.clone();
+        for t in self.list.iter().filter(|t| t.pose.is_some() && !t.moved) {
+            let Some((name, time)) = t.pose else { continue };
+            for (model, local) in &t.models {
+                let transform = t.transform * *local;
+                match model.posed(name, time * 1000.0, false) {
+                    Some(surfaces) => scene.skinned.push(SkinnedModel {
+                        model: model.clone(),
+                        surfaces,
+                        transform,
+                    }),
+                    None => scene.dynamic.push(DynamicModel {
+                        model: model.clone(),
+                        transform,
+                    }),
+                }
+            }
+        }
         for t in self.list.iter().filter(|t| t.moved && !t.gone && !t.hidden) {
             let air = Mat4::from_scale(Vec3::new(1.0, 1.0, t.blown));
             for (model, local) in &t.models {
@@ -487,6 +531,7 @@ mod tests {
             hidden: false,
             moved: false,
             blown: 1.0,
+            pose: None,
             models: Vec::new(),
             instances: 4..6,
             blocks: vec![Footprint {

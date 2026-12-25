@@ -80,6 +80,33 @@ impl App {
         }
     }
 
+    /// A sound that goes on until [`App::stop_sound`].
+    pub(super) fn keep_sounding(&mut self, path: &str, at: Vec3) -> i64 {
+        let id = self.next_sound;
+        self.next_sound += 1;
+        self.sound_request(crate::audio::SoundRequest::Play {
+            id,
+            path: path.into(),
+            at: Some(at),
+            looped: true,
+        });
+        id
+    }
+
+    pub(super) fn stop_sound(&mut self, id: i64) {
+        self.sound_request(crate::audio::SoundRequest::Stop(id));
+    }
+
+    pub(super) fn attach_sound(&mut self, id: i64, actor: u32) {
+        self.sound_request(crate::audio::SoundRequest::Attach(id, actor as i64));
+    }
+
+    fn sound_request(&mut self, r: crate::audio::SoundRequest) {
+        if let Some(vfs) = self.vfs.clone() {
+            self.audio.request(&vfs, r);
+        }
+    }
+
     pub(super) fn effect_at(&mut self, name: &str, at: Vec3) {
         if let Some(vfs) = self.vfs.clone() {
             self.fires.effect(&vfs, name, at);

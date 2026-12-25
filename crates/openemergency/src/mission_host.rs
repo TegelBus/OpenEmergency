@@ -1093,13 +1093,22 @@ impl ScriptWorld<'_> {
             | "RemoveRouterObject"
             | "SetStoneThrowLifeDuration"
             | "ClearReceivedEnergies"
-            | "AddTrainWaggon"
             | "SetSpeed"
             | "Restart"
             | "PauseParticleEffectChild"
             | "EnableCommand" => Value::Void,
             "IsResorting" | "IsPathPaused" | "WasStoppedByRoadblock" | "IsPolarBear" => {
                 Value::Bool(false)
+            }
+            "AddTrainWaggon" => {
+                let wagon = args.first().map_or(-1, |v| v.handle_id());
+                self.requests.couple.push((id, wagon));
+                Value::Void
+            }
+            "RemoveTrainWaggon" => {
+                let wagon = args.first().map_or(-1, |v| v.handle_id());
+                self.requests.uncouple.push(wagon);
+                Value::Void
             }
             "SetContaminationArea" => {
                 self.mission.poison.insert(id, float(args, 1));

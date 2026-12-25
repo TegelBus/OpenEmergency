@@ -37,6 +37,38 @@ pub(super) fn time_of_day(text: &str) -> Option<f32> {
     Some((h * 3600.0 + m * 60.0).rem_euclid(86400.0))
 }
 
+/// The weather of free play: what it is now, for how long still, and what
+/// it was before.
+#[derive(Debug, Clone, Default)]
+pub struct Changing {
+    /// Index into the climate of the parameters.
+    pub kind: Option<usize>,
+    pub left: f32,
+    age: f32,
+    from: Weather,
+}
+
+impl Changing {
+    /// (test) this one, from now on.
+    pub fn start(kind: usize) -> Changing {
+        Changing {
+            kind: Some(kind),
+            left: 1e6,
+            ..Default::default()
+        }
+    }
+
+    /// As it was when the game was saved.
+    pub fn resume(kind: usize, left: f32) -> Changing {
+        Changing {
+            kind: Some(kind),
+            left,
+            age: 1e6,
+            from: Weather::default(),
+        }
+    }
+}
+
 impl App {
     /// The clock and the weather the map starts with.
     pub(super) fn set_sky(&mut self, state: &mut MissionState) {
@@ -76,8 +108,69 @@ impl App {
         self.lamps = Default::default();
     }
 
+    /// In free play the weather changes by itself.
+    fn change_weather(&mut self, dt: f32) {
+        if !self.freeplay || self.street.params.climate.is_empty() {
+            return;
+        }
+        let climate = &self.street.params.climate;
+        let now = &mut self.street.climate;
+        let find = |name: &str| climate.iter().position(|c| c.name == name);
+        let dice = self.incident_rng.f();
+        let next = match now.kind.filter(|k| *k < climate.len()) {
+            None => find(&self.street.params.first_weather).or(Some(0)),
+            Some(_) if now.left > dt => None,
+            Some(k) => {
+                let all = &climate[k].next;
+                let mut at = dice * all.iter().map(|n| n.1).sum::<f32>();
+                let to = all.iter().find(|n| {
+                    at -= n.1;
+                    at <= 0.0
+                });
+                to.and_then(|n| find(&n.0)).or(Some(k))
+            }
+        };
+        now.left -= dt;
+        if let Some(k) = next {
+            let c = &climate[k];
+            // it is there at once when the game starts
+            now.age = if now.kind.is_none() { c.change } else { 0.0 };
+            now.kind = Some(k);
+            now.left = c.change + c.min + (c.max - c.min).max(0.0) * self.incident_rng.f();
+            now.from = self.state.weather;
+            println!("weather: {}", c.name);
+        }
+        now.age += dt;
+        let Some(c) = now.kind.map(|k| &climate[k]) else {
+            return;
+        };
+        let k = (now.age / c.change.max(0.1)).clamp(0.0, 1.0);
+        let go = |from: Level, to: f32| Level {
+            amount: from.shown() + (to - from.shown()) * k,
+            visible: true,
+        };
+        let from = now.from;
+        let tint = from.fog_color.unwrap_or(c.fog_color);
+        // no fog, no colour
+        let tint = if from.fog.shown() > 0.0 {
+            tint
+        } else {
+            c.fog_color
+        };
+        let to = if c.fog > 0.0 { c.fog_color } else { tint };
+        self.state.weather = Weather {
+            rain: go(from.rain, c.rain),
+            snow: go(from.snow, 0.0),
+            fog: go(from.fog, c.fog),
+            flash: go(from.flash, c.flash),
+            storm: go(from.storm, c.storm),
+            fog_color: Some(std::array::from_fn(|i| tint[i] + (to[i] - tint[i]) * k)),
+        };
+    }
+
     /// Time goes by for the clock, the lamps and the lightning.
     pub(super) fn sky_step(&mut self, dt: f32) {
+        self.change_weather(dt);
         if self.run.is_none() {
             self.state.pass_time(dt);
         }

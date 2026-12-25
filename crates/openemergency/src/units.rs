@@ -99,6 +99,8 @@ pub struct Vehicle {
     pub garage: Option<(Vec2, f32)>,
     /// A thief drives it.
     pub stolen: bool,
+    /// Part of a train: it goes where the line goes.
+    pub on_rails: bool,
     /// Seconds spent waiting (traffic) or cleared (wreck).
     pub waiting: f32,
     /// Seconds held up by a vehicle in front.
@@ -256,6 +258,7 @@ impl Vehicle {
             from_base: None,
             garage: None,
             stolen: false,
+            on_rails: false,
             waiting: 0.0,
             held: 0.0,
             held_up: 0.0,
@@ -372,7 +375,7 @@ impl Vehicle {
 
     /// `gap`: free distance to the vehicle in front, if any.
     pub fn update(&mut self, dt: f32, map: &Map, gap: Option<f32>) {
-        if self.flies || self.loaded_on.is_some() {
+        if self.flies || self.on_rails || self.loaded_on.is_some() {
             // moved by the app
             return;
         }

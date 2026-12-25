@@ -588,6 +588,31 @@ impl App {
                 },
                 None => "not found".into(),
             },
+            "weather" => {
+                let all = &self.street.params.climate;
+                match all.iter().position(|c| c.name == rest) {
+                    Some(k) => {
+                        self.street.climate = super::sky::Changing::start(k);
+                        String::new()
+                    }
+                    None => format!("no {rest}"),
+                }
+            }
+            "traffic" => {
+                let cars: Vec<_> = self.vehicles.iter().filter(|v| v.ambient).collect();
+                let mut slow: Vec<_> = cars.iter().filter(|v| v.waiting > 10.0).collect();
+                slow.sort_by(|a, b| b.waiting.total_cmp(&a.waiting));
+                let worst = slow.iter().take(6);
+                let worst: Vec<String> = worst
+                    .map(|v| format!("{} at {:.0} {:.0}s", v.id, v.position, v.waiting))
+                    .collect();
+                format!(
+                    "{} cars, {} wait: {}",
+                    cars.len(),
+                    slow.len(),
+                    worst.join(", ")
+                )
+            }
             "look" => match self.play_find(rest) {
                 Some((_, at)) => {
                     self.test_look = Some(at.truncate());
