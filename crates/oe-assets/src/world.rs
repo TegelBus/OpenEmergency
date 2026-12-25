@@ -31,6 +31,25 @@ pub struct Instance {
     pub show: Show,
 }
 
+/// How light falls on a model, by the prototype it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// Plants: the same light from all sides (`PureAmbient`).
+    pub even: bool,
+    pub casts_shadow: bool,
+    pub gets_shadow: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            even: false,
+            casts_shadow: true,
+            gets_shadow: true,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WorldStats {
     pub objects: usize,
@@ -70,6 +89,8 @@ pub struct WorldAsset {
     /// Decals by texture: vertices and indices, on the ground.
     pub decals: Vec<DecalBatch>,
     pub models: Vec<Arc<ModelAsset>>,
+    /// Of those that are not lit in the usual way.
+    pub looks: HashMap<usize, Look>,
     pub instances: Vec<Instance>,
     /// One for every map object that is not a house or an actor.
     /// Who may be in which kind of area.
@@ -294,6 +315,7 @@ struct Loader<'a> {
     protos: HashMap<String, Option<Arc<ProtoInfo>>>,
     model_index: HashMap<String, Option<usize>>,
     models: Vec<Arc<ModelAsset>>,
+    looks: HashMap<usize, Look>,
     lamps: Vec<Lamp>,
     /// The object of the map being placed.
     object: usize,
@@ -351,6 +373,16 @@ impl Loader<'_> {
                     .model_name()
                     .map(str::to_string)
                     .and_then(|m| self.model(&m));
+                let set = |name| proto.int(name).map(|v| v != 0);
+                let even = set("PureAmbient") == Some(true);
+                let look = Look {
+                    even,
+                    casts_shadow: set("CastShadow") != Some(false),
+                    gets_shadow: !even || set("ReceiveShadow") != Some(false),
+                };
+                if let Some(m) = model.filter(|_| look != Look::default()) {
+                    self.looks.entry(m).or_insert(look);
+                }
                 let parts = proto
                     .parts()
                     .into_iter()
@@ -606,6 +638,7 @@ pub fn load_world(
         protos: HashMap::new(),
         model_index: HashMap::new(),
         models: Vec::new(),
+        looks: HashMap::new(),
         lamps: Vec::new(),
         object: 0,
         stats: WorldStats::default(),
@@ -809,6 +842,7 @@ pub fn load_world(
         ground_mips,
         decals,
         models: loader.models,
+        looks: loader.looks,
         instances,
         scenery,
         buildings,

@@ -54,6 +54,17 @@ impl App {
             let id = *self.selected_ids().first()?;
             return Some((id as i64, self.place_of(id)?.w_axis.truncate()));
         }
+        // the car somebody stole
+        if what == "stolen" {
+            let v = self.vehicles.iter().find(|v| v.stolen)?;
+            return Some((v.id as i64, v.position.extend(v.transform.w_axis.z)));
+        }
+        // and where it will be in a moment
+        if what == "ahead" {
+            let v = self.vehicles.iter().find(|v| v.stolen)?;
+            let at = v.path.get(v.next + 7).or(v.path.last())?;
+            return Some((FLOOR_ID, at.extend(0.0)));
+        }
         // what the first event is about
         if what == "event" {
             let i = self.street.incidents.first()?;

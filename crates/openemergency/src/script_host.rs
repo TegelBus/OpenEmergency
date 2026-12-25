@@ -2889,7 +2889,12 @@ impl ScriptWorld<'_> {
             "HasEnclosedPerson" => {
                 Value::Bool(self.persons.iter().any(|p| p.trapped_in == Some(vid)))
             }
-            "IsCivilCar" => Value::Bool(self.vehicles[i].ambient || self.vehicles[i].wreck),
+            "IsCivilCar" => {
+                // VT_NOSQUAD, VT_TAXI, VT_BUS, VT_DRIVERCAR
+                let v = &self.vehicles[i];
+                let kind = [0, 25, 26, 27].contains(&v.asset.task_type);
+                Value::Bool(v.ambient || v.wreck || v.stolen || kind && !v.selectable)
+            }
             "IsLightOn" | "IsSearchlightOn" => Value::Bool(self.vehicles[i].light_on),
             "EnableBlueLights" => {
                 self.vehicles[i].blue_lights = args.first().is_none_or(|v| v.truthy());

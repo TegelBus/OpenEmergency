@@ -225,6 +225,7 @@ pub struct WorldRenderer {
     terrain: Vec<TerrainCell>,
     terrain_textures: Vec<glow::Texture>,
     models: Vec<Vec<GpuSurface>>,
+    looks: HashMap<usize, oe_assets::Look>,
     water: Option<Mesh>,
     /// per model: (transform, bounding sphere) of each instance
     instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show, usize)>>,
@@ -299,6 +300,7 @@ uniform int u_use_tex;
 uniform int u_alpha_test;
 uniform int u_shadow_on;
 uniform float u_spec;
+uniform int u_even;         // 1: the same light from all sides, 2: no shadow on it
 uniform vec4 u_color;
 uniform vec3 u_eye;
 uniform vec3 u_sun;
@@ -434,8 +436,9 @@ void main() {
   float len = length(v_normal);
   vec3 n = len > 0.0001 ? v_normal / len : vec3(0.0, 0.0, 1.0);
   if (!gl_FrontFacing) n = -n;
+  if (u_even > 0) n = vec3(0.0, 0.0, 1.0);
   float ndl = max(dot(n, u_sun), 0.0);
-  float sun = sun_visible(v_world, ndl);
+  float sun = u_even == 2 ? 1.0 : sun_visible(v_world, ndl);
   vec3 ambient = mix(u_amb_ground, u_amb_sky, n.z * 0.5 + 0.5);
   vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun + lamplight(v_world, n));
   if (u_spec > 0.0) {
@@ -899,6 +902,7 @@ impl WorldRenderer {
             terrain: Vec::new(),
             terrain_textures: Vec::new(),
             models: Vec::new(),
+            looks: HashMap::new(),
             water: None,
             instances: Vec::new(),
             textures: HashMap::new(),
@@ -1007,6 +1011,7 @@ impl WorldRenderer {
         if !world.water.1.is_empty() {
             self.water = upload_mesh(gl, &world.water.0, &world.water.1);
         }
+        self.looks = world.looks.clone();
         self.instances = vec![Vec::new(); world.models.len()];
         for (i, inst) in world.instances.iter().enumerate() {
             self.instances[inst.model].push((
@@ -1066,6 +1071,7 @@ impl WorldRenderer {
         shadow_pass: bool,
     ) -> usize {
         let loc = |name: &str| gl.get_uniform_location(self.program, name);
+        let u_even = loc("u_even");
         let (u_model, u_use_tex, u_alpha, u_spec) = (
             loc("u_model"),
             loc("u_use_tex"),
@@ -1080,7 +1086,11 @@ impl WorldRenderer {
         };
         let mut drawn = 0;
         gl.uniform_1_f32(u_spec.as_ref(), 0.0);
-        for (surfaces, instances) in self.models.iter().zip(&self.instances) {
+        for (n, (surfaces, instances)) in self.models.iter().zip(&self.instances).enumerate() {
+            let look = self.looks.get(&n).copied().unwrap_or_default();
+            if shadow_pass && !look.casts_shadow {
+                continue;
+            }
             let visible: Vec<&Mat4> = instances
                 .iter()
                 .filter(|(_, s, show, i)| {
@@ -1097,6 +1107,12 @@ impl WorldRenderer {
                 continue;
             }
             drawn += visible.len();
+            let even = match (look.even, look.gets_shadow) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            };
+            gl.uniform_1_i32(u_even.as_ref(), even);
             for s in surfaces {
                 if shadow_pass && s.alpha && s.texture.is_none() {
                     continue;
@@ -1108,6 +1124,7 @@ impl WorldRenderer {
                 }
             }
         }
+        gl.uniform_1_i32(u_even.as_ref(), 0);
         gl.uniform_1_f32(u_spec.as_ref(), 0.35);
         for d in &scene.dynamic {
             let c = d.transform.transform_point3(Vec3::from(d.model.center()));

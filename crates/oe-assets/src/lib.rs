@@ -21,7 +21,7 @@ pub use vehicle::{
     glow_colour, load_vehicle, personnel_catalog, unit_catalog, Mover, PartKind, UnitEntry,
     VehicleAsset, VehicleDoor, VehicleLight, VehiclePart,
 };
-pub use world::{load_world, Instance, WorldAsset};
+pub use world::{load_world, Instance, Look, WorldAsset};
 
 #[derive(Debug, Error)]
 pub enum AssetError {

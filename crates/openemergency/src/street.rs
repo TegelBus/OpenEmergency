@@ -1252,7 +1252,9 @@ impl App {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for p in self.persons.iter().filter(|p| p.on_foot()) {
+        // also of those who are hidden: a mod does that with whoever became
+        // a branch piece on the ground
+        for p in self.persons.iter().filter(|p| p.in_vehicle.is_none()) {
             let Some(from) = p.hose.and_then(|h| self.hose_source(h)) else {
                 continue;
             };

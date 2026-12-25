@@ -756,7 +756,13 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
             vehicles[i].passing = (left > dt).then_some((id, left - dt));
         }
         vehicles[i].squeeze = (vehicles[i].squeeze - dt).max(0.0);
-        if held_for < if vehicles[i].ambient { 6.0 } else { 2.0 } {
+        // a thief who gets stuck between the police gives up the car first
+        let patience = match &vehicles[i] {
+            v if v.ambient => 6.0,
+            v if v.stolen => 4.0,
+            _ => 2.0,
+        };
+        if held_for < patience {
             continue;
         }
         let a = &vehicles[i];

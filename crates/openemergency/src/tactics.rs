@@ -364,7 +364,7 @@ impl App {
     pub(super) fn halt_vehicles(&mut self, pi: usize, radius: f32) -> bool {
         let me = self.persons[pi].position;
         for v in &mut self.vehicles {
-            if v.ambient && v.position.distance(me) < radius + v.half_length() {
+            if (v.ambient || v.stolen) && v.position.distance(me) < radius + v.half_length() {
                 v.held_up = 0.5;
             }
         }

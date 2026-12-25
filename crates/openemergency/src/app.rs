@@ -1137,7 +1137,8 @@ impl App {
             println!("units to order: {}", list.join(", "));
         }
         self.personnel = personnel_catalog(&vfs);
-        if self.mode().deluxe {
+        // whoever plays freely has a crew that has learned everything
+        if self.freeplay && mission.is_none() {
             for u in &mut self.personnel {
                 u.prototype = u.trained.clone();
             }
@@ -1432,7 +1433,9 @@ impl App {
         if v.flies {
             v.blue_lights = true;
             v.altitude = 700.0;
-            v.flight = Some((to, true));
+            // one that has no order to take off again stays in the air
+            let lands = v.asset.commands.iter().any(|c| c.starts_with("FlyTo"));
+            v.flight = Some((to, lands));
         } else if !v.drive_to(nav, to) {
             self.toast(format!("The {} can't get there", unit.name));
         }
