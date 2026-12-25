@@ -19,9 +19,9 @@ const QUICK: &str = "quicksave";
 pub struct Save {
     version: u32,
     #[serde(rename = "mod")]
-    active_mod: Option<String>,
-    map: String,
-    title: String,
+    pub(super) active_mod: Option<String>,
+    pub(super) map: String,
+    pub(super) title: String,
     time: f32,
     #[serde(default)]
     clock: Option<f32>,
@@ -34,9 +34,9 @@ pub struct Save {
     #[serde(default)]
     fleet: Option<HashMap<String, u32>>,
     #[serde(default)]
-    difficulty: crate::events::Difficulty,
+    pub(super) difficulty: crate::events::Difficulty,
     #[serde(default)]
-    challenge: bool,
+    pub(super) challenge: bool,
     /// The mission's script, and what scripts keep in the engine.
     #[serde(default)]
     run: Option<super::campaign::SavedRun>,
@@ -83,16 +83,16 @@ pub struct Save {
     groups: [Vec<u32>; 6],
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedState {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedState {
     user_data: i64,
     flags: Vec<String>,
     behaviour: Option<String>,
     children: std::collections::BTreeMap<String, bool>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedVehicle {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedVehicle {
     id: u32,
     name: String,
     unit: String,
@@ -157,8 +157,8 @@ struct SavedVehicle {
 }
 
 /// What earlier versions did not save.
-#[derive(Serialize, Deserialize)]
-struct MoreVehicle {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct MoreVehicle {
     orders: Vec<Action>,
     hidden: bool,
     script_speed: Option<f32>,
@@ -170,8 +170,8 @@ struct MoreVehicle {
     follow: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct MorePerson {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct MorePerson {
     orders: Vec<Action>,
     health: crate::persons::Health,
     unseen: bool,
@@ -194,8 +194,8 @@ struct MorePerson {
     talk: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedPerson {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedPerson {
     id: u32,
     name: String,
     unit: String,
@@ -255,8 +255,8 @@ struct SavedPerson {
 }
 
 /// A named map object that changed, or a road block.
-#[derive(Serialize, Deserialize)]
-struct SavedObject {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedObject {
     id: u32,
     name: String,
     position: [f32; 3],
@@ -914,12 +914,791 @@ impl App {
             self.street.climate = super::sky::Changing::resume(kind, left);
         }
         self.prepare_train();
+        self.net_broadcast_snapshot();
         self.toast(match missing {
             0 => "Game loaded".to_string(),
             n => format!("Game loaded; {n} units could not be placed"),
         });
     }
 
+    /// The whole running game as a gzip-compressed snapshot for a joining guest.
+    pub(super) fn snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let json = serde_json::to_vec(&self.snapshot()).map_err(|e| e.to_string())?;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&json).map_err(|e| e.to_string())?;
+        enc.finish().map_err(|e| e.to_string())
+    }
+
+    /// Unpack a gzip-compressed `Save` from the host (bounded to 32 MB).
+    pub(super) fn decode_snapshot(gz: &[u8]) -> Result<Save, String> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let mut raw = Vec::new();
+        GzDecoder::new(gz)
+            .take(32 * 1024 * 1024)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("bad snapshot ({e})"))?;
+        let save: Save = serde_json::from_slice(&raw).map_err(|e| format!("bad save ({e})"))?;
+        if save.version != VERSION {
+            return Err("snapshot version mismatch".into());
+        }
+        Ok(save)
+    }
+
+    /// Build a compressed `Changes` message with everything new, changed or gone
+    /// since `prev` (apart from smooth movement, which goes in `Moves`).
+    pub(super) fn build_changes(
+        &self,
+        prev: &mut SentWorld,
+        toasts: Vec<String>,
+        comments: Vec<(String, String)>,
+    ) -> Option<Vec<u8>> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let snap = self.snapshot();
+        let mut v_now = HashMap::with_capacity(snap.vehicles.len());
+        let mut changed_vehicles = Vec::new();
+        for (idx, mut sv) in snap.vehicles.into_iter().enumerate() {
+            let moving = self
+                .vehicles
+                .get(idx)
+                .is_some_and(|v| v.is_moving() || v.flight.is_some() || v.raid.is_some());
+            let mut key_v = sv.clone();
+            if moving {
+                key_v.position = [0.0, 0.0];
+                key_v.heading = 0.0;
+            } else {
+                key_v.position = [sv.position[0].round(), sv.position[1].round()];
+                key_v.heading = (sv.heading * 200.0).round() / 200.0;
+            }
+            key_v.path.clear();
+            key_v.next = 0;
+            key_v.energy = (sv.energy * 2.0).round() / 2.0;
+            if let Some(m) = &mut key_v.more {
+                m.orders.clear();
+                m.held_up = 0.0;
+                if let Some((_, t)) = &mut m.part_anim {
+                    *t = (*t / 200.0).round() * 200.0;
+                }
+            }
+            let key = serde_json::to_vec(&key_v).unwrap_or_default();
+            if prev.vehicles.get(&sv.id) != Some(&key) {
+                sv.path.clear();
+                sv.next = if moving { 1 } else { 0 };
+                changed_vehicles.push(sv.clone());
+            }
+            v_now.insert(sv.id, key);
+        }
+        let gone_vehicles: Vec<u32> = prev
+            .vehicles
+            .keys()
+            .filter(|id| !v_now.contains_key(id))
+            .copied()
+            .collect();
+        prev.vehicles = v_now;
+
+        let mut p_now = HashMap::with_capacity(snap.persons.len());
+        let mut changed_persons = Vec::new();
+        for (idx, mut sp) in snap.persons.into_iter().enumerate() {
+            let moving = self
+                .persons
+                .get(idx)
+                .is_some_and(|p| p.is_moving() || p.carried_by.is_some());
+            let mut key_p = sp.clone();
+            if moving {
+                key_p.position = [0.0, 0.0];
+                key_p.heading = 0.0;
+            } else {
+                key_p.position = [sp.position[0].round(), sp.position[1].round()];
+                key_p.heading = (sp.heading * 200.0).round() / 200.0;
+            }
+            key_p.path.clear();
+            key_p.next = 0;
+            key_p.stroll = None;
+            key_p.life = sp.life.round();
+            if let Some(m) = &mut key_p.more {
+                m.orders.clear();
+                m.health.life = m.health.life.round();
+                m.held = 0.0;
+                m.pause = 0.0;
+                m.nerves = Default::default();
+            }
+            let key = serde_json::to_vec(&key_p).unwrap_or_default();
+            if prev.persons.get(&sp.id) != Some(&key) {
+                sp.path.clear();
+                sp.next = if moving { 1 } else { 0 };
+                changed_persons.push(sp.clone());
+            }
+            p_now.insert(sp.id, key);
+        }
+        let gone_persons: Vec<u32> = prev
+            .persons
+            .keys()
+            .filter(|id| !p_now.contains_key(id))
+            .copied()
+            .collect();
+        prev.persons = p_now;
+
+        let take_if = |slot: &mut Vec<u8>, bytes: Vec<u8>| -> bool {
+            if *slot == bytes {
+                false
+            } else {
+                *slot = bytes;
+                true
+            }
+        };
+
+        let fleet = snap.fleet.and_then(|f| {
+            let b = serde_json::to_vec(&f).unwrap_or_default();
+            take_if(&mut prev.fleet, b).then_some(f)
+        });
+        let owners = {
+            let b = serde_json::to_vec(&self.state.owners).unwrap_or_default();
+            take_if(&mut prev.owners, b).then(|| self.state.owners.clone())
+        };
+        let open_houses = {
+            let b = serde_json::to_vec(&snap.open_houses).unwrap_or_default();
+            take_if(&mut prev.open_houses, b).then_some(snap.open_houses)
+        };
+        let locks = snap.locks.and_then(|l| {
+            let b = serde_json::to_vec(&l).unwrap_or_default();
+            take_if(&mut prev.locks, b).then_some(l)
+        });
+        let fires = {
+            let quantized: Vec<_> = snap
+                .fires
+                .iter()
+                .map(|f| (f.index, f.burning, f.burned_out, (f.temp * 10.0) as i32))
+                .collect();
+            let b = serde_json::to_vec(&quantized).unwrap_or_default();
+            take_if(&mut prev.fires, b).then_some(snap.fires)
+        };
+        let effects = {
+            let quantized: Vec<_> = snap
+                .effects
+                .iter()
+                .map(|e| (e.0, e.1, e.2, e.3 as i32))
+                .collect();
+            let b = serde_json::to_vec(&quantized).unwrap_or_default();
+            take_if(&mut prev.effects, b).then_some(snap.effects)
+        };
+        let incidents = {
+            let mut key_inc = snap.incidents.clone();
+            for i in &mut key_inc {
+                i.age = 0.0;
+                i.wait = 0.0;
+            }
+            let b = serde_json::to_vec(&key_inc).unwrap_or_default();
+            take_if(&mut prev.incidents, b).then_some(snap.incidents)
+        };
+        let objects = {
+            let b = serde_json::to_vec(&snap.objects).unwrap_or_default();
+            take_if(&mut prev.objects, b).then_some(snap.objects)
+        };
+        let things = {
+            let b =
+                serde_json::to_vec(&(&snap.things, &snap.lit, &snap.bridges)).unwrap_or_default();
+            take_if(&mut prev.things, b).then_some((snap.things, snap.lit, snap.bridges))
+        };
+
+        let scalars = (
+            snap.money,
+            snap.score,
+            snap.solved,
+            snap.arrests,
+            snap.rescued,
+            snap.clock.unwrap_or(0.0) as i32 / 5,
+            snap.weather.map(|w| w.0),
+        );
+        let scalars_changed = prev.scalars != Some(scalars);
+        prev.scalars = Some(scalars);
+
+        let any = scalars_changed
+            || !gone_vehicles.is_empty()
+            || !changed_vehicles.is_empty()
+            || !gone_persons.is_empty()
+            || !changed_persons.is_empty()
+            || fleet.is_some()
+            || owners.is_some()
+            || open_houses.is_some()
+            || locks.is_some()
+            || fires.is_some()
+            || effects.is_some()
+            || incidents.is_some()
+            || objects.is_some()
+            || things.is_some()
+            || !toasts.is_empty()
+            || !comments.is_empty();
+        if !any {
+            return None;
+        }
+
+        let changes = WorldChanges {
+            time: snap.time,
+            clock: snap.clock.unwrap_or(self.state.clock),
+            weather: snap.weather,
+            money: snap.money,
+            score: snap.score,
+            solved: snap.solved,
+            arrests: snap.arrests,
+            rescued: snap.rescued,
+            gone_vehicles,
+            vehicles: changed_vehicles,
+            gone_persons,
+            persons: changed_persons,
+            fleet,
+            owners,
+            open_houses,
+            locks,
+            fires,
+            effects,
+            incidents,
+            objects,
+            things,
+            toasts,
+            comments,
+        };
+        let json = serde_json::to_vec(&changes).ok()?;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&json).ok()?;
+        enc.finish().ok()
+    }
+
+    /// Record the current world as the baseline for future `Changes`.
+    pub(super) fn seed_sent_world(&self) -> SentWorld {
+        let mut s = SentWorld::default();
+        let _ = self.build_changes(&mut s, Vec::new(), Vec::new());
+        s
+    }
+
+    /// Apply a compressed `Changes` message on a watching guest.
+    /// Returns stationary `(time, id, is_person, pos, heading)` resting spots.
+    pub(super) fn apply_changes(&mut self, gz: &[u8]) -> Result<Vec<RestingSpot>, String> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let Some(world) = self.world.clone() else {
+            return Ok(Vec::new());
+        };
+        let mut raw = Vec::new();
+        GzDecoder::new(gz)
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("bad changes ({e})"))?;
+        let c: WorldChanges =
+            serde_json::from_slice(&raw).map_err(|e| format!("bad changes json ({e})"))?;
+
+        self.state.clock = c.clock;
+        if let Some((kind, left)) = c.weather {
+            if self.street.climate.kind != Some(kind) {
+                self.street.climate = super::sky::Changing::resume(kind, left);
+            }
+        }
+        self.hud.money = c.money;
+        self.street.score = c.score;
+        self.street.solved = c.solved;
+        self.street.arrests = c.arrests;
+        self.rescued = c.rescued;
+
+        for id in &c.gone_vehicles {
+            self.deselect(*id);
+        }
+        if !c.gone_vehicles.is_empty() {
+            self.vehicles.retain(|v| !c.gone_vehicles.contains(&v.id));
+            self.forget_gone_vehicles();
+        }
+        for id in &c.gone_persons {
+            self.deselect(*id);
+        }
+        if !c.gone_persons.is_empty() {
+            self.persons.retain(|p| !c.gone_persons.contains(&p.id));
+        }
+
+        let mut resting = Vec::new();
+        for s in c.vehicles {
+            let moving = s.next > 0;
+            let pos = s.position;
+            let heading = s.heading;
+            let id = s.id;
+            if let Some(vi) = self.vehicles.iter().position(|v| v.id == id) {
+                let script = self.load_state(s.state);
+                let v = &mut self.vehicles[vi];
+                let jump = v.position.distance(V2::from_array(pos)) > 600.0 || v.hidden;
+                v.name = s.name;
+                v.selectable = s.selectable;
+                v.max_speed = s.max_speed;
+                v.blue_lights = s.blue_lights;
+                v.light_on = s.light_on;
+                v.siren = s.siren;
+                v.leaving = s.leaving;
+                v.crew = s.crew;
+                v.capacity = s.capacity;
+                v.transports = s.transports;
+                v.ambient = s.ambient;
+                v.route = s.route;
+                v.wreck = s.wreck;
+                v.energy = s.energy;
+                v.toughness = s.toughness.unwrap_or(1.0);
+                v.smoke = s.smoke;
+                v.flies = s.flies;
+                v.altitude = s.altitude;
+                v.below = s.below;
+                v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
+                v.raid = s.raid;
+                v.loaded_on = s.loaded_on;
+                v.boat_gone = s.boat_gone;
+                v.from_base = s.from_base;
+                v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
+                v.hangs = s.hangs;
+                v.rope = s.rope;
+                if let (Some(cr), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
+                    cr.now = crane::Pose {
+                        yaw,
+                        pitch,
+                        out,
+                        drop,
+                    };
+                    cr.goal = Some(cr.now);
+                }
+                if let Some(b) = &mut v.bucket {
+                    b.down = s.bucket_down;
+                }
+                v.installed = s.installed;
+                v.install_target = s
+                    .install_target
+                    .and_then(|o| world.houses.iter().position(|h| h.object == o));
+                v.cannon = s.cannon;
+                if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
+                    l.now = crate::ladder::Reach { yaw, pitch, out };
+                    l.goal = Some(l.now);
+                }
+                v.commands = s.commands;
+                v.script = script;
+                if let Some(m) = s.more {
+                    v.hidden = m.hidden;
+                    v.script_speed = m.script_speed;
+                    v.stolen = m.stolen;
+                    v.blinker = m.blinker;
+                    v.part_anim = m.part_anim;
+                    v.hatch = m.hatch;
+                    v.follow = m.follow;
+                }
+                if jump {
+                    v.position = V2::from_array(pos);
+                    v.heading = heading;
+                    v.update_transform(&world.map);
+                }
+            } else if let Ok(asset) = self.vehicle_asset(&s.prototype) {
+                let mut v = Vehicle::new(s.id, &s.unit, asset, 100.0, V2::from_array(pos), heading);
+                v.name = s.name;
+                v.selectable = s.selectable;
+                v.max_speed = s.max_speed;
+                v.blue_lights = s.blue_lights;
+                v.light_on = s.light_on;
+                v.siren = s.siren;
+                v.leaving = s.leaving;
+                v.crew = s.crew;
+                v.capacity = s.capacity;
+                v.transports = s.transports;
+                v.ambient = s.ambient;
+                v.route = s.route;
+                v.wreck = s.wreck;
+                v.energy = s.energy;
+                v.toughness = s.toughness.unwrap_or(1.0);
+                v.smoke = s.smoke;
+                v.flies = s.flies;
+                v.altitude = s.altitude;
+                v.below = s.below;
+                v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
+                v.raid = s.raid;
+                v.loaded_on = s.loaded_on;
+                v.boat_gone = s.boat_gone;
+                v.from_base = s.from_base;
+                v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
+                v.hangs = s.hangs;
+                v.rope = s.rope;
+                if let (Some(cr), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
+                    cr.now = crane::Pose {
+                        yaw,
+                        pitch,
+                        out,
+                        drop,
+                    };
+                    cr.goal = Some(cr.now);
+                }
+                if let Some(b) = &mut v.bucket {
+                    b.down = s.bucket_down;
+                }
+                v.installed = s.installed;
+                v.install_target = s
+                    .install_target
+                    .and_then(|o| world.houses.iter().position(|h| h.object == o));
+                v.cannon = s.cannon;
+                if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
+                    l.now = crate::ladder::Reach { yaw, pitch, out };
+                    l.goal = Some(l.now);
+                }
+                v.commands = s.commands;
+                v.script = self.load_state(s.state);
+                if let Some(m) = s.more {
+                    v.hidden = m.hidden;
+                    v.script_speed = m.script_speed;
+                    v.stolen = m.stolen;
+                    v.blinker = m.blinker;
+                    v.part_anim = m.part_anim;
+                    v.hatch = m.hatch;
+                    v.follow = m.follow;
+                }
+                v.update_transform(&world.map);
+                self.vehicles.push(v);
+            }
+            if !moving {
+                resting.push(RestingSpot {
+                    time: c.time,
+                    id,
+                    is_person: false,
+                    gone: false,
+                    pos,
+                    heading,
+                });
+            }
+        }
+        for id in c.gone_vehicles {
+            resting.push(RestingSpot {
+                time: c.time,
+                id,
+                is_person: false,
+                gone: true,
+                pos: [0.0, 0.0],
+                heading: 0.0,
+            });
+        }
+
+        let house_at = |object: usize| {
+            let h = world.houses.iter().position(|h| h.object == object)?;
+            Some((h, world.houses[h].floor))
+        };
+        for s in c.persons {
+            let moving = s.next > 0;
+            let pos = s.position;
+            let heading = s.heading;
+            let id = s.id;
+            let equip = self.constant(&s.equipment);
+            let script = self.load_state(s.state);
+            if let Some(pi) = self.persons.iter().position(|p| p.id == id) {
+                let p = &mut self.persons[pi];
+                let was_inside = p.in_vehicle.is_some() || p.hidden || p.unseen;
+                let jump = p.position.distance(V2::from_array(pos)) > 450.0 || was_inside;
+                p.name = s.name;
+                p.selectable = s.selectable;
+                p.running = s.running;
+                if p.in_vehicle.is_none() && s.in_vehicle.is_some() {
+                    self.selected_persons.retain(|x| *x != id);
+                }
+                p.in_vehicle = s.in_vehicle;
+                p.commands = s.commands;
+                p.equipment = equip;
+                p.health.life = s.life;
+                p.health.injured = s.injured;
+                p.health.drain = s.drain;
+                p.health.gain = s.gain;
+                p.health.classified = s.classified;
+                p.carried_by = s.carried_by;
+                p.patient = s.patient;
+                p.hidden = s.hidden;
+                p.basket = s.basket;
+                p.role = s.role;
+                p.arrested_by = s.arrested_by;
+                p.hose = s.hose;
+                p.trapped_in = s.trapped_in;
+                p.victim = s.victim;
+                p.drowning = s.drowning;
+                p.in_water = s.in_water;
+                p.below = s.below;
+                p.swim_from = s.swim_from;
+                p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
+                p.ambient = s.ambient;
+                p.on_route = s.on_route;
+                p.stroll = s.stroll;
+                p.stance = s.stance.as_deref().map(crate::names::intern);
+                p.pace = s.pace;
+                p.script = script;
+                if let Some(m) = s.more {
+                    p.health = m.health;
+                    p.unseen = m.unseen;
+                    p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
+                    p.aloft = m.aloft;
+                    p.aiming = m.aiming;
+                    p.tows = m.tows;
+                    p.found = m.found;
+                    p.pulls = m.pulls;
+                    p.facing = m.facing;
+                    p.jump = m.jump;
+                    p.danger = m.danger;
+                    p.aim = m.aim;
+                    p.nerves = m.nerves;
+                    p.talk = m.talk;
+                }
+                p.house = s.house.and_then(house_at);
+                p.doors = s
+                    .doors
+                    .iter()
+                    .map(|d| (d.0, d.1.and_then(house_at)))
+                    .collect();
+                if jump {
+                    p.position = V2::from_array(pos);
+                    p.heading = heading;
+                    p.place(&world.map);
+                }
+            } else if let Some(asset) = self.person_asset(&s.prototype) {
+                let mut p =
+                    Person::new(s.id, &s.unit, &s.title, asset, V2::from_array(pos), heading);
+                p.name = s.name;
+                p.selectable = s.selectable;
+                p.running = s.running;
+                p.in_vehicle = s.in_vehicle;
+                p.commands = s.commands;
+                p.equipment = equip;
+                p.health.life = s.life;
+                p.health.injured = s.injured;
+                p.health.drain = s.drain;
+                p.health.gain = s.gain;
+                p.health.classified = s.classified;
+                p.carried_by = s.carried_by;
+                p.patient = s.patient;
+                p.hidden = s.hidden;
+                p.basket = s.basket;
+                p.role = s.role;
+                p.arrested_by = s.arrested_by;
+                p.hose = s.hose;
+                p.trapped_in = s.trapped_in;
+                p.victim = s.victim;
+                p.drowning = s.drowning;
+                p.in_water = s.in_water;
+                p.below = s.below;
+                p.swim_from = s.swim_from;
+                p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
+                p.ambient = s.ambient;
+                p.on_route = s.on_route;
+                p.stroll = s.stroll;
+                p.stance = s.stance.as_deref().map(crate::names::intern);
+                p.pace = s.pace;
+                p.script = script;
+                if let Some(m) = s.more {
+                    p.health = m.health;
+                    p.unseen = m.unseen;
+                    p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
+                    p.aloft = m.aloft;
+                    p.aiming = m.aiming;
+                    p.tows = m.tows;
+                    p.found = m.found;
+                    p.pulls = m.pulls;
+                    p.facing = m.facing;
+                    p.jump = m.jump;
+                    p.danger = m.danger;
+                    p.aim = m.aim;
+                    p.nerves = m.nerves;
+                    p.talk = m.talk;
+                }
+                p.house = s.house.and_then(house_at);
+                p.doors = s
+                    .doors
+                    .iter()
+                    .map(|d| (d.0, d.1.and_then(house_at)))
+                    .collect();
+                p.place(&world.map);
+                self.persons.push(p);
+            }
+            if !moving {
+                resting.push(RestingSpot {
+                    time: c.time,
+                    id,
+                    is_person: true,
+                    gone: false,
+                    pos,
+                    heading,
+                });
+            }
+        }
+        for id in c.gone_persons {
+            resting.push(RestingSpot {
+                time: c.time,
+                id,
+                is_person: true,
+                gone: true,
+                pos: [0.0, 0.0],
+                heading: 0.0,
+            });
+        }
+
+        if let Some(f) = c.fleet {
+            self.fleet = f;
+        }
+        if let Some(o) = c.owners {
+            self.state.owners = o;
+        }
+        if let Some(oh) = c.open_houses {
+            self.open_houses = oh
+                .into_iter()
+                .filter_map(|o| Some(house_at(o)?.0))
+                .collect();
+        }
+        if let Some(l) = c.locks {
+            for (h, child) in l.broken.clone() {
+                if !self.locks.broken.contains(&(h, child)) {
+                    self.open_door(h, child);
+                }
+            }
+            self.locks.houses = l.houses;
+            self.locks.inner = l.inner;
+        }
+        if let Some(f) = c.fires {
+            self.fires.sync(&f);
+        }
+        if let (Some(ef), Some(vfs)) = (c.effects, self.vfs.clone()) {
+            self.fires.restore_effects(&ef);
+            let _ = vfs;
+        }
+        if let Some(inc) = c.incidents {
+            self.street.incidents = inc;
+            self.hide_props();
+        }
+        if let Some(objs) = c.objects {
+            self.dummies.clear();
+            for o in objs {
+                let script = self.load_state(o.state);
+                self.dummies.push(script_host::Dummy {
+                    id: o.id,
+                    name: o.name,
+                    position: Vec3::from_array(o.position),
+                    script,
+                    actions: crate::actions::ActionList::from_orders(o.orders),
+                    commands: o.commands,
+                    barrier: o.barrier,
+                    lamp: o.lamp,
+                });
+            }
+        }
+        if let Some((things, lit, bridges)) = c.things {
+            for t in &things {
+                if self.things.get(t.id as i64).is_none() {
+                    let made = t
+                        .prototype
+                        .as_ref()
+                        .and_then(|p| self.vehicle_asset(p).ok());
+                    if let Some(asset) = made {
+                        self.things.add(t.id, &asset, glam::Mat4::IDENTITY);
+                    }
+                }
+            }
+            self.things.restore(&things);
+            self.things.lit = lit;
+            for (site, time) in bridges {
+                let there = world.map.bridge_sites.get(site);
+                if there.is_some_and(|s| time >= bridge::time_to_lay(s))
+                    && !self.things.bridges.iter().any(|(b, _)| *b == site)
+                {
+                    self.things.new_bridges.push(site);
+                }
+                if let Some(b) = self.things.bridges.iter_mut().find(|(b, _)| *b == site) {
+                    b.1 = time;
+                } else {
+                    self.things.bridges.push((site, time));
+                }
+            }
+        }
+        for t in c.toasts {
+            let time = 3.5 + t.len() as f32 / 22.0;
+            self.toast = Some((t, time));
+        }
+        for (id, text) in c.comments {
+            self.comment(&id, text);
+        }
+        Ok(resting)
+    }
+}
+
+/// Authoritative resting position of a stationary or removed unit from `Changes`.
+pub(super) struct RestingSpot {
+    pub time: f32,
+    pub id: u32,
+    pub is_person: bool,
+    pub gone: bool,
+    pub pos: [f32; 2],
+    pub heading: f32,
+}
+
+type ScalarMark = (i64, i64, usize, usize, usize, i32, Option<usize>);
+type ThingsChange = (
+    Vec<things::SavedThing>,
+    std::collections::BTreeSet<u32>,
+    Vec<(usize, f32)>,
+);
+
+/// What the host last sent in `Changes`, so only differences go out next.
+#[derive(Default)]
+pub(super) struct SentWorld {
+    vehicles: HashMap<u32, Vec<u8>>,
+    persons: HashMap<u32, Vec<u8>>,
+    fleet: Vec<u8>,
+    owners: Vec<u8>,
+    open_houses: Vec<u8>,
+    locks: Vec<u8>,
+    fires: Vec<u8>,
+    effects: Vec<u8>,
+    incidents: Vec<u8>,
+    objects: Vec<u8>,
+    things: Vec<u8>,
+    scalars: Option<ScalarMark>,
+}
+
+/// Everything apart from smooth movement that changed since the last tick.
+#[derive(Serialize, Deserialize)]
+struct WorldChanges {
+    time: f32,
+    clock: f32,
+    weather: Option<(usize, f32)>,
+    money: i64,
+    score: i64,
+    solved: usize,
+    arrests: usize,
+    rescued: usize,
+    #[serde(default)]
+    gone_vehicles: Vec<u32>,
+    #[serde(default)]
+    vehicles: Vec<SavedVehicle>,
+    #[serde(default)]
+    gone_persons: Vec<u32>,
+    #[serde(default)]
+    persons: Vec<SavedPerson>,
+    #[serde(default)]
+    fleet: Option<HashMap<String, u32>>,
+    #[serde(default)]
+    owners: Option<std::collections::BTreeMap<u32, u8>>,
+    #[serde(default)]
+    open_houses: Option<Vec<usize>>,
+    #[serde(default)]
+    locks: Option<super::houses::Locks>,
+    #[serde(default)]
+    fires: Option<Vec<crate::fire::SavedPoint>>,
+    #[serde(default)]
+    effects: Option<Vec<(u32, bool, bool, f32)>>,
+    #[serde(default)]
+    incidents: Option<Vec<super::incidents::Incident>>,
+    #[serde(default)]
+    objects: Option<Vec<SavedObject>>,
+    #[serde(default)]
+    things: Option<ThingsChange>,
+    #[serde(default)]
+    toasts: Vec<String>,
+    #[serde(default)]
+    comments: Vec<(String, String)>,
+}
+
+impl App {
     pub(super) fn saves_screen(&mut self, ui: &mut egui::Ui) {
         let saves = self.saved_games();
         let now = std::time::SystemTime::now();

@@ -97,6 +97,14 @@ pub struct StartupArgs {
     pub alarm: Option<String>,
     /// start with the original look (no enhanced graphics)
     pub classic: bool,
+    /// Start hosting and write the join code to this file once in game.
+    pub host: Option<PathBuf>,
+    /// Join a multiplayer host by join code (or path to a file containing it).
+    pub join: Option<String>,
+    /// (test) artificial network delay in milliseconds.
+    pub net_lag: u64,
+    /// (test) fraction of outgoing `Moves` datagrams to drop (0..1).
+    pub net_loss: f32,
 }
 
 struct ScreenshotJob {

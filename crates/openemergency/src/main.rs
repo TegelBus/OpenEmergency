@@ -51,6 +51,10 @@ Usage: OpenEmergency [options]
                        audit: which engine functions the scripts miss
   --extinguish         (test) then fight that fire with the ordered units
   --alarm CMD          (test) give a mod's alarm command (to the camera spot)
+  --host <file>        host multiplayer and write the join code to <file>
+  --join <code|file>   join a multiplayer game by code or file
+  --net-lag <ms>       (test) add network delay in milliseconds
+  --net-loss <0..1>    (test) drop this fraction of movement packets
   --classic            start with the original look (no enhanced graphics)
   --viewer             open the developer model viewer
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
@@ -115,6 +119,18 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
                     .map_err(|_| "bad --rescue value")?
             }
             "--alarm" => args.alarm = Some(value("--alarm")?),
+            "--host" => args.host = Some(PathBuf::from(value("--host")?)),
+            "--join" => args.join = Some(value("--join")?),
+            "--net-lag" => {
+                args.net_lag = value("--net-lag")?
+                    .parse()
+                    .map_err(|_| "bad --net-lag value")?
+            }
+            "--net-loss" => {
+                args.net_loss = value("--net-loss")?
+                    .parse()
+                    .map_err(|_| "bad --net-loss value")?
+            }
             "--classic" => args.classic = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--fullscreen" => full = true,

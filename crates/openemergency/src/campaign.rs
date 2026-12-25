@@ -275,7 +275,7 @@ impl App {
 
     /// Not while somebody tells a story, nor when it is over.
     pub(super) fn can_save(&self) -> bool {
-        !self.state.cut_scene && !self.mission_waits() && self.finish.is_none()
+        !self.state.cut_scene && !self.mission_waits() && self.finish.is_none() && !self.is_guest()
     }
 
     pub(super) fn hears(&self, method: &str) -> bool {

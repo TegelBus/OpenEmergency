@@ -408,8 +408,8 @@ impl App {
                     self.hud.page = 0;
                 }
                 "btnGroup" => self.hud.group_store = !self.hud.group_store,
-                "btnSpeed0" => self.paused_by_speed = !self.paused_by_speed,
-                "btnSpeed1" | "btnSpeed2" | "btnSpeed3" => {
+                "btnSpeed0" if !self.is_guest() => self.paused_by_speed = !self.paused_by_speed,
+                "btnSpeed1" | "btnSpeed2" | "btnSpeed3" if !self.is_guest() => {
                     self.paused_by_speed = false;
                     self.game_speed = id[8..].parse().unwrap_or(1);
                 }
@@ -441,6 +441,9 @@ impl App {
     }
 
     pub(super) fn slot_clicked(&mut self, key: &str) {
+        if self.is_guest() {
+            return;
+        }
         if let Some(i) = key
             .strip_prefix("unit:")
             .and_then(|n| n.parse::<usize>().ok())
@@ -669,8 +672,10 @@ impl App {
                 self.hud.info_closed = true;
             } else if let Some(n) = c.strip_prefix("seat").and_then(|r| r.parse::<usize>().ok()) {
                 // a passenger: let that one get out
-                if let Some((pid, _)) = seats.get(n) {
-                    self.call(super::players::CallFor::StepOut(*pid));
+                if !self.is_guest() {
+                    if let Some((pid, _)) = seats.get(n) {
+                        self.call(super::players::CallFor::StepOut(*pid));
+                    }
                 }
             }
         }

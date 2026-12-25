@@ -771,6 +771,64 @@ impl App {
                 Some(id) => self.call(players::CallFor::Home(id)).to_string(),
                 None => "nobody".into(),
             },
+            // start hosting and wait up to `rest` seconds for a guest to join
+            "wait_guest" => {
+                let secs: f32 = rest.parse().unwrap_or(25.0);
+                let ctx = self.ctx.clone();
+                if !self.is_hosting() {
+                    self.start_hosting();
+                }
+                let steps = (secs * 50.0) as usize;
+                for _ in 0..steps {
+                    self.net_poll(&ctx);
+                    if self.net_guest_count() > 0 {
+                        return format!("{} joined", self.net_guest_count());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                "timed out".into()
+            }
+            // run `game_secs` of live simulation at `speed`x while streaming to guests
+            "live" => {
+                let mut parts = rest.split_whitespace();
+                let game_secs: f32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(60.0);
+                let speed: f32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(4.0);
+                let ctx = self.ctx.clone();
+                let wall_dt = 1.0 / 30.0;
+                let sim_dt = (wall_dt * speed).min(0.1);
+                let steps = (game_secs / sim_dt).round() as usize;
+                let sleep_dur = std::time::Duration::from_secs_f32(wall_dt);
+                let mut next_tick = std::time::Instant::now();
+                for _ in 0..steps {
+                    self.simulate(sim_dt);
+                    self.net_poll(&ctx);
+                    self.net_host_step(wall_dt);
+                    next_tick += sleep_dur;
+                    let now = std::time::Instant::now();
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                    } else {
+                        next_tick = now;
+                    }
+                }
+                format!("{game_secs:.0}s at {speed:.1}x ({})", self.net_stats_line())
+            }
+            // let final network packets & guest interpolation settle, dump positions, close
+            "settle" => {
+                let wall_secs: f32 = rest.parse().unwrap_or(2.0);
+                let ctx = self.ctx.clone();
+                let steps = (wall_secs * 50.0) as usize;
+                for _ in 0..steps {
+                    self.net_poll(&ctx);
+                    self.net_host_step(0.02);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let stats = self.net_stats_line();
+                println!("NET_STATS: {stats}");
+                self.print_net_dump("HOST");
+                self.stop_net("test_done");
+                stats
+            }
             "answer" => {
                 self.answer(rest == "yes");
                 String::new()

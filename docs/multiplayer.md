@@ -1,6 +1,7 @@
 # Multiplayer: the plan
 
-Built so far: step 1 is complete (see below); step 2 (live watching over `iroh`) comes next.
+Built so far: steps 1 and 2 are complete (see below); step 3 (guests giving
+orders and alarming units) comes next.
 Goal: 2 to 4 friends, each at home, play the
 endless game (or challenge) of the base game or any mod together, over the
 internet. No missions together at first, and no playing against each other.
@@ -55,8 +56,9 @@ one small difference would let the games drift apart.
   game. A busy Egmond save is 1.44 MB of JSON and 94 KB after gzip: small
   enough to send on joining and again whenever a guest has lost track.
 - Guests draw about 150 ms behind the host and slide between two `Moves`.
-- Rough guess of the traffic: well below 100 KB/s for each guest. Measure in
-  step 2 (Egmond has about 750 people and 127 vehicles on the map).
+- Measured traffic in step 2: ~40 KB/s per guest on Egmond (127 vehicles and
+  ~655–750 people, running at 4× game speed and including the initial
+  compressed save), well below 100 KB/s.
 
 ### Who owns what
 
@@ -123,6 +125,14 @@ stay the same: run the full mission and alarm checks after each step.
    sees the host's city live. Test: two games on one PC, compare the
    positions of all units after five minutes, also with delay and lost
    packets added on purpose.
+   *Done:* `net.rs` and `save.rs`. The Multiplayer screen (with IP privacy
+   notice) and the pause menu show a 52-character base32 join code; `Hello`
+   checks version, active mod and per-folder file fingerprints; `Welcome`
+   sends a gzipped `Save`; `Moves` streams 10 Hz chunked QUIC datagrams into a
+   150 ms guest interpolation buffer; `Changes` streams 5 Hz gzipped diffs for
+   everything new, changed or gone. Tested with two Egmond games for 5 minutes
+   at 80 ms lag and 15% packet loss: all 127 vehicles and 655 persons matched
+   to 0.0 cm at ~40 KB/s.
 3. **Playing along.** Guests give orders and alarm units; ownership; the
    original's settings for more players. *First version to play with
    friends.*

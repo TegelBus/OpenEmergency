@@ -61,6 +61,8 @@ mod hud_game;
 mod incidents;
 #[path = "lessons.rs"]
 mod lessons;
+#[path = "net.rs"]
+pub mod net;
 #[path = "news.rs"]
 mod news;
 #[path = "play.rs"]
@@ -102,6 +104,7 @@ const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 26, 225);
 pub enum Screen {
     Menu,
     Freeplay,
+    Multiplayer,
     Campaign,
     Saves,
     Mods,
@@ -198,6 +201,8 @@ pub struct App {
     borrowed_seat: bool,
     /// Supervisor lines spoken while a seat was borrowed.
     seat_comments: Vec<(String, String)>,
+    /// Multiplayer session over `iroh` (host or watching guest).
+    net: net::Net,
     /// An order is being given.
     ordering: bool,
     personnel: Vec<UnitEntry>,
@@ -417,6 +422,7 @@ impl App {
             seats: Vec::new(),
             borrowed_seat: false,
             seat_comments: Vec::new(),
+            net: net::Net::from_args(&args),
             ordering: false,
             personnel: Vec::new(),
             person_assets: HashMap::new(),
@@ -613,6 +619,7 @@ impl App {
         } else if let Some(screen) = &args.screen {
             app.screen = match screen.as_str() {
                 "freeplay" => Screen::Freeplay,
+                "multiplayer" => Screen::Multiplayer,
                 "campaign" => Screen::Campaign,
                 "saves" => Screen::Saves,
                 "mods" => Screen::Mods,
@@ -899,6 +906,10 @@ impl App {
 
                     if Self::big_button(ui, "Free Play", has_game).clicked() {
                         self.screen = Screen::Freeplay;
+                    }
+                    ui.add_space(8.0);
+                    if Self::big_button(ui, "Multiplayer", has_game).clicked() {
+                        self.screen = Screen::Multiplayer;
                     }
                     ui.add_space(8.0);
                     if Self::big_button(ui, "Load game", has_game).clicked() {
@@ -1645,6 +1656,7 @@ impl App {
         }
         // long enough to read it
         let time = 3.5 + text.len() as f32 / 22.0;
+        self.net_note_toast(&text);
         self.toast = Some((text, time));
     }
 
@@ -4432,11 +4444,23 @@ impl App {
         // the script has the camera during cut scenes
         let watching = self.state.cut_scene || self.state.view.is_some();
         let waits = self.mission_waits();
-        if !self.paused && !waits {
+        let dt_wall = ui.input(|i| i.stable_dt.min(0.1));
+        if self.is_guest() {
+            if !self.paused && !watching {
+                self.update_camera(ui, &response, rect, &world);
+            }
+            drop(world);
+            self.net_guest_step(dt_wall);
+            if !self.paused && !watching {
+                if let Some(world) = self.world.clone() {
+                    self.handle_clicks(ui, &response, rect, aspect, &world);
+                }
+            }
+        } else if !self.paused && !waits {
             if !watching {
                 self.update_camera(ui, &response, rect, &world);
             }
-            let dt = ui.input(|i| i.stable_dt.min(0.1));
+            let dt = dt_wall;
             if !self.paused_by_speed {
                 let k = match self.game_speed {
                     _ if watching => 1.0,
@@ -4448,12 +4472,18 @@ impl App {
                 // the ground may only change while nobody holds the world
                 drop(world);
                 self.simulate(dt * k);
+            } else {
+                drop(world);
             }
+            self.net_host_step(dt);
             if !watching {
                 if let Some(world) = self.world.clone() {
                     self.handle_clicks(ui, &response, rect, aspect, &world);
                 }
             }
+        } else {
+            drop(world);
+            self.net_host_step(dt_wall);
         }
         let Some(world) = self.world.clone() else {
             return;
@@ -4656,12 +4686,17 @@ impl App {
         if over_hud && (response.clicked() || response.secondary_clicked()) {
             return;
         }
-        if ui.input(|i| i.key_pressed(Key::B)) {
+        let guest = self.is_guest();
+        if guest {
+            self.placing = None;
+            self.targeting = None;
+        }
+        if !guest && ui.input(|i| i.key_pressed(Key::B)) {
             if let Some(id) = self.selected_vehicle_id() {
                 self.call(players::CallFor::BlueLights(id));
             }
         }
-        if ui.input(|i| i.key_pressed(Key::Delete)) {
+        if !guest && ui.input(|i| i.key_pressed(Key::Delete)) {
             self.send_home();
         }
         if ui.input(|i| i.key_pressed(Key::Space)) {
@@ -4674,14 +4709,14 @@ impl App {
         if ui.input(|i| i.key_pressed(Key::Home)) {
             self.look_home();
         }
-        if ui.input(|i| i.key_pressed(Key::F5)) {
+        if !guest && ui.input(|i| i.key_pressed(Key::F5)) {
             self.quick_save();
         }
-        if ui.input(|i| i.key_pressed(Key::F9)) {
+        if !guest && ui.input(|i| i.key_pressed(Key::F9)) {
             let ctx = ui.ctx().clone();
             self.quick_load(&ctx);
         }
-        if ui.input(|i| i.key_pressed(Key::U)) {
+        if !guest && ui.input(|i| i.key_pressed(Key::U)) {
             if let Some(id) = self.selected_vehicle_id() {
                 self.call(players::CallFor::Unload(id));
             }
@@ -4801,7 +4836,7 @@ impl App {
                     }
                 }
             }
-        } else if response.secondary_clicked() {
+        } else if response.secondary_clicked() && !guest {
             if self.placing.take().is_some() || self.targeting.take().is_some() {
                 return;
             }
@@ -4990,17 +5025,19 @@ impl App {
                             .clicked();
                     });
             });
-        if toggle {
-            self.call(players::CallFor::BlueLights(id));
-        }
-        if stop {
-            self.call(players::CallFor::Stop(id));
-        }
-        if home {
-            self.call(players::CallFor::Home(id));
-        }
-        if unload {
-            self.call(players::CallFor::Unload(id));
+        if !self.is_guest() {
+            if toggle {
+                self.call(players::CallFor::BlueLights(id));
+            }
+            if stop {
+                self.call(players::CallFor::Stop(id));
+            }
+            if home {
+                self.call(players::CallFor::Home(id));
+            }
+            if unload {
+                self.call(players::CallFor::Unload(id));
+            }
         }
     }
 
@@ -5565,19 +5602,26 @@ impl App {
                             }
                             ui.add_space(6.0);
                             if Self::big_button(ui, "Main menu", true).clicked() {
+                                self.stop_net("left the game");
                                 self.paused = false;
                                 self.screen = Screen::Menu;
                             }
                             ui.add_space(6.0);
                             if Self::big_button(ui, "Quit game", true).clicked() {
+                                self.stop_net("quit the game");
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
+                            self.pause_multiplayer_ui(ui);
                         });
                     });
             });
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        if self.guest_still_watching() {
+            ctx.request_repaint();
+            return;
+        }
         let ready = match self.screen {
             Screen::InGame => self
                 .world_renderer
@@ -5690,6 +5734,7 @@ impl eframe::App for App {
             Self::set_fullscreen(&ctx, !Self::is_fullscreen(&ctx));
         }
         self.poll_loading(&ctx);
+        self.net_poll(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -5698,6 +5743,7 @@ impl eframe::App for App {
                     _ if film => {}
                     Screen::Menu => self.menu_screen(ui),
                     Screen::Freeplay => self.freeplay_screen(ui),
+                    Screen::Multiplayer => self.multiplayer_screen(ui),
                     Screen::Campaign => self.campaign_screen(ui),
                     Screen::Saves => self.saves_screen(ui),
                     Screen::Mods => self.mods_screen(ui),
@@ -5742,6 +5788,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.stop_net("closed window");
         if let Some(gl) = gl {
             if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
                 r.destroy(gl);

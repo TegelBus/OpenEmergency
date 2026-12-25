@@ -49,7 +49,7 @@ pub struct Person {
     pub task: Task,
     pub anim: &'static str,
     pub anim_time: f32,
-    moving: bool,
+    pub moving: bool,
     pub transform: Mat4,
     /// The house the person is in, and the height of its floor.
     pub house: Option<(usize, f32)>,

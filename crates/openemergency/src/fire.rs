@@ -42,13 +42,13 @@ const EFFECT_RANGE: f32 = 9000.0;
 /// A fire point in a saved game.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SavedPoint {
-    index: usize,
+    pub index: usize,
     heat: f32,
     wet: f32,
-    temp: f32,
-    burning: bool,
+    pub temp: f32,
+    pub burning: bool,
     burned: f32,
-    burned_out: bool,
+    pub burned_out: bool,
 }
 
 pub struct FirePoint {
@@ -692,6 +692,39 @@ impl Fires {
         self.update(vfs, 0.0);
     }
 
+    /// Bring fire points in line with the host without clearing running flames.
+    pub fn sync(&mut self, saved: &[SavedPoint]) {
+        let mut seen = vec![false; self.points.len()];
+        for s in saved {
+            let Some(p) = self.points.get_mut(s.index) else {
+                continue;
+            };
+            seen[s.index] = true;
+            let was_active = p.active();
+            (p.heat, p.wet, p.temp, p.burned) = (s.heat, s.wet, s.temp, s.burned);
+            (p.burning, p.burned_out) = (s.burning, s.burned_out);
+            if was_active && !p.active() {
+                p.smoke_left = SMOKE_TIME;
+                for e in &mut p.emitters {
+                    e.stopping = true;
+                }
+            }
+        }
+        for (i, p) in self.points.iter_mut().enumerate() {
+            if !seen[i] && (p.burning || p.burned_out || p.heat > 0.0 || p.wet > 0.0) {
+                let was_active = p.active();
+                (p.heat, p.wet, p.temp, p.burned) = (0.0, 0.0, 0.0, 0.0);
+                (p.burning, p.burned_out) = (false, false);
+                if was_active {
+                    p.smoke_left = SMOKE_TIME;
+                }
+                for e in &mut p.emitters {
+                    e.stopping = true;
+                }
+            }
+        }
+    }
+
     /// Nothing of it burned out: somebody was in time.
     pub fn unharmed(&self, id: i64) -> bool {
         self.object(id).is_some_and(|o| {
@@ -1189,6 +1222,17 @@ impl Fires {
                     }
                 }
             }
+        }
+        self.update_visuals(vfs, dt);
+        for i in explosions {
+            self.explode(vfs, i);
+        }
+        self.note_new_fires();
+    }
+
+    /// Advance flame, smoke and water particles without spreading fire.
+    pub fn update_visuals(&mut self, vfs: &Vfs, dt: f32) {
+        for p in &mut self.points {
             // flames
             if p.active() && p.emitters.iter().all(|e| e.stopping) {
                 p.emitters.clear();
@@ -1240,10 +1284,6 @@ impl Fires {
             }
             p.emitters.retain(|e| !e.finished());
         }
-        for i in explosions {
-            self.explode(vfs, i);
-        }
-        self.note_new_fires();
         for e in self.sprays.values_mut().chain(self.loose.iter_mut()) {
             e.update(dt, &mut self.rng);
         }

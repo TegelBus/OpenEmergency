@@ -644,6 +644,18 @@ impl App {
         self.street.signals.light_up(&world, &gone);
     }
 
+    /// Update traffic light lamps on a watching guest without moving trains.
+    pub(super) fn lights_only_step(&mut self, dt: f32) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        for c in &mut self.street.signals.crossings {
+            c.clock += dt;
+        }
+        let gone = self.things.gone().clone();
+        self.street.signals.light_up(&world, &gone);
+    }
+
     fn gates_step(&mut self, dt: f32) {
         let train = self.street.signals.train_at();
         let line = self.street.signals.train.as_ref().map(|t| t.line.clone());
