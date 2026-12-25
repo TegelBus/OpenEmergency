@@ -896,6 +896,14 @@ impl App {
                 }
                 String::new()
             }
+            // who comes along with a unit: `seats 030RHF DOG_LEADER`
+            "seats" => {
+                let mut words = rest.split_whitespace().map(str::to_uppercase);
+                let unit = words.next().unwrap_or_default();
+                self.crews
+                    .insert(unit, words.map(|w| w.replace('_', " ")).collect());
+                String::new()
+            }
             "order" => {
                 let key = |u: &UnitEntry| {
                     u.key.eq_ignore_ascii_case(rest) || u.name.eq_ignore_ascii_case(rest)

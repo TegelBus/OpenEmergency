@@ -445,11 +445,7 @@ impl App {
             next_sound: 0,
             dummy_wait: 0.0,
             civilians: None,
-            incident_rng: crate::particles::Rng::new(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |d| d.as_nanos() as u64),
-            ),
+            incident_rng: crate::particles::Rng::from_clock(),
             test_extinguish: args.extinguish,
             test_alarm: args.alarm.clone(),
             open_houses: Default::default(),
@@ -2449,22 +2445,33 @@ impl App {
             }
             let found = self
                 .with_scripts(command_pos, |c, w| {
-                    for name in &names {
+                    let fits = |c: &mut Commands, w: &mut ScriptWorld, name: &String| {
                         let self_exec = c.get(name).is_some_and(|d| d.self_execute(w.consts));
                         if self_exec && target != caller {
-                            continue;
+                            return false;
                         }
                         let engine = c.get(name).is_some_and(|d| {
                             d.engine_allows(caller, w) && d.engine_target(target, w)
                         });
-                        if engine
+                        engine
                             && c.check_possible(name, caller, w)
                             && c.check_target(name, caller, target, child, w)
-                        {
-                            return Some(name);
-                        }
+                    };
+                    let first = names.iter().find(|n| fits(c, w, n))?;
+                    // with the shears in hand a wreck is for cutting open,
+                    // not for the extinguisher it has on board
+                    let held = w.equipment_of(caller);
+                    let def = c.get(first)?;
+                    if held == 0 || !def.takes_gear(w.consts) {
+                        return Some(first);
                     }
-                    None
+                    let rank = def.priority();
+                    let works = |c: &Commands, n: &String| {
+                        c.get(n)
+                            .is_some_and(|d| d.priority() == rank && d.works_with(held))
+                    };
+                    let work = names.iter().find(|n| works(c, n) && fits(c, w, n));
+                    work.or(Some(first))
                 })
                 .flatten();
             let Some(name) = found else { continue };
@@ -4003,7 +4010,8 @@ impl App {
         if self.moan <= 0.0 {
             self.moan = 5.0 + 7.0 * self.random();
             let at = self.camera.target.truncate();
-            let lies = |p: &&Person| p.on_foot() && p.health.injured && !p.health.dead();
+            let lies =
+                |p: &&Person| p.on_foot() && !p.is_buried() && p.health.injured && !p.health.dead();
             let near = self.persons.iter().filter(lies);
             let near = near.filter(|p| p.position.distance(at) < 2500.0 && p.role != 5);
             let all: Vec<u32> = near.map(|p| p.id).collect();

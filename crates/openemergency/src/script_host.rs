@@ -163,6 +163,11 @@ impl CommandDef {
         group.is_some() && group == consts.get("CGROUP_GETEQUIPMENT")
     }
 
+    /// Is it work for the equipment in hand?
+    pub fn works_with(&self, held: i64) -> bool {
+        self.setting_int("SetPossibleEquipment").unwrap_or(0) & held != 0
+    }
+
     /// Only for what burns: `Extinguish`.
     pub fn for_fires(&self, consts: &mut Constants) -> bool {
         self.flag("SetRestrictions", consts, "RESTRICT_BURNING")

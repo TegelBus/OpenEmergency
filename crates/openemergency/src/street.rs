@@ -435,6 +435,16 @@ pub fn pick_hydrant(hydrants: &[(u32, Vec3)], origin: Vec3, dir: Vec3) -> Option
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// Inside the border of the map that is played on? What stands beyond it
+/// is only scenery, where the camera hardly gets.
+pub(super) fn in_play(world: &oe_assets::WorldAsset, at: V2) -> bool {
+    let all = &world.map.borders;
+    all.get(1).or(all.first()).is_none_or(|b| {
+        let b = b.bounds;
+        at.x > b[0] && at.x < b[3] && at.y > b[1] && at.y < b[4]
+    })
+}
+
 impl App {
     pub(super) fn random(&mut self) -> f32 {
         self.incident_rng.f()
@@ -500,9 +510,11 @@ impl App {
 
     /// Something that can burn, of what is to be seen on the map.
     pub(super) fn burnable(&mut self, near: Option<Vec3>, reach: f32) -> Option<u32> {
+        let world = self.world.clone()?;
         let (things, round) = (&self.things, &self.round);
         self.fires.random_object(near, reach, |id, at| {
-            things.is_hidden(id as i64) || (near.is_none() && !super::round::covers(round, at))
+            let there = || super::round::covers(round, at) && in_play(&world, at);
+            things.is_hidden(id as i64) || (near.is_none() && !there())
         })
     }
 
@@ -520,11 +532,12 @@ impl App {
 
     /// A passer-by, or somebody new when there is none.
     pub(super) fn somebody(&mut self) -> Option<u32> {
+        let world = self.world.clone()?;
         let walkers: Vec<u32> = self
             .persons
             .iter()
             .filter(|p| p.ambient && p.role == 1 && p.on_foot() && !p.is_down())
-            .filter(|p| self.in_quarter(p.position))
+            .filter(|p| self.in_quarter(p.position) && in_play(&world, p.position))
             .map(|p| p.id)
             .collect();
         if walkers.is_empty() {
@@ -734,7 +747,8 @@ impl App {
                 .vehicles
                 .iter()
                 .any(|v| v.position.distance(road) < 700.0);
-            (!busy && self.walkable_near(road, 300.0).is_some()).then_some(road)
+            let free = !busy && in_play(&world, road);
+            (free && self.walkable_near(road, 300.0).is_some()).then_some(road)
         })?;
         let heading = self.random() * std::f32::consts::TAU;
         let vid = self.next_id;

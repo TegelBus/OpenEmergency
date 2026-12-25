@@ -211,6 +211,33 @@ fn round_light() -> Arc<oe_assets::Texture> {
     })
 }
 
+/// One of `all`. When `spread`, first a part of the map is drawn and then
+/// something in there: else a wood of a thousand trees has every event.
+fn pick_spread(
+    all: &[(u32, glam::Vec2)],
+    spread: bool,
+    mut dice: impl FnMut() -> u32,
+) -> Option<(u32, glam::Vec2)> {
+    const PART: f32 = 2000.0;
+    let part = |c: &(u32, glam::Vec2)| {
+        let p = (c.1 / PART).floor();
+        (p.x as i32, p.y as i32)
+    };
+    let mut any = |n: usize| dice() as usize % n.max(1);
+    if !spread {
+        return all.get(any(all.len())).copied();
+    }
+    let parts: Vec<_> = all
+        .iter()
+        .map(part)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let here = parts.get(any(parts.len()))?;
+    let there: Vec<_> = all.iter().filter(|c| part(c) == *here).collect();
+    there.get(any(there.len())).map(|c| **c)
+}
+
 impl Fires {
     /// No map loaded: nothing can burn.
     pub fn empty() -> Fires {
@@ -245,7 +272,7 @@ impl Fires {
             by_index: HashMap::new(),
             materials,
             effects: Effects::default(),
-            rng: Rng::new(0xF12E_u64 ^ world.map.objects.len() as u64),
+            rng: Rng::from_clock(),
             sprays: HashMap::new(),
             loose: Vec::new(),
             tick: 0.0,
@@ -871,7 +898,7 @@ impl Fires {
         max_dist: f32,
         hidden: impl Fn(u32, glam::Vec2) -> bool,
     ) -> Option<u32> {
-        let candidates: Vec<u32> = self
+        let candidates: Vec<(u32, glam::Vec2)> = self
             .objects
             .iter()
             .filter(|o| {
@@ -882,12 +909,10 @@ impl Fires {
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
             .filter(|o| !hidden(o.id(), o.center.truncate()))
-            .map(|o| o.id())
+            .map(|o| (o.id(), o.center.truncate()))
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        Some(candidates[self.rng.next_u32() as usize % candidates.len()])
+        let some = pick_spread(&candidates, near.is_none(), || self.rng.next_u32());
+        some.map(|c| c.0)
     }
 
     /// Put water on `id`: `energy` per second as the game's scripts give it,
@@ -1152,5 +1177,23 @@ impl Fires {
         {
             e.draw(out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec2;
+
+    #[test]
+    fn a_wood_does_not_get_every_event() {
+        // 900 trees together and ten houses, each somewhere else
+        let trees = (0..900).map(|n| (n, Vec2::splat(n as f32)));
+        let houses = (0..10).map(|n| (1000 + n, Vec2::new(5000.0 * (n + 1) as f32, 0.0)));
+        let all: Vec<_> = trees.chain(houses).collect();
+        let mut rng = crate::particles::Rng::new(5);
+        let picked = (0..1000).filter_map(|_| super::pick_spread(&all, true, || rng.next_u32()));
+        let houses = picked.filter(|p| p.0 >= 1000).count();
+        assert!(houses > 800, "{houses}");
+        assert!(super::pick_spread(&[], true, || 7).is_none());
     }
 }

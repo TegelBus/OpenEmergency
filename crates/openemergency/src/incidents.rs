@@ -644,8 +644,8 @@ impl App {
                 self.strike_down(id);
                 let p = self.person_mut(id)?;
                 p.health.drain = 0.5;
+                // out of sight, but not for the nose of a dog
                 p.script.flags.push(helpers::HIDDEN);
-                p.hidden = true;
                 i.patients.push(id);
                 Some(at)
             }
@@ -676,8 +676,10 @@ impl App {
     fn walk_a_line(&mut self, kind: &str, i: &mut Incident) -> Option<V2> {
         let all: Vec<usize> = {
             let paths = self.world.as_ref()?.map.paths.iter().enumerate();
+            // one at a time in the same place
+            let taken = |n: usize| self.street.incidents.iter().any(|i| i.line == Some(n));
             paths
-                .filter(|(_, p)| named(&p.name, kind) && p.points.len() > 1)
+                .filter(|(n, p)| named(&p.name, kind) && p.points.len() > 1 && !taken(*n))
                 .map(|(n, _)| n)
                 .collect()
         };
@@ -708,6 +710,7 @@ impl App {
 
     /// A parked car that burns, and blows up when nobody comes.
     fn car_on_fire(&mut self, i: &mut Incident, fuse: f32) -> Option<V2> {
+        let world = self.world.clone()?;
         let cars: Vec<(u32, V2)> = self
             .fires
             .objects
@@ -716,6 +719,7 @@ impl App {
             .map(|o| (o.id(), o.center.truncate()))
             .filter(|o| !self.fires.is_burning(o.0 as i64) && self.fires.unharmed(o.0 as i64))
             .filter(|o| !self.things.is_hidden(o.0 as i64) && self.in_quarter(o.1))
+            .filter(|o| super::street::in_play(&world, o.1))
             .collect();
         let (car, at) = self.any_of(&cars)?;
         self.fires.ignite(car as i64, false);

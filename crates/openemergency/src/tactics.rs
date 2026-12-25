@@ -46,10 +46,11 @@ impl App {
             }
             // following somebody
             if let Some(t) = self.vehicles[i].follow {
-                let at = self
-                    .persons
-                    .iter()
-                    .find(|p| p.id == t && p.in_vehicle.is_none())
+                // whoever gets into a car is followed in there
+                let person = self.persons.iter().find(|p| p.id == t);
+                let t = person.and_then(|p| p.in_vehicle).unwrap_or(t);
+                let at = person
+                    .filter(|p| p.in_vehicle.is_none())
                     .map(|p| p.position)
                     .or_else(|| self.vehicles.iter().find(|v| v.id == t).map(|v| v.position));
                 match at {

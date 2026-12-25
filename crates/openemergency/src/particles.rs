@@ -18,6 +18,11 @@ impl Rng {
     pub fn new(seed: u64) -> Rng {
         Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1)
     }
+    /// Something else every time.
+    pub fn from_clock() -> Rng {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Rng::new(now.map_or(1, |d| d.as_nanos() as u64))
+    }
     pub fn next_u32(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

@@ -180,21 +180,27 @@ impl App {
             }
             return true;
         };
-        if at.distance(spot) > 90.0 {
+        let far = at.distance(spot);
+        // as close as it gets, when the last bit cannot be walked
+        let there = far < 250.0 && !self.persons[pi].is_moving();
+        if far > 90.0 && !there {
             let p = &mut self.persons[pi];
-            if p.path.last().is_none_or(|e| e.distance(spot) > 80.0) {
-                p.busy_anim = None;
-                p.work = 0.0;
-                if !p.walk_to(&world, spot) {
-                    // out of reach: not this one
-                    if let Some(p) = self.person_mut(who) {
-                        p.found = true;
-                    }
-                    return true;
-                }
-                p.running = true;
+            if p.path.last().is_some_and(|e| e.distance(spot) < 80.0) {
+                return true;
             }
-            return true;
+            p.busy_anim = None;
+            p.work = 0.0;
+            if p.walk_to(&world, spot) {
+                p.running = true;
+                return true;
+            }
+            // out of reach: bark at it from here, or not this one
+            if far > 600.0 {
+                if let Some(p) = self.person_mut(who) {
+                    p.found = true;
+                }
+                return true;
+            }
         }
         let buried = self.person_mut(who).is_some_and(|p| p.is_buried());
         let p = &mut self.persons[pi];
