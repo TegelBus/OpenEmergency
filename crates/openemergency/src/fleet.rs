@@ -51,6 +51,11 @@ impl App {
                 (u.key.clone(), listed.or(u.count).unwrap_or(0))
             })
             .collect();
+        // some mods begin with more than they have spaces; those are there
+        // then, or the player could never buy anything
+        let all: u32 = self.fleet.values().sum();
+        let parking = &mut self.street.params.parking;
+        *parking = all.max(*parking);
         self.finish = None;
         self.last_clock = 0.0;
     }
@@ -87,12 +92,22 @@ impl App {
         self.street.params.parking.saturating_sub(all)
     }
 
-    pub(super) fn buy(&mut self, unit: &UnitEntry) {
-        let price = self.buying_price(unit);
-        if price <= self.hud.money && self.free_spaces() > 0 {
-            self.hud.money -= price;
-            *self.fleet.entry(unit.key.clone()).or_insert(0) += 1;
+    /// Why this unit can't be bought now.
+    pub(super) fn no_buying(&self, unit: &UnitEntry) -> Option<String> {
+        if self.free_spaces() == 0 {
+            return Some("The base is full: sell something first".into());
         }
+        let price = self.buying_price(unit);
+        (price > self.hud.money).then(|| "Not enough money".into())
+    }
+
+    pub(super) fn buy(&mut self, unit: &UnitEntry) {
+        if let Some(why) = self.no_buying(unit) {
+            self.toast(why);
+            return;
+        }
+        self.hud.money -= self.buying_price(unit);
+        *self.fleet.entry(unit.key.clone()).or_insert(0) += 1;
     }
 
     pub(super) fn sell(&mut self, unit: &UnitEntry) {

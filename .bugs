@@ -1,0 +1,29 @@
+# Nog te doen (stand: 25 december 2026)
+
+## Egmond
+- [ ] Besmette personen (EFPBirdFlu, EFPRadioactiveCloud): uitzoeken hoe je ze
+      schoon krijgt. De DEKON-brandweerman mag ze niet tillen: het Lift-script
+      van de mod wil een brancard en een ingedeeld (IsClassified) slachtoffer.
+      Nog proberen: Pull, of een ambulancebrancard naar de DEKON.
+- [ ] Nog niet tot het einde gespeeld: gijzeling, amokmaker, sluipschutter,
+      zombies, oudjaar, kapotte auto, gasexplosie, hondsdolle hond.
+- [ ] Moord: het onderzoek werkt (motorambulance, EC135-arts of profiler),
+      maar het arresteren van de daders daarna is niet nagespeeld.
+- [ ] Wagens staan op krappe plekken soms nog een beetje in elkaar.
+
+## Algemeen
+- [ ] Lichamen van overledenen kunnen niet worden weggehaald.
+- [ ] Oude saves kunnen een geparkeerd blusvliegtuig bevatten.
+- [ ] Missie 13: tillen van `acs_waterwreck2`; missie 1: puin bij de kerk.
+- [ ] Ontploffende auto's steken de omgeving niet aan.
+- [ ] Script: `IsDefaultLogicNegative` en `IsWoundedSquad` zijn altijd false.
+- [ ] Missies 11-14 niet opnieuw gespeeld; 16-20 en d01-d03 nog nooit.
+
+## Multiplayer
+- [ ] Nog niet getest tussen twee huizen.
+- [ ] Het versturen kost de host ongeveer 12 ms per keer (5x per seconde).
+- [ ] Stap 4: lobby, chat en eenheden overdragen.
+
+## Wacht op Jesse
+- [ ] Installer, F11 en snelheid testen op Windows.
+- [ ] Release 0.1.10: pas als Jesse het vraagt.

@@ -623,7 +623,10 @@ impl App {
                 let name = rest.split(' ').next().unwrap_or_default();
                 let all = self.vehicles.iter().map(|v| v.id);
                 let all: Vec<u32> = all.chain(self.persons.iter().map(|p| p.id)).collect();
-                let knows = |id: &&u32| self.unit_commands(**id).iter().any(|c| c == name);
+                // not the extras of the map
+                let extra = |id: u32| self.persons.iter().any(|p| p.id == id && p.role != 2);
+                let knows =
+                    |id: &&u32| !extra(**id) && self.unit_commands(**id).iter().any(|c| c == name);
                 let Some(id) = all.iter().find(knows).copied() else {
                     return "nobody knows that".into();
                 };

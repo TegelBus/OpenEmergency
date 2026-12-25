@@ -32,6 +32,8 @@ fn trimmed(
         .fit_to_exact_size(size)
 }
 
+const FREE_SPACES: &str = "ID_STATIC_REMAINING_PARKING_SPACE";
+
 impl App {
     /// Who comes along with this unit of the menu.
     pub(super) fn crew_of(&self, unit: &UnitEntry) -> Vec<String> {
@@ -72,7 +74,10 @@ impl App {
         };
         let sold = self.selling_price(&unit);
         let (at_base, owned, spaces) = (self.at_base(&unit), self.owned(&unit), self.free_spaces());
-        let can_buy = price <= self.hud.money && spaces > 0;
+        let can_buy = self.no_buying(&unit).is_none();
+        let room = self
+            .no_buying(&unit)
+            .unwrap_or_else(|| format!("{} {spaces}", self.label(FREE_SPACES, "Free spaces:")));
         let (mut buy, mut sell) = (false, false);
         let icon = self
             .unit_icons
@@ -128,13 +133,12 @@ impl App {
                             ui.horizontal(|ui| {
                                 let money = hud_game::format_money;
                                 let t = format!("Buy {}", money(price));
-                                buy = ui
-                                    .add_enabled(can_buy, egui::Button::new(t))
-                                    .on_hover_text(format!("{spaces} parking spaces left"))
-                                    .clicked();
+                                buy = ui.add_enabled(can_buy, egui::Button::new(t)).clicked();
                                 let t = format!("Sell {}", money(sold));
                                 sell = ui.add_enabled(at_base > 0, egui::Button::new(t)).clicked();
                             });
+                            let c = if can_buy { Color32::GRAY } else { WARN };
+                            ui.label(RichText::new(&room).color(c));
                         }
                         ui.add_space(6.0);
                         let free = seats(&unit).saturating_sub(crew.len());

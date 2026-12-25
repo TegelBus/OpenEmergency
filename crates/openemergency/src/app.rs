@@ -1471,11 +1471,11 @@ impl App {
             None => crate::fire::Fires::empty(),
         };
         let mode = self.mode();
-        self.fill_base(&vfs);
         self.street = match &self.world {
             Some(world) => street::Street::new(&vfs, world, mode),
             None => Default::default(),
         };
+        self.fill_base(&vfs);
         self.set_up_round();
         let mut state = crate::mission::MissionState::new(false);
         self.set_sky(&mut state);
