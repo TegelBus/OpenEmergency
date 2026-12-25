@@ -304,6 +304,9 @@ pub struct Params {
     pub train: f32,
     /// At most so many events at the same time (0: the limit decides).
     pub together: usize,
+    /// How long the dead lie there, at least and at most, and how far off
+    /// (in metres) the player's units have to be before they are taken away.
+    pub bodies: (f32, f32, f32),
     pub events: Vec<EventDef>,
     /// The player wants everything there is, whatever the files say.
     pub all: bool,
@@ -341,6 +344,7 @@ impl Default for Params {
             contaminated: 0.0,
             train: 240.0,
             together: 0,
+            bodies: (300.0, 600.0, 20.0),
             events: [
                 ("EFPEventCirculatoryCollapse", 3.6, 4.0, 500),
                 ("EFPRandomFire", 8.0, 10.0, 1500),
@@ -515,6 +519,12 @@ impl Params {
                     self.start_time = h * 60.0 + number(&t, "minute").unwrap_or(0.0);
                 }
             }
+            if name == "wait" {
+                self.bodies.0 = number(&t, "min").unwrap_or(self.bodies.0);
+                self.bodies.1 = number(&t, "max").unwrap_or(self.bodies.1);
+            } else if name == "killedperson" {
+                self.bodies.2 = number(&t, "safetyradius").unwrap_or(self.bodies.2);
+            }
             let Some(v) = v else { continue };
             match name.as_str() {
                 "timespeedfactor" => self.time_speed = v,
@@ -637,6 +647,7 @@ mod tests {
         <SupervisorStart value = "ID_SUPERV_EVENT22" /><MaxDistance value="50"/></EFPEventStroke>
         <EFPRowdy><Enabled value="0"/><AverageFrequency value="2"/></EFPRowdy>
         <EFPUnknown><AverageFrequency value="5"/></EFPUnknown></events>
+        <cleanup><wait min="300.0" max="1200.0"/><killedperson safetyradius="25.0"/></cleanup>
         <climate initial="fair"><weather name="fair" minduration="60" maxduration="180">
         <fog intensity="0.3" color="7F7F7F"/><flash frequencyfactor="1"/>
         <transition state="cloudy" weight="1.5"/></weather></climate></freeplayparameters>"#;
@@ -647,6 +658,7 @@ mod tests {
         assert_eq!(p.budget, 75_000);
         assert_eq!(p.start_time, 450.0);
         assert_eq!(p.gangster, 12.0);
+        assert_eq!(p.bodies, (300.0, 1200.0, 25.0));
         assert_eq!(p.limit(Difficulty::Hard), 75.0);
         let on = p.events.iter().filter(|e| e.on).count();
         assert_eq!((p.events.len(), on), (2, 1), "unknown events are out");

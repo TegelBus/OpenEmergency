@@ -68,6 +68,8 @@ pub struct Street {
     /// Until somebody looks whether there is a traffic jam.
     next_look: f32,
     next_walker: f32,
+    /// The dead, and the seconds until they are taken away.
+    bodies: HashMap<u32, f32>,
     /// Id and position of every hydrant of the map.
     pub hydrants: Vec<(u32, Vec3)>,
     /// Points earned.
@@ -933,6 +935,9 @@ impl App {
         // at the end of their route pedestrians are off the map
         self.persons.retain(|p| !done.contains(&p.id));
         self.clear_wrecks(dt);
+        if self.freeplay {
+            self.clear_bodies(dt);
+        }
     }
 
     fn keep_street_busy(&mut self, dt: f32, world: &WorldAsset) {
@@ -1414,6 +1419,59 @@ impl App {
                     p.hidden = false;
                 }
             }
+        }
+    }
+
+    /// The dead are taken away after a while, as the game's files say: once
+    /// no unit of the player is near and no incident is about them.
+    fn clear_bodies(&mut self, dt: f32) {
+        let (least, most, radius) = self.street.params.bodies;
+        let dead: Vec<(u32, V2)> = self
+            .persons
+            .iter()
+            .filter(|p| p.health.dead() && p.on_foot())
+            .map(|p| (p.id, p.position))
+            .collect();
+        self.street
+            .bodies
+            .retain(|id, _| dead.iter().any(|d| d.0 == *id));
+        let eyes = self.eyes();
+        let mut gone = Vec::new();
+        for (id, at) in dead {
+            if !self.street.bodies.contains_key(&id) {
+                let wait = least + (most - least).max(0.0) * self.random();
+                self.street.bodies.insert(id, wait);
+            }
+            let left = self.street.bodies.entry(id).or_default();
+            *left -= dt;
+            let left = *left;
+            if left > 0.0 {
+                continue;
+            }
+            let near = |q: V2| q.distance(at) < radius * 100.0;
+            let crew = |p: &Person| p.role == 2 && p.on_foot() && !p.is_down() && near(p.position);
+            // those that rest at their own place at the base don't count
+            let rests = |v: &Vehicle| {
+                let home = v.garage.is_some_and(|g| g.0.distance(v.position) < 200.0);
+                home && !v.is_moving() && !v.blue_lights
+            };
+            let car = |v: &Vehicle| v.selectable && near(v.position) && !rests(v);
+            let about = |i: &incidents::Incident| {
+                let all = [&i.patients, &i.culprits, &i.repairs];
+                all.iter().any(|l| l.contains(&id))
+            };
+            // rather not before the player's eyes
+            let seen = left > -most && eyes.iter().any(|(e, far)| at.distance(*e) < far + 500.0);
+            let busy = self.persons.iter().any(crew)
+                || self.vehicles.iter().any(car)
+                || self.street.incidents.iter().any(about);
+            if !seen && !busy {
+                gone.push(id);
+            }
+        }
+        if !gone.is_empty() {
+            println!("taken away: {gone:?}");
+            self.persons.retain(|p| !gone.contains(&p.id));
         }
     }
 
