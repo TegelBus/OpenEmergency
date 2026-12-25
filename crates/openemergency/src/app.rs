@@ -2191,6 +2191,57 @@ impl App {
         }
     }
 
+    /// Drive to `to`, or next to it when somebody else has that spot.
+    fn drive_beside(&mut self, vi: usize, to: V2, stays: bool) -> bool {
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let nav = world.nav_for(self.vehicles[vi].asset.mover);
+        let spot = if stays {
+            self.vehicles[vi].place_beside(nav, to, &self.vehicles)
+        } else {
+            to
+        };
+        let v = &mut self.vehicles[vi];
+        v.drive_to(nav, spot) || spot != to && v.drive_to(nav, to)
+    }
+
+    /// Is somebody about to get into this vehicle?
+    fn being_boarded(&self, vi: usize) -> bool {
+        let v = &self.vehicles[vi];
+        let boards = |p: &Person| {
+            matches!(p.task, Task::Boarding(id) if id == v.id)
+                || p.actions
+                    .current
+                    .iter()
+                    .chain(&p.actions.queue)
+                    .any(|a| *a == Action::EnterCar(v.id))
+        };
+        let used = self.persons.iter().filter(|p| p.rides_in(v.id)).count();
+        used < v.capacity
+            && self.persons.iter().any(|p| {
+                p.on_foot() && !p.is_down() && p.position.distance(v.position) < 2500.0 && boards(p)
+            })
+    }
+
+    /// Before it drives off: those who are walking up to it get in first.
+    /// Not forever, somebody may be stuck.
+    fn waits_for_crew(&mut self, vi: usize, dt: f32) -> bool {
+        const PATIENCE: f32 = 30.0;
+        let v = &self.vehicles[vi];
+        let off = matches!(
+            v.actions.queue.front(),
+            Some(Action::Move(_) | Action::MoveToObject(_) | Action::FlyTo(..))
+        );
+        if !off {
+            return false;
+        }
+        let waits = v.for_crew < PATIENCE && self.being_boarded(vi);
+        let v = &mut self.vehicles[vi];
+        v.for_crew = if waits { v.for_crew + dt } else { 0.0 };
+        waits
+    }
+
     /// Parked behind the border of the map until it is called.
     fn waits_outside(&self, v: &Vehicle) -> bool {
         let map = self.world.as_ref().map(|w| &w.map);
@@ -2482,6 +2533,9 @@ impl App {
             if let Some(a) = before {
                 self.has_ended(id, &a);
             }
+            if self.waits_for_crew(vi, dt) {
+                continue;
+            }
             let v = &mut self.vehicles[vi];
             let Some(next) = v.actions.queue.pop_front() else {
                 continue;
@@ -2550,7 +2604,9 @@ impl App {
                     }
                 }
                 Action::Move(p) => {
-                    v.drive_to(world.nav_for(v.asset.mover), *p);
+                    // not on top of another one, unless it only passes by
+                    let last = !matches!(v.actions.queue.front(), Some(Action::Move(_)));
+                    self.drive_beside(vi, *p, last);
                 }
                 Action::MoveToObject(t) => {
                     let me = self.vehicles[vi].transform.w_axis.truncate();
@@ -3214,12 +3270,20 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
-        let Some(v) = self.selected_vehicle() else {
+        let id = self.selected;
+        let Some(vi) = self.vehicles.iter().position(|v| Some(v.id) == id) else {
             return;
         };
-        v.leaving = false;
-        if v.drive_to(world.nav_for(v.asset.mover), V2::new(dest.x, dest.y)) {
-            let d = v.destination().unwrap_or(V2::new(dest.x, dest.y));
+        self.vehicles[vi].leaving = false;
+        let to = V2::new(dest.x, dest.y);
+        if self.being_boarded(vi) {
+            let list = &mut self.vehicles[vi].actions;
+            list.push(crate::actions::Push::NewList, Action::Move(to));
+            self.order_marker = Some((dest, 0.0));
+        } else if self.drive_beside(vi, to, true) {
+            let d = self.vehicles[vi]
+                .destination()
+                .unwrap_or(V2::new(dest.x, dest.y));
             self.order_marker = Some((Vec3::new(d.x, d.y, world.map.top_at(d.x, d.y)), 0.0));
         } else {
             self.toast("The vehicle can't get there");

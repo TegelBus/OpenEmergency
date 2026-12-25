@@ -145,6 +145,8 @@ pub struct Vehicle {
     pub held: f32,
     /// Stopped by an officer, for so many more seconds.
     pub held_up: f32,
+    /// Seconds it has stood waiting for crew that is about to get in.
+    pub for_crew: f32,
     /// Told to turn around.
     pub turn_round: bool,
     /// A helicopter.
@@ -226,6 +228,25 @@ fn is_boat_part(p: &oe_assets::VehiclePart) -> bool {
     p.kind == PartKind::Super && p.name.to_uppercase().starts_with("FMB")
 }
 
+/// The nearest place around `at` that is `clear`, looked for in rings.
+pub fn nearest_place(
+    at: Vec2,
+    reach: f32,
+    step: f32,
+    clear: impl Fn(Vec2) -> bool,
+) -> Option<Vec2> {
+    let rings = (reach.clamp(0.0, 3000.0) / step) as usize;
+    (0..=rings).find_map(|r| {
+        let n = (r * 6).max(1);
+        (0..n)
+            .map(|k| {
+                let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                at + Vec2::from_angle(a) * (r as f32 * step)
+            })
+            .find(|p| clear(*p))
+    })
+}
+
 impl Vehicle {
     pub fn new(
         id: u32,
@@ -303,6 +324,7 @@ impl Vehicle {
             waiting: 0.0,
             held: 0.0,
             held_up: 0.0,
+            for_crew: 0.0,
             turn_round: false,
             flies,
             altitude: 0.0,
@@ -365,6 +387,22 @@ impl Vehicle {
         (self.next < self.path.len()).then(|| *self.path.last().unwrap())
     }
 
+    /// Is `p` closer than `margin` to where this one stands, or will stand
+    /// when it gets there?
+    pub fn takes_up(&self, p: Vec2, margin: f32) -> bool {
+        if self.hidden || self.loaded_on.is_some() {
+            return false;
+        }
+        let (at, heading) = match self.path[self.next.min(self.path.len())..] {
+            [] => (self.position, self.heading),
+            [to] => (to, (to - self.position).to_angle()),
+            [.., before, to] => (to, (to - before).to_angle()),
+        };
+        let q = Vec2::from_angle(-heading).rotate(p - at) - self.asset.center.truncate();
+        let gap = q.abs() - self.asset.size.truncate() * 0.5;
+        gap.max(Vec2::ZERO).length() <= margin
+    }
+
     pub fn is_moving(&self) -> bool {
         self.next < self.path.len() || self.speed > 1.0
     }
@@ -386,6 +424,23 @@ impl Vehicle {
             }
             _ => false,
         }
+    }
+
+    /// Where to go for `to`: next to whoever stands there already or is on
+    /// the way to that spot.
+    pub fn place_beside(&self, nav: &NavGrid, to: Vec2, others: &[Vehicle]) -> Vec2 {
+        let spot = if nav.is_free(to) {
+            to
+        } else {
+            nav.nearest_free(to).unwrap_or(to)
+        };
+        let half = self.asset.size.truncate() * 0.5;
+        let others = || others.iter().filter(|v| v.id != self.id);
+        if !others().any(|v| v.takes_up(spot, half.y)) {
+            return to;
+        }
+        let clear = |p| nav.is_free(p) && !others().any(|v| v.takes_up(p, half.x * 0.7));
+        nearest_place(spot, 2000.0, 60.0, clear).unwrap_or(to)
     }
 
     /// Room for crew and patients as the prototype has it; enough of it when

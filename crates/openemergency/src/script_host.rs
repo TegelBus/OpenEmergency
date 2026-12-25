@@ -1028,33 +1028,17 @@ impl ScriptWorld<'_> {
         };
         let clear = |p: Vec2| {
             nav.is_free(p)
-                && self.vehicles.iter().all(|v| {
-                    let stands = v.destination().unwrap_or(v.position);
-                    v.id as i64 == who || v.hidden || {
-                        let from = glam::Mat4::from_translation(stands.extend(0.0))
-                            * glam::Mat4::from_rotation_z(v.heading);
-                        let q = from.inverse().transform_point3(p.extend(0.0)) - v.asset.center;
-                        let half = v.asset.size * 0.5;
-                        let gap = Vec2::new(q.x.abs() - half.x, q.y.abs() - half.y);
-                        gap.max(Vec2::ZERO).length() > size * 0.7
-                    }
-                })
+                && self
+                    .vehicles
+                    .iter()
+                    .all(|v| v.id as i64 == who || !v.takes_up(p, size * 0.7))
                 && (vehicle.is_some()
                     || self.persons.iter().all(|x| {
                         x.id as i64 == who || !x.on_foot() || x.position.distance(p) > 45.0
                     }))
         };
         let step = if vehicle.is_some() { 60.0 } else { 45.0 };
-        let rings = (reach.clamp(0.0, 3000.0) / step) as usize;
-        (0..=rings).find_map(|r| {
-            let n = (r * 6).max(1);
-            (0..n)
-                .map(|k| {
-                    let a = k as f32 / n as f32 * std::f32::consts::TAU;
-                    at + Vec2::from_angle(a) * (r as f32 * step)
-                })
-                .find(|p| clear(*p))
-        })
+        crate::units::nearest_place(at, reach, step, clear)
     }
 
     /// Can this helicopter land there?
