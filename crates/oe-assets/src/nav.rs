@@ -649,16 +649,27 @@ impl NavGrid {
     /// Move the corners of a path onto the right-hand lane where it follows
     /// a street.
     pub fn keep_right(&self, path: &mut [Vec2], offset: f32) {
+        self.shift_right(path, offset, false);
+    }
+
+    /// The same for a route the map has for its traffic: that is a street
+    /// even where the ground does not say so.
+    pub fn keep_right_on_route(&self, path: &mut [Vec2], offset: f32) {
+        self.shift_right(path, offset, true);
+    }
+
+    fn shift_right(&self, path: &mut [Vec2], offset: f32, route: bool) {
         let old = path.to_vec();
         for i in 1..old.len().saturating_sub(1) {
-            if !self.is_road(old[i]) {
+            let street = self.is_road(old[i]);
+            if !street && !route {
                 continue;
             }
             let d = (old[i] - old[i - 1]).normalize_or_zero()
                 + (old[i + 1] - old[i]).normalize_or_zero();
             let right = Vec2::new(d.y, -d.x).normalize_or_zero();
             let p = old[i] + right * offset;
-            if self.is_road(p) && self.line_free(old[i], p) {
+            if (self.is_road(p) || !street) && self.line_free(old[i], p) {
                 path[i] = p;
             }
         }

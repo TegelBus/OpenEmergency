@@ -752,6 +752,14 @@ impl Vehicle {
 
 /// For each vehicle, the free distance to a vehicle in its way.
 pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
+    in_front(vehicles)
+        .into_iter()
+        .map(|f| f.map(|f| f.0))
+        .collect()
+}
+
+/// The free distance to whoever is in the way of each, and who that is.
+pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
     let ahead = |a: &Vehicle, b: &Vehicle| -> Option<f32> {
         let d = b.position - a.position;
         let dist = d.length();
@@ -781,9 +789,9 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
                     if ahead(b, a).is_some() && a.id < b.id {
                         return None;
                     }
-                    Some(gap)
+                    Some((gap, b.id))
                 })
-                .reduce(f32::min)
+                .min_by(|x, y| x.0.total_cmp(&y.0))
         })
         .collect()
 }

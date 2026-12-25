@@ -746,15 +746,35 @@ impl App {
                 let cars: Vec<_> = self.vehicles.iter().filter(|v| v.ambient).collect();
                 let mut slow: Vec<_> = cars.iter().filter(|v| v.waiting > 10.0).collect();
                 slow.sort_by(|a, b| b.waiting.total_cmp(&a.waiting));
+                let first = units::in_front(&self.vehicles);
+                let first: std::collections::HashMap<u32, _> =
+                    self.vehicles.iter().map(|v| v.id).zip(first).collect();
+                // those who wait for something else than a car that waits
+                let heads = slow.iter().filter(|v| {
+                    let f = first.get(&v.id).copied().flatten();
+                    f.is_none_or(|f| cars.iter().all(|c| c.id != f.1 || c.id > v.id))
+                });
+                let heads: Vec<String> = heads
+                    .map(|v| {
+                        let gap = self.street.signals.gap(v);
+                        let block = super::street::barrier_gap(v, &self.dummies);
+                        let f = first.get(&v.id).copied().flatten();
+                        format!(
+                            "\n    {} at {:.0} for {:.0}s: in front {f:?}, light {gap:?}, block {block:?}, held up {:.1}, squeeze {:.1}, corner {:?}",
+                            v.id, v.position, v.waiting, v.held_up, v.squeeze, v.path.get(v.next)
+                        )
+                    })
+                    .collect();
                 let worst = slow.iter().take(6);
                 let worst: Vec<String> = worst
                     .map(|v| format!("{} at {:.0} {:.0}s", v.id, v.position, v.waiting))
                     .collect();
                 format!(
-                    "{} cars, {} wait: {}",
+                    "{} cars, {} wait: {}{}",
                     cars.len(),
                     slow.len(),
-                    worst.join(", ")
+                    worst.join(", "),
+                    heads.concat()
                 )
             }
             "look" => match self.play_find(rest) {

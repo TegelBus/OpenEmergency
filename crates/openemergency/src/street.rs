@@ -230,6 +230,23 @@ impl Street {
     }
 }
 
+/// Whom `id` waits for, when that one waits for `id` in the end and nobody in
+/// the ring came earlier.
+fn ring(first: &HashMap<u32, u32>, id: u32) -> Option<u32> {
+    let other = *first.get(&id)?;
+    let mut at = other;
+    for _ in 0..first.len() {
+        if at == id {
+            return Some(other);
+        }
+        if at < id {
+            return None;
+        }
+        at = *first.get(&at)?;
+    }
+    None
+}
+
 /// The road cell closest to `at`, within 25 m.
 fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
     let nav = &world.nav;
@@ -359,7 +376,7 @@ fn drive_route(v: &mut Vehicle, world: &WorldAsset) {
     let (way, round) = rest_of_route(&line, v.position, V2::from_angle(v.heading));
     v.leaving = !round;
     v.path = way;
-    world.nav.keep_right(&mut v.path, units::LANE);
+    world.nav.keep_right_on_route(&mut v.path, units::LANE);
     v.next = 1;
 }
 
@@ -825,6 +842,7 @@ impl App {
                 }
             }
         }
+        self.untangle();
         // cars that are stuck behind something for too long turn off
         for v in self.vehicles.iter_mut().filter(|v| v.ambient) {
             v.waiting = if v.speed < 5.0 { v.waiting + dt } else { 0.0 };
@@ -879,6 +897,34 @@ impl App {
         v.heading = d.y.atan2(d.x);
         v.update_transform(&world.map);
         self.vehicles.push(v);
+    }
+
+    /// Cars that wait for each other in a ring stay there for ever: one of
+    /// them goes first.
+    fn untangle(&mut self) {
+        const PATIENCE: f32 = 20.0;
+        if !self
+            .vehicles
+            .iter()
+            .any(|v| v.ambient && v.waiting > PATIENCE)
+        {
+            return;
+        }
+        let first = units::in_front(&self.vehicles);
+        let first: HashMap<u32, u32> = self
+            .vehicles
+            .iter()
+            .zip(first)
+            .filter_map(|(v, f)| Some((v.id, f?.1)))
+            .collect();
+        for v in self.vehicles.iter_mut() {
+            if !v.ambient || v.waiting < PATIENCE || v.passing.is_some() {
+                continue;
+            }
+            if let Some(other) = ring(&first, v.id) {
+                v.passing = Some((other, 6.0));
+            }
+        }
     }
 
     /// Who stands or stops where (for tests).
@@ -1169,7 +1215,7 @@ impl App {
             return false;
         };
         let mut route = s.route.clone();
-        world.nav.keep_right(&mut route, units::LANE);
+        world.nav.keep_right_on_route(&mut route, units::LANE);
         // the first point lies on the edge of the map
         let d = (route[1] - route[0]).normalize_or_zero();
         let from = s.route[0] + V2::new(d.y, -d.x) * units::LANE;
@@ -1492,7 +1538,7 @@ impl App {
             }
             back.insert(0, v.position);
             // the route was on the other lane
-            world.nav.keep_right(&mut back, units::LANE * 2.0);
+            world.nav.keep_right_on_route(&mut back, units::LANE * 2.0);
             v.path = back;
             v.next = 1;
             v.waiting = 0.0;
@@ -2298,5 +2344,21 @@ impl App {
             }
             other => println!("unknown scenario {other}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_of_a_ring_goes() {
+        // 7 waits for the ring as well but is not in it
+        let first = HashMap::from([(3, 5), (5, 9), (9, 3), (7, 3)]);
+        assert_eq!(ring(&first, 3), Some(5));
+        assert_eq!(ring(&first, 5), None);
+        assert_eq!(ring(&first, 9), None);
+        assert_eq!(ring(&first, 7), None);
+        assert_eq!(ring(&first, 4), None);
     }
 }
