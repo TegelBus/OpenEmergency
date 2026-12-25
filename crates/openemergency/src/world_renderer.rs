@@ -194,6 +194,8 @@ pub struct WorldDrawOptions {
     pub shadows: bool,
     /// HDR, ambient occlusion, bloom, tone mapping, anti-aliasing.
     pub enhanced: bool,
+    /// On top of that: finer and softer shadows, smooth edges.
+    pub high: bool,
 }
 
 struct Mesh {
@@ -252,7 +254,8 @@ pub struct WorldRenderer {
     particle_textures: Vec<Arc<oe_assets::Texture>>,
     decals: Vec<(Mesh, glow::Texture)>,
     shadow: Option<ShadowMap>,
-    shadow_tried: bool,
+    /// The size of shadow map that was asked for last.
+    shadow_tried: i32,
     /// Seen from above: how much light the lamps give, and up to what height.
     lamplight: Option<LightMap>,
     lamplight_tried: bool,
@@ -331,6 +334,56 @@ uniform int u_blend;        // 1: decals, the texture's alpha counts
 uniform sampler2D u_lamps;  // light of the lamps, seen from above
 uniform vec4 u_lamp_area;   // middle, half size, 1 if there are any
 uniform float u_curve;      // from screen values to light
+uniform float u_time;
+uniform float u_wet;        // how wet the streets are
+uniform float u_soft;       // soft shadows: what a cm is on the shadow map, or 0
+uniform int u_coverage;     // 1: alpha says how much of the pixel is covered
+
+float hash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+// smooth noise with its slope: (value, d/dx, d/dy)
+vec3 noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  vec2 du = 6.0 * f * (1.0 - f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  float k = a - b - c + d;
+  return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y,
+              du * vec2(b - a + k * u.y, c - a + k * u.x));
+}
+
+// how water slopes: layers of waves that drift different ways
+vec2 ripples(vec2 p, float far) {
+  vec2 s = vec2(0.0);
+  float size = 260.0;
+  float high = 1.0;
+  vec2 way = vec2(0.8, 0.6);
+  for (int i = 0; i < 5; i++) {
+    // too small to see from here: would only flicker
+    float seen = clamp(size * 110.0 / far - 0.4, 0.0, 1.0);
+    vec2 q = p + way * u_time * (14.0 + size * 0.15);
+    // longer across the wind than along it
+    q = vec2(dot(q, way), dot(q, vec2(-way.y, way.x)) * 0.6) / size;
+    vec3 n = noise(q);
+    s += (way * n.y + vec2(-way.y, way.x) * n.z * 0.6) * high * seen;
+    size *= 0.52;
+    high *= 0.92;
+    way = vec2(way.x * 0.36 - way.y * 0.93, way.x * 0.93 + way.y * 0.36);
+  }
+  return s;
+}
+
+vec3 sky_at(vec3 r) {
+  return mix(u_fog_color, u_zenith, pow(clamp(r.z, 0.0, 1.0), 0.55));
+}
 
 vec3 lamplight(vec3 w, vec3 n) {
   if (u_lamp_area.w == 0.0) return vec3(0.0);
@@ -346,11 +399,42 @@ vec3 lin(vec3 c) {
   return u_linear == 1 ? pow(c, vec3(2.2)) : c;
 }
 
+// soft shadows: sharp where they start, softer further away
+float soft_sun(vec3 p, float ndl) {
+  float turn = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2832;
+  float slope = sqrt(1.0 - ndl * ndl) / max(ndl, 0.2);
+  float depth = 1.0 / 22000.0; // a cm in depth
+  float reach = 55.0;
+  float above = 0.0;
+  float found = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float r = sqrt((float(i) + 0.5) / 8.0) * reach;
+    float a = float(i) * 2.39996 + turn;
+    float d = texture2D(u_shadow, p.xy + vec2(cos(a), sin(a)) * r * u_soft).r;
+    if (d < p.z - (5.0 + r * slope) * depth) { above += d; found += 1.0; }
+  }
+  if (found == 0.0) return 1.0;
+  float gap = (p.z - above / found) / depth;
+  float wide = clamp(gap * 0.035, 3.0, reach);
+  float lit = 0.0;
+  for (int i = 0; i < 16; i++) {
+    float r = sqrt((float(i) + 0.5) / 16.0) * wide;
+    float a = float(i) * 2.39996 + turn;
+    float d = texture2D(u_shadow, p.xy + vec2(cos(a), sin(a)) * r * u_soft).r;
+    lit += (p.z - (5.0 + r * slope) * depth > d) ? 0.0 : 1.0;
+  }
+  return lit / 16.0;
+}
+
 float sun_visible(vec3 w, float ndl) {
   if (u_shadow_on == 0) return 1.0;
   vec4 lp = u_light_vp * vec4(w, 1.0);
   vec3 p = lp.xyz / lp.w * 0.5 + 0.5;
   if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
+  if (u_soft > 0.0) {
+    vec2 q = abs(p.xy - 0.5) * 2.0;
+    return mix(soft_sun(p, ndl), 1.0, smoothstep(0.85, 1.0, max(q.x, q.y)));
+  }
   float bias = 0.0008 + 0.0025 * (1.0 - ndl);
   float lit = 0.0;
   for (int i = -1; i <= 1; i++) {
@@ -434,15 +518,51 @@ void main() {
   if (u_use_tex == 2) {
     // water: darker straight down, brighter (sky reflection) at grazing angles
     vec3 view = normalize(u_eye - v_world);
+    if (u_linear == 1) {
+      vec2 s = ripples(v_world.xy, d);
+      vec3 n = normalize(vec3(-s * 0.2, 1.0));
+      float sun = sun_visible(v_world, u_sun.z);
+      vec3 light = mix(u_amb_ground, u_amb_sky, 0.8) + u_sun_color * max(dot(n, u_sun), 0.0) * (0.35 + 0.65 * sun);
+      // the sides of the waves that look at you let more light through
+      float side = smoothstep(0.0, 1.0, 0.42 + dot(s, view.xy) * 0.5);
+      vec3 c = mix(vec3(0.013, 0.046, 0.056), vec3(0.044, 0.112, 0.114), side) * light;
+      vec3 r = reflect(-view, n);
+      r.z = abs(r.z);
+      float fresnel = 0.05 + 0.95 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
+      c = mix(c, sky_at(r) * (0.6 + 0.4 * sun), fresnel);
+      vec3 h = normalize(view + u_sun);
+      float wide = pow(max(dot(n, h), 0.0), 180.0);
+      c += u_sun_color * wide * sun * 1.6;
+      // lamps on the bank
+      c += lamplight(v_world, n) * (0.03 + 0.25 * pow(side, 6.0));
+      gl_FragColor = vec4(mix(c, u_fog_color, f * f), 0.93 + 0.07 * fresnel);
+      return;
+    }
     float fresnel = pow(1.0 - clamp(view.z, 0.0, 1.0), 3.0);
     vec3 h = normalize(view + u_sun);
     float glint = pow(max(h.z, 0.0), 120.0) * sun_visible(v_world, 1.0);
-    vec3 w = mix(lin(u_color.rgb), mix(u_fog_color, u_zenith, 0.4), fresnel * 0.7) + u_sun_color * glint * 0.8;
+    vec3 day = min(u_amb_sky + u_sun_color * u_sun.z, vec3(1.0));
+    vec3 w = mix(lin(u_color.rgb) * day, mix(u_fog_color, u_zenith, 0.4), fresnel * 0.7) + u_sun_color * glint * 0.8;
     gl_FragColor = vec4(mix(w, u_fog_color, f * f), mix(u_color.a, 1.0, fresnel * 0.5));
     return;
   }
   vec4 base = u_use_tex == 1 ? texture2D(u_tex, v_uv) : vec4(0.62, 0.62, 0.6, 1.0);
-  if (u_alpha_test == 1 && base.a < 0.5) discard;
+  float cover = 1.0;
+  if (u_alpha_test == 1) {
+#ifdef NEW_SHADER_INTERFACE
+    if (u_coverage == 1) {
+      // smooth edges; and leaves far away must not thin out
+      vec2 size = vec2(textureSize(u_tex, 0));
+      vec2 tx = dFdx(v_uv) * size;
+      vec2 ty = dFdy(v_uv) * size;
+      float level = max(0.0, 0.5 * log2(max(dot(tx, tx), dot(ty, ty))));
+      float a = base.a * (1.0 + min(level, 4.0) * 0.2);
+      cover = clamp((a - 0.5) / max(fwidth(a), 0.0001) + 0.5, 0.0, 1.0);
+      if (cover < 0.05) discard;
+    } else
+#endif
+    if (base.a < 0.5) discard;
+  }
   base.rgb = lin(base.rgb);
   // some models have corners without a direction
   float len = length(v_normal);
@@ -452,7 +572,27 @@ void main() {
   float ndl = max(dot(n, u_sun), 0.0);
   float sun = u_even == 2 ? 1.0 : sun_visible(v_world, ndl);
   vec3 ambient = mix(u_amb_ground, u_amb_sky, n.z * 0.5 + 0.5);
-  vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun + lamplight(v_world, n));
+  vec3 lamps = lamplight(v_world, n);
+  float shine = 0.0;
+  if (u_wet > 0.0 && u_linear == 1 && n.z > 0.5) {
+    // wet: darker, and puddles where it is flat, but not in the grass
+    float flat_ = smoothstep(0.9, 0.995, n.z);
+    float green = clamp((base.g - max(base.r, base.b)) * 14.0, 0.0, 1.0);
+    float low = noise(v_world.xy / 340.0).x * 0.65 + noise(v_world.xy / 95.0).x * 0.35;
+    float pool = smoothstep(0.52, 0.66, low + 0.08 * u_wet) * flat_ * (1.0 - green);
+    base.rgb *= mix(1.0, mix(0.62, 0.42, pool), u_wet);
+    shine = u_wet * (1.0 - green * 0.8) * mix(0.25, 1.0, pool) * flat_;
+  }
+  vec3 color = base.rgb * (ambient + u_sun_color * ndl * sun + lamps);
+  if (shine > 0.0) {
+    vec3 view = normalize(u_eye - v_world);
+    vec2 s = ripples(v_world.xy * 6.0, d * 6.0);
+    vec3 m = normalize(vec3(n.xy - s * 0.02, n.z));
+    vec3 r = reflect(-view, m);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(m, view), 0.0, 1.0), 5.0);
+    color = mix(color, sky_at(r), clamp(0.12 + fresnel * 2.0, 0.0, 1.0) * shine);
+    color += lamps * 0.16 * shine;
+  }
   if (u_spec > 0.0) {
     vec3 view = normalize(u_eye - v_world);
     vec3 h = normalize(view + u_sun);
@@ -465,7 +605,7 @@ void main() {
       color = mix(color, sky, fresnel * u_spec * 1.6);
     }
   }
-  gl_FragColor = vec4(mix(color, u_fog_color, f * f), u_blend == 1 ? base.a : 1.0);
+  gl_FragColor = vec4(mix(color, u_fog_color, f * f), u_blend == 1 ? base.a : cover);
 }
 "#;
 
@@ -926,7 +1066,7 @@ impl WorldRenderer {
             particle_textures: Vec::new(),
             decals: Vec::new(),
             shadow: None,
-            shadow_tried: false,
+            shadow_tried: 0,
             lamplight: None,
             lamplight_tried: false,
             panes: [None, None, None],
@@ -1237,12 +1377,12 @@ impl WorldRenderer {
         drawn
     }
 
-    fn light_view_proj(camera: &RtsCamera, sun: Vec3) -> (Mat4, f32) {
+    fn light_view_proj(camera: &RtsCamera, sun: Vec3, size: i32) -> (Mat4, f32) {
         let half = (camera.distance * 1.15).clamp(1500.0, 9000.0);
         let view = Mat4::look_at_rh(camera.target + sun * 30000.0, camera.target, Vec3::Z);
         // snap to whole shadow-map texels so shadows don't shimmer while
         // the camera moves
-        let texel = 2.0 * half / 2048.0;
+        let texel = 2.0 * half / size as f32;
         let o = view.transform_point3(camera.target);
         let snap = Vec3::new(
             (o.x / texel).round() * texel - o.x,
@@ -1421,10 +1561,18 @@ impl WorldRenderer {
             }
             self.ensure_dynamic(gl, scene);
             self.show_picture(gl, scene);
-            if opts.shadows && !self.shadow_tried {
-                self.shadow_tried = true;
-                self.shadow = create_shadow_map(gl, 2048);
+            let soft = opts.enhanced && opts.high;
+            let fineness = if soft { 4096 } else { 2048 };
+            if opts.shadows && self.shadow_tried != fineness {
+                self.shadow_tried = fineness;
+                if let Some(old) = self.shadow.take() {
+                    gl.delete_framebuffer(old.fbo);
+                    gl.delete_texture(old.depth);
+                }
+                self.shadow =
+                    create_shadow_map(gl, fineness).or_else(|| create_shadow_map(gl, 2048));
             }
+            let fineness = self.shadow.as_ref().map_or(2048, |s| s.size);
 
             gl.use_program(Some(self.program));
             let program = self.program;
@@ -1448,7 +1596,7 @@ impl WorldRenderer {
             self.stir(gl, &view, scene);
 
             // ---- shadow map ------------------------------------------------
-            let (light_vp, _) = Self::light_view_proj(camera, scene.sky.sun_dir);
+            let (light_vp, half) = Self::light_view_proj(camera, scene.sky.sun_dir, fineness);
             let shadows = opts.shadows && self.shadow.is_some();
             if let Some(sm) = self.shadow.as_ref().filter(|_| opts.shadows) {
                 let mut viewport = [0i32; 4];
@@ -1499,7 +1647,7 @@ impl WorldRenderer {
                 && self
                     .post
                     .as_mut()
-                    .is_some_and(|p| p.begin(gl, screen.viewport[2], screen.viewport[3]));
+                    .is_some_and(|p| p.begin(gl, screen.viewport[2], screen.viewport[3], soft));
             if !enhanced {
                 screen.restore(gl);
             }
@@ -1523,7 +1671,11 @@ impl WorldRenderer {
                 false,
                 &light_vp.to_cols_array(),
             );
-            gl.uniform_1_f32(loc("u_texel").as_ref(), 1.0 / 2048.0);
+            gl.uniform_1_f32(loc("u_texel").as_ref(), 1.0 / fineness as f32);
+            let cm = if soft && enhanced { 0.5 / half } else { 0.0 };
+            gl.uniform_1_f32(loc("u_soft").as_ref(), cm);
+            gl.uniform_1_f32(loc("u_time").as_ref(), sky.time % 3600.0);
+            gl.uniform_1_f32(loc("u_wet").as_ref(), (sky.rain * 1.5).min(1.0));
             gl.uniform_1_i32(loc("u_linear").as_ref(), enhanced as i32);
             let (sun_color, amb_sky, amb_ground, zenith, glow) = if enhanced {
                 (
@@ -1661,7 +1813,16 @@ impl WorldRenderer {
             gl.enable(glow::CULL_FACE);
             gl.cull_face(glow::BACK);
             gl.front_face(glow::CCW);
+            let smooth = enhanced && self.post.as_ref().is_some_and(|p| p.smooth());
+            if smooth {
+                gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+                gl.uniform_1_i32(loc("u_coverage").as_ref(), 1);
+            }
             self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
+            if smooth {
+                gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+                gl.uniform_1_i32(loc("u_coverage").as_ref(), 0);
+            }
             gl.disable(glow::CULL_FACE);
 
             let glow = if enhanced { 1.3 } else { 1.0 };

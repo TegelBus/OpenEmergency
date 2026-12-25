@@ -55,6 +55,7 @@ Usage: OpenEmergency [options]
   --model <path>       (viewer) open a model, e.g. Models/Vehicles/Ambulance/itw.V3O
   --screenshot <file>  render one frame to a PNG and exit
   --size <W>x<H>       window size
+  --fullscreen         start fullscreen (F11 or Alt+Enter switches)
   --no-textures        start with textures off
   --msaa <n>           anti-aliasing samples (default 4, 0 = off)
 ";
@@ -62,12 +63,14 @@ Usage: OpenEmergency [options]
 struct WindowArgs {
     size: Option<[f32; 2]>,
     msaa: u16,
+    full: bool,
 }
 
 fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
     let mut args = StartupArgs::default();
     let mut size = None;
     let mut msaa = 4;
+    let mut full = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
@@ -113,6 +116,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             "--alarm" => args.alarm = Some(value("--alarm")?),
             "--classic" => args.classic = true,
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
+            "--fullscreen" => full = true,
             "--no-textures" => args.no_textures = true,
             "--msaa" => msaa = value("--msaa")?.parse().map_err(|_| "bad --msaa value")?,
             "--size" => {
@@ -130,7 +134,7 @@ fn parse_args() -> Result<(StartupArgs, WindowArgs), String> {
             other => return Err(format!("unknown option {other}\n\n{HELP}")),
         }
     }
-    Ok((args, WindowArgs { size, msaa }))
+    Ok((args, WindowArgs { size, msaa, full }))
 }
 
 fn icon() -> egui::IconData {
@@ -169,12 +173,16 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OpenEmergency")
+        .with_inner_size(window.size.unwrap_or([1280.0, 800.0]))
+        .with_min_inner_size([800.0, 500.0])
+        .with_icon(icon());
+    if window.full {
+        viewport = viewport.with_fullscreen(true);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OpenEmergency")
-            .with_inner_size(window.size.unwrap_or([1280.0, 800.0]))
-            .with_min_inner_size([800.0, 500.0])
-            .with_icon(icon()),
+        viewport,
         depth_buffer: 24,
         multisampling: window.msaa,
         renderer: eframe::Renderer::Glow,

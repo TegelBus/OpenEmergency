@@ -12,7 +12,7 @@ use oe_formats::emitter::{parse_materials, Material};
 use oe_vfs::Vfs;
 
 use crate::particles::{Effects, Emitter, Rng};
-use crate::world_renderer::ParticleBatch;
+use crate::world_renderer::{ParticleBatch, Pool};
 
 /// Map objects get ids from here on (units count up from 1).
 pub const OBJECT_ID_BASE: u32 = 1_000_000;
@@ -133,6 +133,8 @@ pub struct Fires {
     loose: Vec<Emitter>,
     tick: f32,
     pub map_effects: Vec<MapEffect>,
+    /// Light that falls off to all sides.
+    round: Arc<oe_assets::Texture>,
     /// Smoke scripts ask for, by actor id.
     smoking: HashMap<i64, Emitter>,
     smoke_wanted: HashMap<i64, Vec3>,
@@ -187,6 +189,24 @@ struct ProtoFire {
     effect: Option<String>,
 }
 
+/// A round spot of light, brightest in the middle.
+fn round_light() -> Arc<oe_assets::Texture> {
+    let n = 64;
+    let mut rgba = Vec::with_capacity(n * n * 4);
+    for i in 0..n * n {
+        let at = |k: usize| (k as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+        let far = at(i % n).hypot(at(i / n)).min(1.0);
+        let v = ((1.0 - far * far).powi(2) * 255.0) as u8;
+        rgba.extend([v, v, v, 255]);
+    }
+    Arc::new(oe_assets::Texture {
+        width: n as u32,
+        height: n as u32,
+        rgba,
+        has_alpha: false,
+    })
+}
+
 impl Fires {
     /// No map loaded: nothing can burn.
     pub fn empty() -> Fires {
@@ -201,6 +221,7 @@ impl Fires {
             loose: Vec::new(),
             tick: 0.0,
             map_effects: Vec::new(),
+            round: round_light(),
             smoking: HashMap::new(),
             smoke_wanted: HashMap::new(),
             started: Vec::new(),
@@ -225,6 +246,7 @@ impl Fires {
             loose: Vec::new(),
             tick: 0.0,
             map_effects: Vec::new(),
+            round: round_light(),
             smoking: HashMap::new(),
             smoke_wanted: HashMap::new(),
             started: Vec::new(),
@@ -1061,6 +1083,39 @@ impl Fires {
         }
         self.sprays.retain(|_, e| !e.finished());
         self.loose.retain(|e| !e.finished());
+    }
+
+    /// The light of the flames on what is around them.
+    pub fn glow(&self, time: f32, out: &mut Vec<Pool>) {
+        for o in &self.objects {
+            let points = o.points.iter().map(|&i| &self.points[i]);
+            let (mut at, mut much, mut n) = (Vec3::ZERO, 0.0f32, 0.0f32);
+            for p in points.filter(|p| p.active()) {
+                at += p.world;
+                much += p.temp.clamp(0.0, 1.0);
+                n += 1.0;
+            }
+            if much <= 0.0 {
+                continue;
+            }
+            let at = at / n;
+            // flames are never still
+            let t = time + o.index as f32 * 1.7;
+            let flicker = 0.84 + 0.1 * (t * 11.0).sin() * (t * 7.3).cos() + 0.06 * (t * 23.0).sin();
+            let size = 350.0 + o.radius.min(900.0) * 0.9 + 60.0 * much.sqrt();
+            let strong = (0.55 + 0.15 * much.sqrt()).min(1.2) * flicker;
+            let corner = |x: f32, y: f32| at + Vec3::new(x * size, y * size, 250.0);
+            out.push(Pool {
+                corners: [
+                    corner(-1.0, -1.0),
+                    corner(1.0, -1.0),
+                    corner(1.0, 1.0),
+                    corner(-1.0, 1.0),
+                ],
+                color: Vec3::new(1.0, 0.56, 0.24) * strong,
+                map: self.round.clone(),
+            });
+        }
     }
 
     pub fn draw(&self, out: &mut Vec<ParticleBatch>) {

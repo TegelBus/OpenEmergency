@@ -169,7 +169,9 @@ pub struct App {
     paused: bool,
     fog: bool,
     shadows: bool,
-    enhanced: bool,
+    /// 0 = as the original, 1 = enhanced, 2 = that with the best shadows
+    /// and edges.
+    quality: u8,
     minimap: Option<egui::TextureHandle>,
 
     // units
@@ -370,7 +372,12 @@ impl App {
             paused: false,
             fog: true,
             shadows: true,
-            enhanced: !args.classic,
+            quality: match args.classic {
+                true => 0,
+                // most Macs do without a graphics card of their own
+                false if cfg!(target_os = "macos") => 1,
+                false => 2,
+            },
             minimap: None,
             catalog: Vec::new(),
             unit_icons: HashMap::new(),
@@ -495,6 +502,20 @@ impl App {
         if !args.classic && stored("modern_hud").as_deref() == Some("false") {
             app.hud.modern = false;
         }
+
+        if !args.classic {
+            if let Some(n) = stored("quality").and_then(|n| n.parse().ok()) {
+                app.quality = n;
+            }
+        }
+        if let Some(n) = std::env::var("OE_QUALITY")
+            .ok()
+            .and_then(|n| n.parse().ok())
+        {
+            app.quality = n;
+        }
+        app.fog = stored("fog").as_deref() != Some("false");
+        app.shadows = stored("shadows").as_deref() != Some("false");
 
         if let Some(n) = stored("difficulty").and_then(|n| n.parse::<usize>().ok()) {
             app.difficulty = Difficulty::ALL.get(n).map_or(app.difficulty, |l| l.0);
@@ -1113,7 +1134,9 @@ impl App {
         let mut viewer = false;
         let mut fog = self.fog;
         let mut shadows = self.shadows;
-        let mut enhanced = self.enhanced;
+        let mut quality = self.quality;
+        let mut full = Self::is_fullscreen(ui.ctx());
+        let was_full = full;
         let (back, _) = Self::page(ui, "Options", |ui| {
             ui.label(
                 RichText::new("EMERGENCY 4 FOLDER")
@@ -1136,6 +1159,25 @@ impl App {
                     .strong()
                     .color(Color32::GRAY),
             );
+            ui.checkbox(&mut full, "Fullscreen (F11 or Alt+Enter)");
+            ui.horizontal(|ui| {
+                for (k, name, what) in [
+                    (0, "Original look", "As the game always looked."),
+                    (
+                        1,
+                        "Enhanced",
+                        "Ambient occlusion, glow, filmic colours, real water and wet streets.",
+                    ),
+                    (
+                        2,
+                        "Best",
+                        "Enhanced, with soft shadows and smooth edges. For a good graphics card.",
+                    ),
+                ] {
+                    ui.selectable_value(&mut quality, k, name)
+                        .on_hover_text(what);
+                }
+            });
             ui.checkbox(&mut fog, "Distance fog");
             ui.checkbox(&mut shadows, "Shadows");
             ui.add(
@@ -1147,8 +1189,6 @@ impl App {
                 .on_hover_text(
                     "The game's HUD layout in a clean modern look. Off = the original look.",
                 );
-            ui.checkbox(&mut enhanced, "Enhanced graphics")
-                .on_hover_text("Ambient occlusion, glow, filmic colours and anti-aliasing. Off = the game's original look.");
             ui.add_space(16.0);
             ui.label(RichText::new("OTHER").small().strong().color(Color32::GRAY));
             original = ui
@@ -1169,7 +1209,10 @@ impl App {
         });
         self.fog = fog;
         self.shadows = shadows;
-        self.enhanced = enhanced;
+        self.quality = quality;
+        if full != was_full {
+            Self::set_fullscreen(ui.ctx(), full);
+        }
         if choose {
             self.choose_folder();
         }
@@ -1185,6 +1228,14 @@ impl App {
         if back {
             self.screen = Screen::Menu;
         }
+    }
+
+    fn is_fullscreen(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+    }
+
+    fn set_fullscreen(ctx: &egui::Context, on: bool) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
     fn loading_screen(&mut self, ui: &mut egui::Ui) {
@@ -4014,6 +4065,9 @@ impl App {
         self.lamps
             .draw(self.sim_time, &mut scene.pools, &mut scene.coronas);
         self.fires.draw(&mut scene.particles);
+        if self.quality > 0 {
+            self.fires.glow(self.sim_time, &mut scene.pools);
+        }
         scene.ribbons = self.hose_lines();
         self.draw_barriers(&mut scene);
         self.draw_bridges(&mut scene);
@@ -4130,7 +4184,8 @@ impl App {
         let opts = WorldDrawOptions {
             fog: self.fog,
             shadows: self.shadows,
-            enhanced: self.enhanced,
+            enhanced: self.quality > 0,
+            high: self.quality > 1,
         };
         let scene = Arc::new(self.frame_scene());
         ui.painter().add(egui::PaintCallback {
@@ -5212,6 +5267,12 @@ impl App {
                                 self.paused = false;
                             }
                             ui.add_space(6.0);
+                            let full = Self::is_fullscreen(&ctx);
+                            let name = if full { "Window" } else { "Fullscreen" };
+                            if Self::big_button(ui, name, true).clicked() {
+                                Self::set_fullscreen(&ctx, !full);
+                            }
+                            ui.add_space(6.0);
                             if Self::big_button(ui, "Main menu", true).clicked() {
                                 self.paused = false;
                                 self.screen = Screen::Menu;
@@ -5330,6 +5391,13 @@ fn world_title(world: &WorldAsset) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let switch = ctx.input_mut(|i| {
+            let f11 = i.consume_key(egui::Modifiers::NONE, Key::F11);
+            f11 || i.consume_key(egui::Modifiers::ALT, Key::Enter)
+        });
+        if switch {
+            Self::set_fullscreen(&ctx, !Self::is_fullscreen(&ctx));
+        }
         self.poll_loading(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -5368,6 +5436,9 @@ impl eframe::App for App {
         }
         storage.set_string("volume", self.audio.volume.to_string());
         storage.set_string("modern_hud", self.hud.modern.to_string());
+        storage.set_string("quality", self.quality.to_string());
+        storage.set_string("fog", self.fog.to_string());
+        storage.set_string("shadows", self.shadows.to_string());
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();
         let level = Difficulty::ALL.iter().position(|l| l.0 == self.difficulty);
         storage.set_string("difficulty", level.unwrap_or(1).to_string());

@@ -54,6 +54,7 @@ impl Changing {
         Changing {
             kind: Some(kind),
             left: 1e6,
+            age: 1e6,
             ..Default::default()
         }
     }

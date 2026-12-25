@@ -196,7 +196,54 @@ pub struct PostFx {
     /// full size: scene (HDR + depth), LDR result; half: AO ×2, bloom ×2
     targets: Vec<Target>,
     size: (i32, i32),
+    /// The scene is drawn into this first, with several samples a pixel.
+    fine: Option<Fine>,
+    /// Whether that was asked for the last time.
+    fine_tried: bool,
     pub failed: bool,
+}
+
+struct Fine {
+    fbo: glow::Framebuffer,
+    color: glow::Renderbuffer,
+    depth: glow::Renderbuffer,
+}
+
+unsafe fn make_fine(gl: &glow::Context, width: i32, height: i32) -> Option<Fine> {
+    let most = gl.get_parameter_i32(glow::MAX_SAMPLES);
+    // a very large picture has small pixels, and takes a lot of memory
+    let samples = if width * height > 5_000_000 { 2 } else { 4 }.min(most);
+    if samples < 2 {
+        return None;
+    }
+    let color = gl.create_renderbuffer().ok()?;
+    let depth = gl.create_renderbuffer().ok()?;
+    let fbo = gl.create_framebuffer().ok()?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    for (buffer, format, place) in [
+        (color, glow::RGBA16F, glow::COLOR_ATTACHMENT0),
+        (depth, glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT),
+    ] {
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+        gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, format, width, height);
+        gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, place, glow::RENDERBUFFER, Some(buffer));
+    }
+    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+    let fine = Fine { fbo, color, depth };
+    let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+    if ok && gl.get_error() == glow::NO_ERROR {
+        return Some(fine);
+    }
+    fine.free(gl);
+    None
+}
+
+impl Fine {
+    unsafe fn free(self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_renderbuffer(self.color);
+        gl.delete_renderbuffer(self.depth);
+    }
 }
 
 const P_AO: usize = 0;
@@ -407,12 +454,17 @@ impl PostFx {
                 quad_buffer,
                 targets: Vec::new(),
                 size: (0, 0),
+                fine: None,
+                fine_tried: false,
                 failed: false,
             })
         }
     }
 
     unsafe fn free_targets(&mut self, gl: &glow::Context) {
+        if let Some(f) = self.fine.take() {
+            f.free(gl);
+        }
         for t in self.targets.drain(..) {
             gl.delete_framebuffer(t.fbo);
             gl.delete_texture(t.color);
@@ -424,11 +476,18 @@ impl PostFx {
 
     /// Make sure the off-screen images match the view and start drawing
     /// the scene into them. Returns false if that isn't possible.
-    pub unsafe fn begin(&mut self, gl: &glow::Context, width: i32, height: i32) -> bool {
+    pub unsafe fn begin(
+        &mut self,
+        gl: &glow::Context,
+        width: i32,
+        height: i32,
+        smooth: bool,
+    ) -> bool {
         if self.failed || width < 8 || height < 8 {
             return false;
         }
-        if self.size != (width, height) || self.targets.is_empty() {
+        let other = self.size != (width, height) || self.fine_tried != smooth;
+        if other || self.targets.is_empty() {
             self.free_targets(gl);
             let (hw, hh) = ((width / 2).max(1), (height / 2).max(1));
             let made = [
@@ -449,12 +508,24 @@ impl PostFx {
             }
             self.targets = made.into_iter().flatten().collect();
             self.size = (width, height);
+            self.fine_tried = smooth;
+            if smooth {
+                // forget errors of others
+                (0..16).any(|_| gl.get_error() == glow::NO_ERROR);
+                self.fine = make_fine(gl, width, height);
+            }
         }
         let t = &self.targets[T_SCENE];
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
+        let fbo = self.fine.as_ref().map_or(t.fbo, |f| f.fbo);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
         gl.disable(glow::SCISSOR_TEST);
         gl.viewport(0, 0, t.width, t.height);
         true
+    }
+
+    /// Is the scene drawn with several samples a pixel?
+    pub fn smooth(&self) -> bool {
+        self.fine.is_some()
     }
 
     unsafe fn pass(
@@ -495,6 +566,17 @@ impl PostFx {
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::BLEND);
         gl.depth_mask(false);
+        if let Some(f) = &self.fine {
+            let to = &self.targets[T_SCENE];
+            let (w, h) = (to.width, to.height);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(f.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.fbo));
+            gl.depth_mask(true);
+            for what in [glow::COLOR_BUFFER_BIT, glow::DEPTH_BUFFER_BIT] {
+                gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, what, glow::NEAREST);
+            }
+            gl.depth_mask(false);
+        }
         let t = |i: usize| self.targets[i].color;
         let half = &self.targets[T_AO];
         let half_texel = [1.0 / half.width as f32, 1.0 / half.height as f32];

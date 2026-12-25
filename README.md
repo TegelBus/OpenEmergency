@@ -30,7 +30,8 @@ extinguishers, with the game's own flame and smoke effects.
 | Buildings, vehicles with wheels/doors, trees, props | ✅ |
 | Strategy camera, minimap | ✅ |
 | Sun shadows, sky, mipmapped ground, flashing blue lights | ✅ |
-| Enhanced graphics (HDR, ambient occlusion, glow, filmic colour, FXAA, glossy paint); can be switched off for the original look | ✅ |
+| Enhanced graphics (HDR, ambient occlusion, glow, filmic colour, FXAA, glossy paint, moving water, wet streets, light from fires); "Best" adds soft shadows and smooth edges, "Original look" switches it all off | ✅ |
+| Fullscreen (F11, Alt+Enter, Options or the pause menu) | ✅ |
 | Order units (incl. mod units), select, drive with pathfinding | ✅ |
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
 | Textures: `.dds` (DXT1/3/5), `.png`, `.tga`, `.bmp`, `.jpg` | ✅ |
@@ -100,6 +101,7 @@ command-line tool.
 | Zoom | mouse wheel |
 | All orders for a target (equipment from a vehicle, …) | hold the right mouse button on it |
 | Quick save / quick load | F5 / F9 |
+| Fullscreen | F11 / Alt+Enter |
 | Jump | click the minimap |
 | Order a unit | click it in the bar at the bottom, then click on the map |
 | Select | left-click a unit, or drag a box around several (Shift adds) |
@@ -125,6 +127,8 @@ See [docs/formats.md](docs/formats.md) for everything we know about the file for
 
 Test versions for Windows, Mac and Linux are on the
 [Releases page](https://github.com/TegelBus/OpenEmergency/releases).
+For Windows, `OpenEmergency-setup.exe` installs it with a shortcut; the zip works
+without installing.
 
 For the very newest version: every push to `main` builds `OpenEmergency.exe` for Windows. Open the
 [Actions tab](https://github.com/TegelBus/OpenEmergency/actions/workflows/build.yml),
