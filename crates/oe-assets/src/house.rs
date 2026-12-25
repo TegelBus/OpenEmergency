@@ -44,6 +44,9 @@ pub struct House {
     pub jump: Option<Vec2>,
     /// Crews may go in.
     pub accessible: bool,
+    /// Its walls, for those who go around it; empty once they are in the
+    /// route grids.
+    pub shell: Vec<Footprint>,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +335,7 @@ pub fn build(
         }
     }
     let nav = NavGrid::from_cost(origin, CELL, w, h, cost);
+    let shell = walls.iter().flat_map(|w| outline(w, 60.0)).collect();
 
     let entrance = door.map(|d| {
         let b = d.model.bounds;
@@ -377,6 +381,7 @@ pub fn build(
         locked: false,
         jump: None,
         accessible: true,
+        shell,
     })
 }
 

@@ -250,9 +250,18 @@ impl ActionList {
     }
 
     /// All that is still to do, for a saved game; what was begun starts
-    /// again.
+    /// again, but nobody waits twice.
     pub fn orders(&self) -> Vec<Action> {
-        self.current.iter().chain(&self.queue).cloned().collect()
+        let left = |t: f32| (t - self.elapsed).max(0.0);
+        let first = self.current.clone().map(|a| match a {
+            Action::Wait(t) => Action::Wait(left(t)),
+            Action::Dive(t) => Action::Dive(left(t)),
+            other => other,
+        });
+        first
+            .into_iter()
+            .chain(self.queue.iter().cloned())
+            .collect()
     }
 
     pub fn from_orders(orders: Vec<Action>) -> ActionList {

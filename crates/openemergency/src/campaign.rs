@@ -340,6 +340,7 @@ impl App {
         self.state.update(dt);
         self.state.count_people(&self.persons);
         self.change_areas();
+        self.free_the_pinned();
         self.fire_news();
         self.drop_things(dt);
         self.move_along(dt);
@@ -621,6 +622,19 @@ impl App {
         self.state.events.extend(events);
     }
 
+    /// Those who lay under something that is gone can be helped now.
+    fn free_the_pinned(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        for name in self.things.freed(&world) {
+            let who = self.persons.iter_mut();
+            for p in who.filter(|p| p.name.eq_ignore_ascii_case(&name)) {
+                p.script.flags.retain(|f| *f != super::helpers::BLOCKED);
+            }
+        }
+    }
+
     /// Parts of the map that became passable, or stopped being so.
     fn change_areas(&mut self) {
         if self.state.areas.is_empty() {
@@ -745,6 +759,14 @@ impl App {
                 || vehicle.is_some_and(|v| v.next >= v.path.len());
             if there {
                 done.push(*id);
+            }
+        }
+        // a path may lead through the door of a house
+        if let Some(world) = self.world.clone() {
+            let on = &self.state.followers;
+            let walkers = self.persons.iter_mut();
+            for p in walkers.filter(|p| p.on_foot() && on.contains_key(&p.id)) {
+                p.house = world.house_at(p.position);
             }
         }
         self.state.movers.extend(movers);

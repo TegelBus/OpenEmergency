@@ -55,8 +55,19 @@ const DEPARTMENTS: [(&str, &[&str]); 4] = [
     ("btnTHW", &["tec", "thw"]),
 ];
 
+/// The navigator button of a `SquadType`.
+pub(super) fn service_button(squad: i32) -> Option<&'static str> {
+    match squad {
+        crate::persons::FIRE_BRIGADE => Some("btnFireDept"),
+        crate::persons::POLICE => Some("btnPolice"),
+        crate::persons::RESCUE => Some("btnAmbulance"),
+        crate::persons::TECHNICAL => Some("btnTHW"),
+        _ => None,
+    }
+}
+
 /// Which navigator button a catalog department belongs to.
-fn dept_button(department: &str) -> &'static str {
+pub(super) fn dept_button(department: &str) -> &'static str {
     let d = department.to_lowercase();
     for (b, keys) in DEPARTMENTS {
         if keys.iter().any(|k| d.contains(k)) {

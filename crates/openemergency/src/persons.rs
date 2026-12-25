@@ -264,8 +264,8 @@ impl Health {
         }
         if self.healing {
             self.life = (self.life + self.gain * dt).min(MAX_LIFE);
-        } else if self.life < MAX_LIFE {
-            // once brought back to full life a patient stays stable
+        } else if self.life < MAX_LIFE || !self.classified {
+            // once a doctor brought them back to full life they stay stable
             let drain = match self.contaminated {
                 true => self.drain.max(self.poison),
                 false => self.drain,
@@ -397,6 +397,11 @@ impl Person {
     /// Under snow or rubble: only a dog finds this person.
     pub fn is_buried(&self) -> bool {
         self.script.flags.contains(&crate::app::helpers::HIDDEN)
+    }
+
+    /// Something lies on them.
+    pub fn is_pinned(&self) -> bool {
+        self.script.flags.contains(&crate::app::helpers::BLOCKED)
     }
 
     /// Trained to dive (and so to go into the water)?
@@ -953,6 +958,7 @@ mod health_tests {
         h.update(60.0);
         assert_eq!(h.life, MAX_LIFE);
         h.healing = false;
+        h.classified = true;
         h.update(1000.0);
         assert_eq!(h.life, MAX_LIFE, "stable patients stay stable");
     }

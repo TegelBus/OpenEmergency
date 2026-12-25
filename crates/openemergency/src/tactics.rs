@@ -238,7 +238,12 @@ impl App {
         p.aim.target = Some(target);
         p.actions.elapsed = 1.0 - p.aim.every.unwrap_or(2.0);
         let (id, power) = (p.id, p.aim.power.unwrap_or(100.0));
-        if n < 2 {
+        let house = |p: &Person| p.house.map(|h| h.0);
+        let mine = house(&self.persons[pi]);
+        let mut all = self.persons.iter();
+        let behind = all.any(|t| t.id == target && house(t).is_some() && house(t) != mine);
+        // the walls of a house stop it too
+        if n < 2 || behind {
             return true;
         }
         self.has_hit(id, target);

@@ -1809,11 +1809,27 @@ impl App {
                 if let Some(c) = &obj.commands {
                     p.commands = c.clone();
                 }
-                if obj.flags.unwrap_or(0) as i64 & helpers::HIDDEN != 0 {
-                    p.script.flags.push(helpers::HIDDEN);
+                for flag in [helpers::HIDDEN, helpers::BLOCKED] {
+                    if obj.flags.unwrap_or(0) as i64 & flag != 0 {
+                        p.script.flags.push(flag);
+                    }
                 }
                 // civilians belong to nobody
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
+                // the map may make a gangster of anybody
+                if let Some(role) = obj.person.as_ref().and_then(|s| s.role) {
+                    if role != p.role && matches!(role, 1 | 3) {
+                        p.selectable &= p.role != 2 || obj.commands.is_some();
+                        p.role = role;
+                    }
+                }
+                let flight = obj.flight.as_deref().and_then(|n| {
+                    let mut all = world.map.paths.iter();
+                    all.position(|w| w.name.eq_ignore_ascii_case(n))
+                });
+                if let Some(n) = flight {
+                    self.state.escape.insert(p.id, n);
+                }
                 p.talk = obj.talk.clone();
                 let pose = obj.pose.as_deref().map(str::to_lowercase);
                 let pose = pose.filter(|a| {
@@ -1826,7 +1842,9 @@ impl App {
                     Self::person_as_placed(&mut p, start);
                 }
                 let z = obj.position[2];
-                if z > world.map.height_at(pos.x, pos.y) + 120.0 {
+                let indoors = world.house_at(pos);
+                p.house = indoors.filter(|h| (h.1 - z).abs() < 120.0);
+                if p.house.is_none() && z > world.map.height_at(pos.x, pos.y) + 120.0 {
                     p.ledge = Some((pos, z));
                 }
                 street::set_strolling(&mut p, obj.route.as_deref(), &world);
@@ -1852,7 +1870,9 @@ impl App {
                 if let Some(c) = &obj.commands {
                     v.commands = c.clone();
                 }
-                v.selectable = !v.commands.is_empty();
+                // a taxi or the helicopter of the press is nobody's to order
+                let ours = obj.commands.is_some() || !v.is_civil();
+                v.selectable = ours && !v.commands.is_empty();
                 if let Some(c) = self.consts.as_mut() {
                     v.fit_out(c);
                 }
@@ -1931,8 +1951,32 @@ impl App {
             let entry = self.personnel.iter().find(same)?;
             self.portraits.get(&entry.id.to_uppercase())
         };
+        // somebody only the scripts know: a colleague's
+        let folder = |path: &str| {
+            let dir = path.rsplit('/').nth(1).unwrap_or_default();
+            let dir = dir.trim_start_matches(|c: char| c.is_ascii_digit());
+            dir.trim().to_lowercase()
+        };
+        let place = folder(&p.asset.prototype);
+        let of = |u: &UnitEntry| self.portraits.get(&u.id.to_uppercase());
+        let button = hud_game::service_button(p.asset.squad_type);
+        let serves = |u: &&UnitEntry| Some(hud_game::dept_button(&u.department)) == button;
+        // the one whose name is most like theirs
+        let alike = |path: &str| {
+            let file = |p: &str| p.rsplit('/').next().unwrap_or_default().to_lowercase();
+            let (a, b) = (file(path), file(&p.asset.prototype));
+            a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
+        };
+        let next_door = || {
+            let same = self.personnel.iter().filter(serves);
+            let same = same.filter(|u| folder(&u.prototype) == place && of(u).is_some());
+            same.max_by_key(|u| alike(&u.prototype)).and_then(of)
+        };
+        let colleague = || self.personnel.iter().filter(serves).find_map(of);
         let own = self.portraits.get(&p.unit.to_uppercase());
-        own.or_else(by_looks).cloned()
+        let own = own.or_else(by_looks);
+        let own = own.or_else(|| next_door().filter(|_| p.role == 2));
+        own.or_else(|| colleague().filter(|_| p.role == 2)).cloned()
     }
 
     fn passengers_of(&self, vehicle: u32) -> Vec<&Person> {
@@ -3714,7 +3758,8 @@ impl App {
             let ok = p.on_foot()
                 && p.health.injured
                 && !p.health.dead()
-                && p.health.life < persons::MAX_LIFE
+                && !p.is_pinned()
+                && (p.health.life < persons::MAX_LIFE || !p.health.classified || elapsed < 2.0)
                 && p.position.distance(me) < 200.0
                 // a script may forbid any gain: then only a look at the patient
                 && (p.health.gain > 0.0 || elapsed < 4.0);
@@ -3743,7 +3788,12 @@ impl App {
             self.persons[pi].busy_anim = None;
             return false;
         };
-        if busy || !p.on_foot() || p.health.dead() || p.position.distance(me) > 200.0 {
+        if busy
+            || !p.on_foot()
+            || p.is_pinned()
+            || p.health.dead()
+            || p.position.distance(me) > 200.0
+        {
             self.persons[pi].busy_anim = None;
             return false;
         }

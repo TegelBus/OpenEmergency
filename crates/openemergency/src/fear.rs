@@ -100,7 +100,7 @@ impl App {
             .map(|p| (p.position, p.nerves.scares.unwrap_or(FLEE_RANGE)))
             .collect();
         let hot = self.fires.any_burning();
-        let mut screams = Vec::new();
+        let (mut screams, mut along) = (Vec::new(), Vec::new());
         for p in &mut self.persons {
             let here = p.on_foot() && !p.hidden && !p.is_down() && !p.in_water && !p.flies();
             if !here || p.house.is_some() || p.nerves.ignores {
@@ -129,9 +129,19 @@ impl App {
                 from = near.map(|a| a.0);
             }
             let Some(from) = from else { continue };
-            if p.may_run() && p.run_from(&world, from) {
+            if !p.may_run() || self.state.followers.contains_key(&p.id) {
+                continue;
+            }
+            // the map may say where to
+            if let Some(n) = self.state.escape.get(&p.id) {
+                along.push((p.id, *n));
+                screams.push((p.id, "Flee"));
+            } else if p.run_from(&world, from) {
                 screams.push((p.id, "Flee"));
             }
+        }
+        for (id, path) in along {
+            self.follow_path(id, path, Some(2.0));
         }
         for (n, (id, why)) in screams.into_iter().enumerate() {
             // not all of them at the same time
@@ -184,6 +194,7 @@ impl Person {
             && self.actions.is_idle()
             && self.arrested_by.is_none()
             && self.trapped_in.is_none()
+            && !self.is_pinned()
             && self.carried_by.is_none()
             && self.jump.is_none()
             && self.ledge.is_none()

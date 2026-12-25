@@ -266,11 +266,18 @@ pub struct Things {
     pub bridges: Vec<(usize, f32)>,
     /// Those that were just finished.
     pub new_bridges: Vec<usize>,
+    /// Which thing lies on whom, by name.
+    pub pins: Vec<(u32, String)>,
 }
 
 impl Things {
     pub fn of(world: &WorldAsset) -> Things {
         let mut things = Things::default();
+        for (i, o) in world.map.objects.iter().enumerate() {
+            if let Some(who) = &o.pins {
+                things.pins.push((OBJECT_ID_BASE + i as u32, who.clone()));
+            }
+        }
         for (object, models) in &world.buildings {
             let id = OBJECT_ID_BASE + *object as u32;
             things.houses.insert(id, models.clone());
@@ -319,6 +326,32 @@ impl Things {
             ));
         }
         things
+    }
+
+    /// The name of who lies under it; empty for nobody.
+    pub fn pinned_by(&self, id: i64) -> Option<&str> {
+        let mut all = self.pins.iter();
+        let who = all.find(|p| p.0 as i64 == id).map(|p| p.1.as_str());
+        Some(who.unwrap_or(""))
+    }
+
+    /// Who is free since the last look: what lay on them is somewhere else.
+    pub fn freed(&mut self, world: &WorldAsset) -> Vec<String> {
+        const FAR: f32 = 100.0;
+        let away = |things: &Things, id: u32| {
+            let old = Vec3::from(world.map.objects[(id - OBJECT_ID_BASE) as usize].position);
+            things.get(id as i64).is_some_and(|t| {
+                let at = t.transform.w_axis.truncate();
+                t.gone || t.hidden || t.on.is_some() || t.moved && at.distance(old) > FAR
+            })
+        };
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pins)
+            .into_iter()
+            .partition(|p| away(self, p.0));
+        self.pins = left;
+        let still = |n: &str| self.pins.iter().any(|p| p.1.eq_ignore_ascii_case(n));
+        let names = gone.into_iter().map(|p| p.1);
+        names.filter(|n| !still(n)).collect()
     }
 
     /// A house of the map as if it were a thing that can move.

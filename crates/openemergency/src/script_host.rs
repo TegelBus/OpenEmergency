@@ -231,6 +231,10 @@ impl CommandDef {
 
     /// `SetValidTargets` and `SetRestrictions`: may this be the target?
     pub fn engine_target(&self, target: i64, w: &mut ScriptWorld) -> bool {
+        // first what lies on them has to go
+        if matches!(w.find(target), Ent::Person(i) if w.persons[i].is_pinned()) {
+            return false;
+        }
         for (rule, flag) in [
             ("RESTRICT_BULLDOZABLE", "OF_BULLDOZABLE"),
             ("RESTRICT_CUTABLE", "OF_CUTABLE"),
@@ -696,7 +700,7 @@ impl ScriptWorld<'_> {
 
     /// Everything that answers to `name` (case-insensitive), or starts with
     /// it when `prefix` is set: vehicles, persons and virtual objects.
-    pub fn named(&self, name: &str, prefix: bool, areas: bool) -> Vec<Value> {
+    pub fn named(&self, name: &str, prefix: bool, places: bool) -> Vec<Value> {
         // scripts ask for this all the time: no new strings
         let hit = |n: &str| match n.get(..name.len()) {
             Some(start) if prefix || n.len() == name.len() => start.eq_ignore_ascii_case(name),
@@ -718,10 +722,13 @@ impl ScriptWorld<'_> {
                 out.push(Value::handle("GameObject", d.id as i64));
             }
         }
-        if areas {
-            for (i, a) in self.world.map.areas.iter().enumerate() {
-                if !a.name.is_empty() && hit(&a.name) {
-                    out.push(Value::handle("Actor", VIRTUAL_ID_BASE + i as i64));
+        if places {
+            let map = &self.world.map;
+            let areas = map.areas.iter().map(|a| &a.name).zip(VIRTUAL_ID_BASE..);
+            let spots = map.triggers.iter().map(|t| &t.name);
+            for (n, id) in areas.chain(spots.zip(crate::mission::TRIGGER_ID_BASE..)) {
+                if !n.is_empty() && hit(n) {
+                    out.push(Value::handle("Actor", id));
                 }
             }
         }
@@ -1244,7 +1251,12 @@ impl ScriptWorld<'_> {
             Ent::Virtual(i) => Some(self.area_center(i)),
             Ent::Dummy(i) => Some(self.dummies[i].position),
             Ent::Floor => Some(self.command_pos),
-            Ent::None => None,
+            Ent::None => {
+                let i = usize::try_from(id - crate::mission::TRIGGER_ID_BASE).ok()?;
+                let t = self.world.map.triggers.get(i)?;
+                let sum = t.points.iter().fold(Vec3::ZERO, |s, p| s + Vec3::from(*p));
+                Some(sum / t.points.len().max(1) as f32)
+            }
         }
     }
 
@@ -3080,7 +3092,21 @@ impl ScriptWorld<'_> {
                         .any(|x| x.id as i64 == p && x.hose == Some(vid)),
                 )
             }
-            "GetUsedConnectorPosition" => Value::Bool(true),
+            // where one stands to take the hose off again
+            "GetUsedConnectorPosition" => {
+                let v = &self.vehicles[i];
+                let who = args.first().and_then(|a| self.position_of(a.handle_id()));
+                let who = who.unwrap_or(v.transform.w_axis.truncate());
+                let half = v.asset.size.truncate() * 0.5 + 60.0;
+                let me = v.transform.inverse().transform_point3(who).truncate();
+                let side = me.y.signum() * half.y;
+                let spot = Vec2::new(me.x.clamp(-half.x, half.x), side);
+                let at = v.transform.transform_point3(spot.extend(0.0));
+                if let Some(to) = args.get_mut(1) {
+                    *to = vec3_value(at);
+                }
+                Value::Bool(true)
+            }
             "IsCivilCar" => {
                 // VT_NOSQUAD, VT_TAXI, VT_BUS, VT_DRIVERCAR
                 let v = &self.vehicles[i];

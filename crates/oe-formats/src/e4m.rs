@@ -106,8 +106,12 @@ pub struct MapObject {
     pub talk: Option<String>,
     /// For vehicles and persons: the path of the map they go along.
     pub route: Option<String>,
+    /// For persons: the path they flee along.
+    pub flight: Option<String>,
     /// For vehicles: the name of the person who is stuck in it.
     pub trapped: Option<String>,
+    /// For things: the name of the person who lies under it.
+    pub pins: Option<String>,
     /// For persons: what they do when nothing else is asked of them, as an
     /// animation (`talkto`, `sit`).
     pub pose: Option<String>,
@@ -188,6 +192,109 @@ pub struct PersonStart {
     pub poison: f32,
     /// Life they win in a second with a doctor.
     pub gain: f32,
+    /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 drowning, 5 animal.
+    pub role: Option<i32>,
+}
+
+/// Something that burns or can burn without being part of an object: a pool
+/// of oil, a gas cloud. Scripts light it by its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FireSpot {
+    pub name: String,
+    pub position: [f32; 3],
+    pub inner: f32,
+    pub outer: f32,
+    pub material: String,
+    pub small: Vec<SpotEffect>,
+    pub large: Vec<SpotEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpotEffect {
+    pub effect: String,
+    /// From the middle of the spot.
+    pub offset: [f32; 3],
+    /// Degrees around the vertical axis.
+    pub turn: f32,
+}
+
+/// After name and box: `u32 0x104`, position, the two radii, the material, `u32 0`, and
+/// the effects of a small and of a large fire: `u32 n`, n times a name and
+/// its place and rotation (6 x f32).
+fn find_fire_spots(b: &[u8], start: usize) -> Vec<FireSpot> {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let effects = |mut o: usize| {
+        let n = u32_at(o).filter(|n| *n <= 32)?;
+        o += 4;
+        let mut all = Vec::new();
+        for _ in 0..n {
+            let (effect, end) = ascii_at(b, o)?;
+            o = end + 24;
+            b.get(end..o)?;
+            all.push(SpotEffect {
+                effect,
+                offset: std::array::from_fn(|k| f32_at(b, end + 4 * k)),
+                turn: f32_at(b, end + 12),
+            });
+        }
+        Some((all, o))
+    };
+    let read = |(name, end): (String, usize)| {
+        let o = end + 24;
+        if u32_at(o)? != 0x104 {
+            return None;
+        }
+        let f = |k: usize| f32_at(b, o + 4 + 4 * k);
+        let (material, end) = ascii_at(b, o + 24)?;
+        let (small, end) = effects(end + 4)?;
+        let (large, _) = effects(end)?;
+        Some(FireSpot {
+            name,
+            position: [f(0), f(1), f(2)],
+            inner: f(3),
+            outer: f(4),
+            material,
+            small,
+            large,
+        })
+    };
+    let all = virtual_objects(b, start, 0x80).into_iter();
+    all.filter_map(read).collect()
+}
+
+/// What stands behind the rates of a person: `u8`, the path they walk, the
+/// path they flee along (both wstr0, may be empty), `u32`, `u32 role`, 6
+/// bytes, and the name of the group of texts they pick from.
+#[derive(Debug, Default)]
+struct Ways {
+    walk: Option<String>,
+    flight: Option<String>,
+    role: Option<i32>,
+    talk: Option<String>,
+}
+
+fn ways_at(b: &[u8], o: usize) -> Option<Ways> {
+    let path = |o: usize| {
+        let n = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
+        let found = wstr_at(b, o);
+        (n == 0 || found.is_some()).then_some((found.map(|f| f.0), o + 6 + 2 * n))
+    };
+    let (walk, o) = path(o + 1)?;
+    let (flight, o) = path(o)?;
+    let role = i32::from_le_bytes(b.get(o + 4..o + 8)?.try_into().ok()?);
+    Some(Ways {
+        walk,
+        flight,
+        role: (1..=5).contains(&role).then_some(role),
+        talk: ascii_at(b, o + 14).map(|t| t.0),
+    })
+}
+
+/// Who lies under a thing: behind its fire points `u8, u8 1` and a name.
+fn pins_after(b: &[u8], o: usize) -> Option<String> {
+    let n = u32::from_le_bytes(b.get(o + 5..o + 9)?.try_into().ok()?) as usize;
+    let at = o + 9 + 6 * n.min(1000) + 1;
+    (*b.get(at)? == 1).then(|| wstr_at(b, at + 1).map(|w| w.0))?
 }
 
 /// A place to look from, as the editor saves it.
@@ -262,7 +369,7 @@ fn flags_after(b: &[u8], pos: usize) -> Option<(i32, usize)> {
 /// health, f32 life, u8 reason`; 51 bytes on from the start of that a list
 /// (`u32 n`, n times 8 bytes) and `f32` the life lost in a second while
 /// injured, while contaminated, and won under a doctor.
-fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<PersonStart>)> {
+fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<PersonStart>, Ways)> {
     let i32_at = |o: usize| Some(i32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
     if i32_at(o)? != -1 {
         return None;
@@ -280,7 +387,10 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
     let rates = i32_at(q + 51)
         .filter(|n| (0..=64).contains(n))
         .map(|n| q + 55 + 8 * n as usize)
-        .filter(|o| b.len() >= o + 12)
+        .filter(|o| b.len() >= o + 12);
+    let ways = rates.filter(|_| person).and_then(|o| ways_at(b, o + 12));
+    let ways = ways.unwrap_or_default();
+    let rates = rates
         .map(|o| [f32_at(b, o), f32_at(b, o + 4), f32_at(b, o + 8)])
         .filter(|r| r.iter().all(|v| (0.0..=1000.0).contains(v)));
     let start = start.then(|| PersonStart {
@@ -292,10 +402,11 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
         drain: rates.map_or(2.0, |r| r[0]),
         poison: rates.map_or(2.0, |r| r[1]),
         gain: rates.map_or(10.0, |r| r[2]),
+        role: ways.role,
     });
     let start = start
         .filter(|p| p.state < 16 && [p.health, p.life].iter().all(|v| (0.0..=1e5).contains(v)));
-    Some((burning, start))
+    Some((burning, start, ways))
 }
 
 /// A name as `u32 len`, ASCII, 0.
@@ -304,25 +415,6 @@ fn ascii_at(b: &[u8], o: usize) -> Option<(String, usize)> {
     let s = b.get(o + 4..o + 4 + n).filter(|_| (1..64).contains(&n))?;
     let text = s.iter().all(|c| (32..127).contains(c)) && b.get(o + 4 + n) == Some(&0);
     text.then(|| (String::from_utf8_lossy(s).into_owned(), o + 5 + n))
-}
-
-/// What a person talks about: behind the way they move (10 as f32, a byte,
-/// a name as UTF-16) come 22 bytes and the name of a group of texts.
-fn talk_after(b: &[u8]) -> Option<String> {
-    let ten = 10f32.to_le_bytes();
-    let all = b.windows(4).enumerate().filter(|(_, w)| *w == ten);
-    all.map(|(o, _)| o + 5).find_map(|o| {
-        let n = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
-        let at = o + 4 + 2 * n.min(100) + 22;
-        Some(ascii_at(b, at)?.0)
-    })
-}
-
-/// The path a person walks along, in the same place.
-fn walk_after(b: &[u8]) -> Option<String> {
-    let ten = 10f32.to_le_bytes();
-    let at = b.windows(4).position(|w| w == ten)?;
-    wstr_at(b, at + 5).map(|r| r.0)
 }
 
 /// The name of the idle animation, see [`flags_after`].
@@ -399,6 +491,7 @@ pub struct Map {
     pub atmosphere: Option<Atmosphere>,
     /// Where a pontoon bridge can be laid.
     pub bridge_sites: Vec<BridgeSite>,
+    pub fire_spots: Vec<FireSpot>,
 }
 
 /// A place for a pontoon bridge ("bridge install point" of the editor).
@@ -895,6 +988,7 @@ impl Map {
             usual_talk,
             atmosphere: find_atmosphere(data, r.o),
             bridge_sites: find_bridge_sites(data, r.o),
+            fire_spots: find_fire_spots(data, r.o),
         })
     }
 
@@ -1073,42 +1167,35 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         name_before(b, i - 4, last_end).unwrap_or_else(|| "Unnamed".to_string());
                     let person = name.to_lowercase().contains("/persons/");
                     let flags = flags_after(b, end + 4 + 48);
-                    let route = flags
-                        .filter(|_| person || name.to_lowercase().contains("/vehicles/"))
-                        .and_then(|f| {
-                            let far = if person { 420 } else { 300 };
-                            let rest = &b[f.1..b.len().min(f.1 + far)];
-                            // not the one of the next object
-                            let next = rest.windows(needle.len()).position(|w| w == needle);
-                            let rest = &rest[..next.unwrap_or(rest.len())];
-                            match person {
-                                true => walk_after(rest),
-                                false => route_after(rest),
-                            }
-                        });
-                    let trapped = flags
-                        .filter(|_| name.to_lowercase().contains("/vehicles/"))
-                        .and_then(|f| {
-                            let rest = &b[f.1..b.len().min(f.1 + 420)];
-                            let next = rest.windows(needle.len()).position(|w| w == needle);
-                            trapped_after(&rest[..next.unwrap_or(rest.len())])
-                        });
+                    let vehicle = name.to_lowercase().contains("/vehicles/");
+                    let route = flags.filter(|_| vehicle).and_then(|f| {
+                        let rest = &b[f.1..b.len().min(f.1 + 300)];
+                        // not the one of the next object
+                        let next = rest.windows(needle.len()).position(|w| w == needle);
+                        route_after(&rest[..next.unwrap_or(rest.len())])
+                    });
+                    let pins = flags
+                        .filter(|_| !person && !vehicle)
+                        .and_then(|f| pins_after(b, f.1));
+                    let trapped = flags.filter(|_| vehicle).and_then(|f| {
+                        let rest = &b[f.1..b.len().min(f.1 + 420)];
+                        let next = rest.windows(needle.len()).position(|w| w == needle);
+                        trapped_after(&rest[..next.unwrap_or(rest.len())])
+                    });
                     let pose = flags
                         .filter(|_| person)
                         .and_then(|_| pose_after(b, end + 4 + 48));
-                    let (burning, person) = flags
+                    let (burning, person, ways) = flags
                         .and_then(|f| start_after(b, f.1, person))
                         .unwrap_or_default();
                     out.push(MapObject {
                         burning,
-                        talk: flags.filter(|_| person.is_some()).and_then(|f| {
-                            let rest = &b[f.1..b.len().min(f.1 + 420)];
-                            let next = rest.windows(needle.len()).position(|w| w == needle);
-                            talk_after(&rest[..next.unwrap_or(rest.len())])
-                        }),
+                        talk: ways.talk,
+                        flight: ways.flight,
                         person,
-                        route,
+                        route: route.or(ways.walk),
                         trapped,
+                        pins,
                         pose,
                         name: label,
                         prototype: name,
@@ -1554,12 +1641,58 @@ mod tests {
 
     #[test]
     fn a_person_knows_its_way() {
-        let mut b = vec![0, 0, 3, 7];
-        b.extend_from_slice(&10f32.to_le_bytes());
-        b.push(1);
-        wstr0(&mut b, "Bird 01");
-        assert_eq!(walk_after(&b).as_deref(), Some("Bird 01"));
-        assert_eq!(walk_after(&[0; 40]), None);
+        for (walk, flight) in [("Bird 01", ""), ("", "flight2"), ("a", "b"), ("", "")] {
+            let mut b = vec![1];
+            wstr0(&mut b, walk);
+            wstr0(&mut b, flight);
+            b.extend_from_slice(&[1, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(b"men\0");
+            let w = ways_at(&b, 0).unwrap();
+            let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+            assert_eq!((w.walk, w.flight), (some(walk), some(flight)));
+            assert_eq!((w.role, w.talk.as_deref()), (Some(3), Some("men")));
+        }
+        assert!(ways_at(&[0; 10], 0).is_none());
+    }
+
+    #[test]
+    fn finds_pools_of_oil() {
+        let mut b = vec![7, 3, 1, 0, 0, 0x80, 0, 0, 0, 1, 2, 3, 4];
+        wstr0(&mut b, "oil");
+        b.extend_from_slice(&[0; 24]);
+        b.extend_from_slice(&0x104u32.to_le_bytes());
+        for v in [1.0f32, 2.0, 3.0, 150.0, 230.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&6u32.to_le_bytes());
+        b.extend_from_slice(b"Oilm04\0");
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"fire\0");
+        for v in [5.0f32, 6.0, 7.0, 90.0, 0.0, 0.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0; 300]);
+        let all = find_fire_spots(&b, 0);
+        assert_eq!(all.len(), 1);
+        let s = &all[0];
+        assert_eq!((s.name.as_str(), s.material.as_str()), ("oil", "Oilm04"));
+        assert_eq!((s.position, s.outer), ([1.0, 2.0, 3.0], 230.0));
+        assert_eq!(
+            (s.small[0].offset, s.small[0].turn),
+            ([5.0, 6.0, 7.0], 90.0)
+        );
+        assert!(s.large.is_empty());
+    }
+
+    #[test]
+    fn knows_who_lies_under_a_thing() {
+        let mut b = vec![255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 1];
+        wstr0(&mut b, "tired1");
+        assert_eq!(pins_after(&b, 0).as_deref(), Some("tired1"));
+        assert_eq!(pins_after(&[0; 40], 0), None);
     }
 
     fn wstr0(out: &mut Vec<u8>, s: &str) {
@@ -1805,27 +1938,11 @@ mod tests {
         for v in [0.5f32, 2.0, 7.0] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        let (burning, person) = start_after(&b, 0, true).unwrap();
+        let (burning, person, _) = start_after(&b, 0, true).unwrap();
         assert_eq!(burning, [3941]);
         let p = person.unwrap();
         assert_eq!((p.state, p.life, p.reason), (1, 800.0, 3));
         assert_eq!((p.drain, p.gain, p.equipment), (0.5, 7.0, 64));
-    }
-
-    #[test]
-    fn knows_what_somebody_talks_about() {
-        for route in ["", "customer1"] {
-            let mut b = vec![0, 0, 0, 0x40];
-            b.extend_from_slice(&10f32.to_le_bytes());
-            b.push(0);
-            b.extend_from_slice(&(route.len() as u32).to_le_bytes());
-            b.extend(route.encode_utf16().flat_map(|c| c.to_le_bytes()));
-            b.extend_from_slice(&[0; 8]);
-            b.extend_from_slice(&[1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            b.extend_from_slice(&3u32.to_le_bytes());
-            b.extend_from_slice(b"men\0");
-            assert_eq!(talk_after(&b).as_deref(), Some("men"));
-        }
     }
 
     #[test]

@@ -154,6 +154,14 @@ pub struct LandingStage {
 }
 
 impl WorldAsset {
+    /// The house one stands in at `p` (its number and floor), when one can
+    /// walk there.
+    pub fn house_at(&self, p: glam::Vec2) -> Option<(usize, f32)> {
+        let mut all = self.houses.iter().enumerate();
+        let there = all.find(|(_, h)| h.contains(p) && h.nav.is_free(p));
+        there.map(|(n, h)| (n, h.floor))
+    }
+
     /// Something was put down here (or picked up): routes change.
     pub fn block(&mut self, footprints: &[Footprint], there: bool) {
         for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
@@ -744,6 +752,11 @@ pub fn load_world(
             if kind.contains("/openhouses/") {
                 let n = houses.len();
                 houses.extend(loader.house(i, &obj.prototype, t, &map, n, &mut instances, first));
+                for h in &mut houses[n..] {
+                    let mut walls = std::mem::take(&mut h.shell);
+                    settle(&map, &mut walls);
+                    blockers.extend(walls);
+                }
             }
             buildings.push((i, first..instances.len()));
             continue;

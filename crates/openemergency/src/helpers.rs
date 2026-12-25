@@ -15,6 +15,8 @@ const DIG: f32 = 4.0;
 const GIVE_UP: f32 = 120.0;
 /// `OF_HIDDEN`: buried, nobody sees it.
 pub const HIDDEN: i64 = 8192;
+/// `OF_BLOCKED`: something lies on them, nobody can help until it is gone.
+pub const BLOCKED: i64 = i32::MIN as i64;
 
 const PAD: &str = "mod:Prototypes/Objects/Equipment/jumppad02.e4p";
 const PAD_SOUNDS: [&str; 3] = [

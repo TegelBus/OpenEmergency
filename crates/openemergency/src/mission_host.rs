@@ -370,12 +370,17 @@ impl ScriptWorld<'_> {
                     "IsCivilianInTrigger" => Some(1),
                     _ => None,
                 };
-                let found = self.inside(&n, !0, true);
+                // only persons, or only vehicles
+                let kinds = args.iter().find_map(|a| match a {
+                    Value::Int(k) => Some(*k),
+                    _ => None,
+                });
+                let found = self.inside(&n, kinds.unwrap_or(!0), true);
                 let any = found.iter().any(|id| {
                     one.is_none_or(|o| o == *id)
                         && role.is_none_or(|r| match self.find(*id) {
                             Ent::Person(i) => self.persons[i].role == r,
-                            Ent::Vehicle(i) => r == 2 && self.vehicles[i].selectable,
+                            Ent::Vehicle(i) => r == 2 && self.vehicles[i].is_squad(),
                             _ => false,
                         })
                 });
@@ -968,10 +973,22 @@ impl ScriptWorld<'_> {
                 let items = ids.into_iter().map(|o| self.typed(o)).collect();
                 Value::list("GameObjectList", items)
             }
+            // (how far, not closer than, which kinds)
             "GetClosestObjectInRange" => {
                 let (r, mask) = (float(args, 0), args.last().map_or(!0, |v| v.as_int()));
+                let least = if args.len() > 2 { float(args, 1) } else { 0.0 };
+                let me = self.position_of(id)?;
+                let far = |w: &Self, o: i64| {
+                    let at = w.position_of(o).unwrap_or(me);
+                    at.truncate().distance(me.truncate())
+                };
                 let ids = self.near(id, r, |w, o| w.actor_type(o) & mask != 0);
-                self.typed(ids.first().copied().unwrap_or(-1))
+                let mut ids: Vec<_> = ids.into_iter().filter(|o| far(self, *o) >= least).collect();
+                ids.extend(self.near_scenery(id, me, least..r, mask));
+                let best = ids
+                    .into_iter()
+                    .min_by(|a, b| far(self, *a).total_cmp(&far(self, *b)));
+                self.typed(best.unwrap_or(-1))
             }
             "IsSquadInRange" | "IsPoliceSquadInRange" => {
                 let police = name.contains("Police");
@@ -987,7 +1004,7 @@ impl ScriptWorld<'_> {
             }
             "IsSquadCarInRange" => {
                 let hit = self.near(id, float(args, 0), |w, o| match w.find(o) {
-                    Ent::Vehicle(i) => w.vehicles[i].selectable,
+                    Ent::Vehicle(i) => w.vehicles[i].is_squad(),
                     _ => false,
                 });
                 Value::Bool(!hit.is_empty())
@@ -1044,7 +1061,12 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            "HasBlockedPerson" | "HasEnclosedPerson" => {
+            "HasBlockedPerson" => {
+                let who = self.things.pinned_by(id)?;
+                let mut all = self.persons.iter();
+                Value::Bool(all.any(|p| p.is_pinned() && p.name.eq_ignore_ascii_case(who)))
+            }
+            "HasEnclosedPerson" => {
                 let n = self.persons.iter();
                 let inside = n.clone().any(|p| p.trapped_in == Some(id.max(0) as u32));
                 Value::Bool(inside)
@@ -1534,6 +1556,27 @@ impl ScriptWorld<'_> {
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         found.into_iter().map(|f| f.1).collect()
+    }
+
+    /// Things and houses of the map without a name of their own.
+    fn near_scenery(
+        &mut self,
+        id: i64,
+        me: Vec3,
+        range: std::ops::Range<f32>,
+        mask: i64,
+    ) -> Vec<i64> {
+        let houses = self.world.buildings.iter();
+        let houses = houses.map(|(o, _)| crate::fire::OBJECT_ID_BASE as i64 + *o as i64);
+        let things = self.things.list.iter().filter(|t| !t.gone && !t.hidden);
+        let things = things.map(|t| t.id as i64);
+        let all: Vec<i64> = houses.chain(things).filter(|o| *o != id).collect();
+        let hit = |w: &mut Self, o: i64| {
+            let at = w.position_of(o)?.truncate();
+            let near = range.contains(&at.distance(me.truncate()));
+            (near && w.actor_type(o) & mask != 0).then_some(o)
+        };
+        all.into_iter().filter_map(|o| hit(self, o)).collect()
     }
 
     /// A path by its name or as an object.

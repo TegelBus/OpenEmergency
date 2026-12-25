@@ -251,6 +251,16 @@ pub fn nearest_place(
 }
 
 impl Vehicle {
+    /// Of the taxi, bus, press and so on kind (`VT_TAXI` … `VT_TV_HELI`).
+    pub fn is_civil(&self) -> bool {
+        (25..=29).contains(&self.asset.task_type)
+    }
+
+    /// Here, and one of the player's own.
+    pub fn is_squad(&self) -> bool {
+        self.selectable && !self.hidden && !self.ambient && !self.is_civil()
+    }
+
     pub fn new(
         id: u32,
         unit: &str,

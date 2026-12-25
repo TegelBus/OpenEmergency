@@ -71,11 +71,23 @@ pub struct FirePoint {
     /// Seconds burned (weighted by `temp`).
     pub burned: f32,
     pub burned_out: bool,
+    /// How long it burns before it is gone or goes up, seconds.
+    lasts: f32,
     /// Of a car or person of the map that goes its own way: nothing is here.
     elsewhere: bool,
     emitters: Vec<Emitter>,
     large_on: bool,
     smoke_left: f32,
+}
+
+/// See [`FirePoint::lasts`]: a gas bottle goes up at once, a car first burns
+/// for a while.
+fn lasting(m: &Material, vehicle: bool) -> f32 {
+    match (m.explode, vehicle) {
+        (true, true) => FUSE,
+        (true, false) => m.burn_time,
+        _ => m.burn_time.max(30.0),
+    }
 }
 
 impl FirePoint {
@@ -393,6 +405,7 @@ impl Fires {
                     name: node.attr_str("Name").unwrap_or_default().to_string(),
                     child: node.attr_i32("ID").unwrap_or(-1),
                     world: t.transform_point3(local),
+                    lasts: lasting(&material, proto.vehicle),
                     inner: node.attr_f32("InnerRadius").unwrap_or(150.0),
                     outer: node.attr_f32("OuterRadius").unwrap_or(400.0),
                     material,
@@ -429,6 +442,7 @@ impl Fires {
                         name: String::new(),
                         child: -1,
                         world: c,
+                        lasts: lasting(&material, true),
                         inner: 200.0,
                         outer: 500.0,
                         material,
@@ -483,6 +497,56 @@ impl Fires {
                     p.light(0.6);
                 }
             }
+        }
+        // pools of oil and the like: numbered on behind the objects of the map
+        for (n, spot) in world.map.fire_spots.iter().enumerate() {
+            let Some(material) = fires.materials.get(&spot.material.to_lowercase()) else {
+                continue;
+            };
+            let at = Vec3::from(spot.position);
+            let effects = |all: &[oe_formats::e4m::SpotEffect]| {
+                let made = all.iter().map(|e| FireFx {
+                    effect: e.effect.clone(),
+                    local: at + Vec3::from(e.offset),
+                    rotation: Mat3::from_rotation_z(e.turn.to_radians()),
+                });
+                made.collect()
+            };
+            let index = world.map.objects.len() + n;
+            let point = FirePoint {
+                object: index,
+                name: spot.name.clone(),
+                child: -1,
+                world: at,
+                lasts: lasting(material, false),
+                inner: spot.inner,
+                outer: spot.outer,
+                material: material.clone(),
+                small: effects(&spot.small),
+                large: effects(&spot.large),
+                heat: 0.0,
+                temp: 0.0,
+                burning: false,
+                burned: 0.0,
+                burned_out: false,
+                emitters: Vec::new(),
+                large_on: false,
+                smoke_left: 0.0,
+                wet: 0.0,
+                elsewhere: false,
+            };
+            fires.by_index.insert(index, fires.objects.len());
+            fires.objects.push(FireObject {
+                index,
+                prototype: String::new(),
+                center: at,
+                radius: spot.inner.max(100.0),
+                house: false,
+                vehicle: false,
+                points: vec![fires.points.len()],
+                burns: false,
+            });
+            fires.points.push(point);
         }
         fires
     }
@@ -683,7 +747,7 @@ impl Fires {
     pub fn set_fuse(&mut self, id: i64, secs: f32) {
         let Some(o) = self.object(id) else { return };
         for p in o.points.clone() {
-            self.points[p].burned = FUSE - secs;
+            self.points[p].burned = self.points[p].lasts - secs;
         }
     }
 
@@ -902,10 +966,12 @@ impl Fires {
             .objects
             .iter()
             .filter(|o| {
-                !o.points.iter().any(|&p| {
-                    let p = &self.points[p];
-                    p.burning || p.burned_out || p.elsewhere
-                })
+                // a pool is there for its script
+                !o.prototype.is_empty()
+                    && !o.points.iter().any(|&p| {
+                        let p = &self.points[p];
+                        p.burning || p.burned_out || p.elsewhere
+                    })
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
             .filter(|o| !hidden(o.id(), o.center))
@@ -1039,17 +1105,13 @@ impl Fires {
         for (i, p) in self.points.iter_mut().enumerate() {
             if p.active() {
                 p.temp = (p.temp + dt / p.material.charge_time.max(5.0)).min(1.0);
-                p.burned += dt * p.temp;
-                let lasts = if p.material.explode {
-                    FUSE
-                } else {
-                    p.material.burn_time.max(30.0)
-                };
-                if p.burned >= lasts && p.material.explode && self.ask {
+                let quick = p.material.explode && p.lasts < FUSE;
+                p.burned += dt * if quick { 1.0 } else { p.temp };
+                if p.burned >= p.lasts && p.material.explode && self.ask {
                     if !self.ready.contains(&i) {
                         self.ready.push(i);
                     }
-                } else if p.burned >= lasts {
+                } else if p.burned >= p.lasts {
                     p.burned_out = true;
                     p.burning = false;
                     p.smoke_left = SMOKE_TIME * 2.0;

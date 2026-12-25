@@ -25,6 +25,37 @@
 use super::*;
 
 impl App {
+    /// Goals, and where there is still work.
+    fn mission_so_far(&self) -> String {
+        let goals = self.objectives.iter();
+        let goals = goals.map(|o| {
+            let done = if o.1 { "x" } else { " " };
+            format!("[{done}] {} ({})", self.text(&o.0), o.0)
+        });
+        let goals: Vec<String> = goals.collect();
+        let place = |id: i64, at: Vec3| format!("{id} ({:.0},{:.0})", at.x, at.y);
+        let who = |fits: &dyn Fn(&&Person) -> bool| {
+            let all = self.persons.iter().filter(|p| fits(p));
+            let all: Vec<String> = all.map(|p| place(p.id as i64, p.center())).collect();
+            format!("{}: {}", all.len(), all.join(" "))
+        };
+        let fires = self.fires.objects.iter();
+        let fires = fires.filter(|o| self.fires.is_burning(o.id() as i64));
+        let fires: Vec<String> = fires.map(|o| place(o.id() as i64, o.center)).collect();
+        format!(
+            "after {:.0} s, over {:?}\n    goals {}\n    hurt {}\n    dead {}\n    contaminated {}\n    gangsters {}\n    fires {}: {}",
+            self.state.time,
+            self.run.as_ref().and_then(|r| r.outcome.as_ref()).map(|o| o.won),
+            goals.join(" | "),
+            who(&|p| p.health.injured && !p.health.dead()),
+            who(&|p| p.health.dead()),
+            who(&|p| p.health.contaminated),
+            who(&|p| p.role == 3),
+            fires.len(),
+            fires.join(" "),
+        )
+    }
+
     fn play_step(&mut self, secs: f32) {
         for _ in 0..(secs * 30.0) as usize {
             self.simulate(1.0 / 30.0);
@@ -649,6 +680,7 @@ impl App {
                 format!("at {:.0} s", self.sim_time)
             }
             "round" => self.round_state(),
+            "mission" => self.mission_so_far(),
             // send what was chosen with `menu` to the rallying point
             "rally" => match (self.placing.take(), self.rally()) {
                 (Some(i), Some(to)) => {
