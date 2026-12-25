@@ -54,6 +54,8 @@ mod incidents;
 mod play;
 #[path = "rope.rs"]
 pub mod rope;
+#[path = "round.rs"]
+mod round;
 #[path = "save.rs"]
 mod save;
 #[path = "sky.rs"]
@@ -250,6 +252,11 @@ pub struct App {
     order_marker: Option<(Vec3, f32)>,
     /// Free play: incidents happen on their own.
     freeplay: bool,
+    /// Between two missions of the campaign: free play with tasks.
+    round: Option<round::Round>,
+    /// The one that begins when the map has been loaded.
+    next_round: Option<round::Round>,
+    ctx: egui::Context,
     /// Where the last incident was reported, and when.
     incident_marker: Option<(V2, f32)>,
     toast: Option<(String, f32)>,
@@ -399,6 +406,9 @@ impl App {
             sim_time: 0.0,
             order_marker: None,
             freeplay: false,
+            round: None,
+            next_round: None,
+            ctx: cc.egui_ctx.clone(),
             incident_marker: None,
             toast: None,
             test_spawn: args.spawn.clone(),
@@ -453,6 +463,10 @@ impl App {
         } else if let Some(name) = &args.load {
             app.load_game(&cc.egui_ctx, name);
         } else if let Some(map) = &args.start_map {
+            if let Some(n) = map.strip_prefix("round").and_then(|n| n.parse().ok()) {
+                app.start_round(&cc.egui_ctx, n);
+                return app;
+            }
             let path = if map.eq_ignore_ascii_case("freeplay") {
                 "Maps/freeplay.e4m".to_string()
             } else if map.contains('/') {
@@ -571,7 +585,8 @@ impl App {
         self.map_path = map_path.to_string();
         self.map_title = title.to_string();
         self.pending_save = None;
-        self.freeplay = map_path.to_lowercase().contains("freeplay");
+        self.round = self.next_round.take();
+        self.freeplay = self.round.is_some() || map_path.to_lowercase().contains("freeplay");
         self.incident_marker = None;
         let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
         let (tx, rx) = channel();
@@ -643,6 +658,7 @@ impl App {
                 if let Some(save) = self.pending_save.take() {
                     self.restore(*save);
                 }
+                self.test_run();
                 if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
                     if let Some(world) = &self.world {
                         r.set_world(world.clone());
@@ -1089,6 +1105,30 @@ impl App {
 
     // ---- in-game ------------------------------------------------------------
 
+    /// The units that can be ordered on this map, with their pictures.
+    fn fill_catalog(&mut self, vfs: &Vfs) {
+        let mission = self.mission_of(&self.map_path).map(|m| m.index);
+        let mut catalog = unit_catalog(vfs, mission.or(self.round_after()));
+        self.add_bought(vfs, &mut catalog);
+        catalog.retain(|u| vfs.exists(&u.prototype));
+        self.catalog = catalog;
+        self.placing = None;
+        for u in &self.catalog {
+            if let Some(icon) = &u.icon {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                let key = format!("{}/{}", u.department, u.key);
+                let ctx = &self.ctx;
+                let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+                self.icon_content
+                    .insert(tex.id(), crate::hud::portrait_part(icon));
+                self.unit_icons.insert(key, tex);
+            }
+        }
+    }
+
     /// A map was loaded: find the units that can be ordered and reset the
     /// session state.
     fn start_session(&mut self, ctx: &egui::Context) {
@@ -1110,23 +1150,7 @@ impl App {
         self.state = crate::mission::MissionState::new(false);
         self.leaving.clear();
         let mission = self.mission_of(&self.map_path).map(|m| m.index);
-        self.catalog = unit_catalog(&vfs, mission)
-            .into_iter()
-            .filter(|u| vfs.exists(&u.prototype))
-            .collect();
-        for u in &self.catalog {
-            if let Some(icon) = &u.icon {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                );
-                let key = format!("{}/{}", u.department, u.key);
-                let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
-                self.icon_content
-                    .insert(tex.id(), crate::hud::portrait_part(icon));
-                self.unit_icons.insert(key, tex);
-            }
-        }
+        self.fill_catalog(&vfs);
         self.department = 0;
         {
             let mut per: Vec<(String, usize)> = Vec::new();
@@ -1140,12 +1164,7 @@ impl App {
             println!("units to order: {}", list.join(", "));
         }
         self.personnel = personnel_catalog(&vfs);
-        // whoever plays freely has a crew that has learned everything
-        if self.freeplay && mission.is_none() {
-            for u in &mut self.personnel {
-                u.prototype = u.trained.clone();
-            }
-        }
+        self.train_crews(mission);
         for u in &self.personnel {
             if let Some(icon) = &u.icon {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -1183,6 +1202,7 @@ impl App {
             Some(world) => street::Street::new(&vfs, world, mode),
             None => Default::default(),
         };
+        self.set_up_round();
         let mut state = crate::mission::MissionState::new(false);
         self.set_sky(&mut state);
         self.state = state;
@@ -1223,8 +1243,10 @@ impl App {
         self.command_icons.clear();
         self.targeting = None;
         self.target_menu = None;
+    }
 
-        // test runs: order units right away and let time pass
+    /// Test runs: order units right away and let time pass.
+    fn test_run(&mut self) {
         let wanted = std::mem::take(&mut self.test_spawn);
         for (i, name) in wanted.iter().enumerate() {
             let Some(idx) = self.catalog.iter().position(|u| {
@@ -1460,7 +1482,8 @@ impl App {
     /// which a mod may replace).
     fn start_mission(&mut self, vfs: &Vfs) {
         self.mission = None;
-        if !self.freeplay {
+        // that script knows the maps of free play only
+        if !self.freeplay || self.round.is_some() {
             return;
         }
         let path = "Scripts/Game/Mission/fp_freeplay.script";
@@ -3677,6 +3700,7 @@ impl App {
         }
         self.street_events(dt);
         self.run_incidents(dt);
+        self.round_step();
         self.accounts(dt);
     }
 
@@ -3946,6 +3970,7 @@ impl App {
 
         if !self.paused {
             self.mission_windows(ui, rect);
+            self.round_windows(ui, rect);
         }
         if self.paused && self.finish.is_none() {
             self.pause_menu(ui, rect);
@@ -4843,7 +4868,7 @@ impl App {
                                 self.paused = false;
                             }
                             ui.add_space(6.0);
-                            let can_save = !self.in_mission();
+                            let can_save = self.can_save();
                             if Self::big_button(ui, "Save game", can_save).clicked() {
                                 self.save_new();
                                 self.paused = false;
@@ -4936,6 +4961,8 @@ fn world_title(world: &WorldAsset) -> String {
     let n = &world.name;
     if n == "freeplay" {
         "Free Play".into()
+    } else if n == "campaign" {
+        "In town".into()
     } else if let Some(m) = n.strip_prefix('m').and_then(|x| x.parse::<u32>().ok()) {
         format!("Mission {m}")
     } else if let Some(m) = n.strip_prefix('d').and_then(|x| x.parse::<u32>().ok()) {

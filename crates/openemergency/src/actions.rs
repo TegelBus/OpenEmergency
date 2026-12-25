@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 
 use glam::Vec2;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     /// Go to a point.
     Move(Vec2),
@@ -68,7 +69,8 @@ pub enum Action {
     /// Hold up everybody within this radius.
     Halt(f32),
     /// Animation for a moment; "none" goes back to normal.
-    SwitchAnim(&'static str),
+    #[serde(with = "crate::names")]
+    SwitchAnim(crate::names::Name),
     /// Draw (true) or put away the pistol.
     EquipWeapon(bool),
     Aim(bool),
@@ -226,6 +228,19 @@ impl ActionList {
 
     pub fn is_idle(&self) -> bool {
         self.current.is_none() && self.queue.is_empty()
+    }
+
+    /// All that is still to do, for a saved game; what was begun starts
+    /// again.
+    pub fn orders(&self) -> Vec<Action> {
+        self.current.iter().chain(&self.queue).cloned().collect()
+    }
+
+    pub fn from_orders(orders: Vec<Action>) -> ActionList {
+        ActionList {
+            queue: orders.into(),
+            ..Default::default()
+        }
     }
 
     /// Kind of the current action, as scripts name them (`EActionMove`, …).

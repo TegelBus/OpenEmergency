@@ -25,7 +25,7 @@ eframe = { version = "0.38", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-glam = "0.30"
+glam = { version = "0.30", features = ["serde"] }
 rfd = "0.18"
 rodio = { version = "0.21", default-features = false, features = ["playback", "wav", "vorbis"] }
 # game sounds may be ADPCM; rodio itself has no switch for that

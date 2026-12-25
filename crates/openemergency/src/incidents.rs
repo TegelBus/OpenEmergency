@@ -102,6 +102,7 @@ impl App {
                 let id = crate::fire::OBJECT_ID_BASE + i as u32;
                 (id, V2::new(o.position[0], o.position[1]))
             })
+            .filter(|(_, at)| self.in_quarter(*at))
             .collect()
     }
 
@@ -710,7 +711,7 @@ impl App {
             .filter(|o| o.vehicle)
             .map(|o| (o.id(), o.center.truncate()))
             .filter(|o| !self.fires.is_burning(o.0 as i64) && self.fires.unharmed(o.0 as i64))
-            .filter(|o| !self.things.is_hidden(o.0 as i64))
+            .filter(|o| !self.things.is_hidden(o.0 as i64) && self.in_quarter(o.1))
             .collect();
         let (car, at) = self.any_of(&cars)?;
         self.fires.ignite(car as i64, false);
@@ -802,6 +803,7 @@ impl App {
         self.street.score += e.score;
         self.earn(e.reward);
         self.street.solved += 1;
+        self.round_event(e.tag);
         let line = self.text("ID_FREEPLAY_POINTS");
         let mut said = line
             .replace("%d", &e.score.to_string())

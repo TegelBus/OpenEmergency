@@ -35,7 +35,7 @@ const GRIP: f32 = 1.3;
 const ARMS: f32 = 50.0;
 
 /// On the way down to a jump pad.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Jump {
     pub from: Vec3,
     pub to: Vec3,

@@ -1,14 +1,15 @@
 //! The campaign: which missions there are, their texts, and how a mission's
 //! script is run. (Part of `App`.)
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::*;
 use crate::mission::{fall, Event, MissionState, View};
 use crate::persons::MAX_LIFE;
 use oe_formats::e4m::Trigger;
 use oe_formats::modinfo::decode_text;
-use oe_script::{Instance, Program, Value};
+use oe_script::{Instance, Memory, Program, Value};
+use serde::{Deserialize, Serialize};
 
 /// A mission as `Specs/campaign.xml` has it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -116,6 +117,7 @@ pub(super) struct Outcome {
 }
 
 /// Something without wheels or legs of its own that follows a path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Mover {
     points: Vec<Vec3>,
     next: usize,
@@ -129,13 +131,20 @@ pub struct MissionRun {
     pub info: CampaignMission,
     trigger_wait: f32,
     state_wait: f32,
-    movers: HashMap<u32, Mover>,
+    movers: BTreeMap<u32, Mover>,
     /// Problems already reported.
     errors: BTreeSet<String>,
     /// Who the script knows to have arrived.
     pub(super) outcome: Option<Outcome>,
     /// Show the order first.
     pub briefing: bool,
+}
+
+/// How far a mission is, in a saved game.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRun {
+    memory: Memory,
+    movers: BTreeMap<u32, Mover>,
 }
 
 /// One unit of a script's speed, in the map's units per second.
@@ -232,7 +241,7 @@ impl App {
             info,
             trigger_wait: 0.0,
             state_wait: 2.0,
-            movers: HashMap::new(),
+            movers: BTreeMap::new(),
             errors: BTreeSet::new(),
             outcome: None,
             briefing: self.screenshot.is_none(),
@@ -240,6 +249,31 @@ impl App {
         self.state.count_people(&self.persons);
         self.mission_call(Vec3::ZERO, "Start", Vec::new());
         self.take_away();
+    }
+
+    pub(super) fn save_run(&self) -> Option<SavedRun> {
+        self.run.as_ref().map(|r| SavedRun {
+            memory: Memory::of(&r.program, &r.instance),
+            movers: r.movers.clone(),
+        })
+    }
+
+    /// The mission has begun anew; go on where it was.
+    pub(super) fn resume_run(&mut self, saved: SavedRun) {
+        if let Some(r) = &mut self.run {
+            saved.memory.recall(&r.program, &mut r.instance);
+            r.movers = saved.movers;
+            r.briefing = false;
+        }
+        // those of before the game was saved first
+        let mut areas: Vec<_> = self.state.changed_areas.clone().into_iter().collect();
+        areas.append(&mut self.state.areas);
+        self.state.areas = areas;
+    }
+
+    /// Not while somebody tells a story, nor when it is over.
+    pub(super) fn can_save(&self) -> bool {
+        !self.state.cut_scene && !self.mission_waits() && self.finish.is_none()
     }
 
     pub(super) fn hears(&self, method: &str) -> bool {
@@ -556,6 +590,7 @@ impl App {
             return;
         };
         for (i, class) in std::mem::take(&mut self.state.areas) {
+            self.state.changed_areas.insert(i, class.clone());
             let class = class.to_lowercase();
             let shut = class.contains("water") || class.contains("barricade");
             let points = world.map.areas[i].points.clone();
@@ -1061,7 +1096,7 @@ impl App {
             .iter()
             .position(|m| m.name == run.info.name)
             .and_then(|i| self.campaign.get(i + 1))
-            .map(|m| (m.map.clone(), self.mission_title(m)));
+            .map(|m| m.index);
         let order = self.text(&format!("ID_{:02}", run.info.index));
         ui.painter()
             .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
@@ -1136,8 +1171,8 @@ impl App {
             }
         } else if again {
             self.start_loading(&ctx, &map, &title);
-        } else if let (true, Some((map, title))) = (onward, next) {
-            self.start_loading(&ctx, &map, &title);
+        } else if let (true, Some(next)) = (onward, next) {
+            self.start_round(&ctx, next);
         } else if menu {
             self.run = None;
             self.screen = Screen::Campaign;
@@ -1146,21 +1181,22 @@ impl App {
 
     /// Is the mission waiting for the player to read something?
     pub(super) fn mission_waits(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|r| r.briefing || r.outcome.is_some())
+        let run = self.run.as_ref();
+        run.is_some_and(|r| r.briefing || r.outcome.is_some()) || self.round_waits()
     }
 
     pub(super) fn campaign_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let missions: Vec<(String, String, String, bool)> = self
+        let rounds = self.missions_with_rounds();
+        let missions: Vec<_> = self
             .campaign
             .iter()
             .map(|m| {
                 let order = self.text(&format!("ID_{:02}", m.index));
                 let order = order.split('\n').next().unwrap_or_default().to_string();
                 let done = self.missions_done.contains(&m.name);
-                (self.mission_title(m), order, m.map.clone(), done)
+                let round = rounds.contains(&m.index).then_some(m.index);
+                (self.mission_title(m), order, m.map.clone(), done, round)
             })
             .collect();
         let message = self.message.clone();
@@ -1171,10 +1207,10 @@ impl App {
             if let Some((m, c)) = &message {
                 ui.label(RichText::new(m).color(*c));
             }
-            let mut choice = None;
+            let (mut choice, mut town) = (None, None);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.set_width(760.0);
-                for (n, (title, order, map, done)) in missions.iter().enumerate() {
+                for (n, (title, order, map, done, round)) in missions.iter().enumerate() {
                     let r = egui::Frame::new()
                         .fill(Color32::from_rgba_premultiplied(30, 34, 44, 200))
                         .corner_radius(6.0)
@@ -1189,6 +1225,14 @@ impl App {
                                     let green = Color32::from_rgb(120, 220, 130);
                                     ui.label(RichText::new("done").color(green));
                                 }
+                                let right = egui::Layout::right_to_left(egui::Align::Center);
+                                ui.with_layout(right, |ui| {
+                                    let b = egui::Button::new("In town first");
+                                    let tip = "Free play with tasks, before this mission";
+                                    if round.is_some() && ui.add(b).on_hover_text(tip).clicked() {
+                                        town = *round;
+                                    }
+                                });
                             });
                             ui.label(RichText::new(order).small().color(Color32::GRAY));
                         })
@@ -1200,12 +1244,15 @@ impl App {
                     ui.add_space(5.0);
                 }
             });
-            choice
+            (choice, town)
         });
         if back {
             self.screen = Screen::Menu;
         }
-        if let Some((path, label)) = choice {
+        let (choice, town) = choice;
+        if let Some(n) = town {
+            self.start_round(&ctx, n);
+        } else if let Some((path, label)) = choice {
             self.start_loading(&ctx, &path, &label);
         }
     }

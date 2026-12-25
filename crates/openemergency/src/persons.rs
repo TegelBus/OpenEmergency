@@ -134,7 +134,7 @@ pub struct Person {
 }
 
 /// What scripts store on an actor.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptState {
     pub user_data: i64,
     /// Flags set with `SetFlag`, on top of the prototype's.
@@ -147,7 +147,7 @@ pub struct ScriptState {
 /// Full health; scripts use the same scale (`GetLife() < 500`).
 pub const MAX_LIFE: f32 = 1000.0;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Health {
     pub life: f32,
     /// Needs a doctor, and after that a hospital.

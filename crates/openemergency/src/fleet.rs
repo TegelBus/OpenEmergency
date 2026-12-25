@@ -58,7 +58,7 @@ impl App {
     /// Does the player have to buy vehicles, instead of paying for each time
     /// one comes?
     pub(super) fn has_base(&self) -> bool {
-        self.freeplay && !self.in_mission()
+        self.freeplay && !self.in_mission() && self.round.is_none()
     }
 
     pub(super) fn owned(&self, unit: &UnitEntry) -> u32 {

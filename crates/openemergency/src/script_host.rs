@@ -2224,7 +2224,7 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionSwitchAnim" => {
                 let a = args.get(1).map(|v| v.as_str()).unwrap_or_default();
-                return Ok(self.push(id, args, Action::SwitchAnim(intern(&a))));
+                return Ok(self.push(id, args, Action::SwitchAnim(crate::names::intern(&a))));
             }
             "PushActionEquipWeapon" => {
                 let on = args.get(1).is_none_or(|v| v.truthy());
@@ -3173,23 +3173,6 @@ impl ScriptWorld<'_> {
             _ => self.unknown(name),
         })
     }
-}
-
-/// Animation names live as long as the game; there are only so many.
-fn intern(s: &str) -> &'static str {
-    use std::collections::HashSet;
-    thread_local! {
-        static NAMES: std::cell::RefCell<HashSet<&'static str>> = Default::default();
-    }
-    let s = s.to_lowercase();
-    NAMES.with_borrow_mut(|n| match n.get(s.as_str()) {
-        Some(x) => *x,
-        None => {
-            let x: &'static str = Box::leak(s.into_boxed_str());
-            n.insert(x);
-            x
-        }
-    })
 }
 
 type Matrix = [f64; 9];

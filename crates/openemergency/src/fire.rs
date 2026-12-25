@@ -506,6 +506,20 @@ impl Fires {
     }
 
     /// Every fire point that is not as it was at the start.
+    /// Which effects of the map are on, out of sight, and how strong.
+    pub fn save_effects(&self) -> Vec<(u32, bool, bool, f32)> {
+        let all = self.map_effects.iter();
+        all.map(|e| (e.id, e.on, e.hidden, e.strength)).collect()
+    }
+
+    pub fn restore_effects(&mut self, saved: &[(u32, bool, bool, f32)]) {
+        for (id, on, hidden, strength) in saved {
+            self.map_effect(*id as i64, |e| {
+                (e.on, e.hidden, e.strength) = (*on, *hidden, *strength);
+            });
+        }
+    }
+
     pub fn save(&self) -> Vec<SavedPoint> {
         self.points
             .iter()
@@ -784,7 +798,7 @@ impl Fires {
         &mut self,
         near: Option<Vec3>,
         max_dist: f32,
-        hidden: impl Fn(u32) -> bool,
+        hidden: impl Fn(u32, glam::Vec2) -> bool,
     ) -> Option<u32> {
         let candidates: Vec<u32> = self
             .objects
@@ -796,8 +810,8 @@ impl Fires {
                 })
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
+            .filter(|o| !hidden(o.id(), o.center.truncate()))
             .map(|o| o.id())
-            .filter(|id| !hidden(*id))
             .collect();
         if candidates.is_empty() {
             return None;

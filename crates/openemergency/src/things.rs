@@ -43,6 +43,8 @@ pub struct Thing {
     pub hidden: bool,
     /// Not where the map has it any more: drawn on its own.
     pub moved: bool,
+    /// Shown or taken out of sight during the game.
+    changed: bool,
     /// How full of air it is, for jump pads: 0 to 1.
     pub blown: f32,
     /// The way a gate moves, and since how many seconds.
@@ -212,6 +214,7 @@ impl Things {
                 gone: false,
                 hidden: false,
                 moved: false,
+                changed: false,
                 blown: 1.0,
                 pose: None,
                 models,
@@ -242,6 +245,7 @@ impl Things {
             gone: false,
             hidden: false,
             moved: true,
+            changed: false,
             blown: 1.0,
             pose: None,
             models: asset
@@ -322,6 +326,7 @@ impl Things {
                 return;
             }
             t.hidden = !on;
+            t.changed = true;
             if !t.moved {
                 let all = Arc::make_mut(&mut self.hidden);
                 for n in t.instances.clone() {
@@ -460,7 +465,7 @@ impl Things {
     pub fn save(&self) -> Vec<SavedThing> {
         self.list
             .iter()
-            .filter(|t| t.moved)
+            .filter(|t| t.moved || t.changed)
             .map(|t| SavedThing {
                 id: t.id,
                 prototype: (t.id < OBJECT_ID_BASE).then(|| t.prototype.clone()),
@@ -469,6 +474,9 @@ impl Things {
                 on: t.on,
                 gone: t.gone,
                 flags: t.flags,
+                moved: t.moved,
+                hidden: t.hidden,
+                blown: Some(t.blown),
             })
             .collect()
     }
@@ -481,6 +489,11 @@ impl Things {
                 continue;
             };
             t.flags = s.flags;
+            t.blown = s.blown.unwrap_or(t.blown);
+            self.show(id, !s.hidden);
+            if !s.moved {
+                continue;
+            }
             if s.gone {
                 self.remove(id);
             } else if let Some(by) = s.on {
@@ -506,6 +519,16 @@ pub struct SavedThing {
     on: Option<u32>,
     gone: bool,
     flags: i32,
+    #[serde(default = "yes")]
+    moved: bool,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    blown: Option<f32>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The ground at `p` as a point.
@@ -530,6 +553,7 @@ mod tests {
             gone: false,
             hidden: false,
             moved: false,
+            changed: false,
             blown: 1.0,
             pose: None,
             models: Vec::new(),

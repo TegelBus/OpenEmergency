@@ -15,6 +15,7 @@ mod calls;
 mod interp;
 mod lexer;
 mod parser;
+mod stored;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use std::rc::Rc;
 
 pub use calls::EngineCall;
 pub use interp::{Instance, Program};
+pub use stored::Memory;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum ScriptError {

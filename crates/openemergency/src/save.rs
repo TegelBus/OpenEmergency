@@ -1,9 +1,10 @@
 //! Saved games: everything on the map, as a small JSON file.
 //!
-//! Units keep driving and walking where they were going; other orders in
-//! progress (treating, extinguishing, …) have to be given again after
-//! loading. Equipment, flags and behaviour are stored by their script names,
-//! because their numbers can differ from one start to the next.
+//! Units keep driving and walking where they were going; what they were
+//! doing (treating, extinguishing, …) starts again after loading. In a
+//! mission the variables of its script are saved, too. Equipment, flags and
+//! behaviour are stored by their script names, because their numbers can
+//! differ from one start to the next.
 //! (Part of `App`.)
 
 use super::*;
@@ -36,6 +37,26 @@ pub struct Save {
     difficulty: crate::events::Difficulty,
     #[serde(default)]
     challenge: bool,
+    /// The mission's script, and what scripts keep in the engine.
+    #[serde(default)]
+    run: Option<super::campaign::SavedRun>,
+    #[serde(default)]
+    kept: Option<crate::mission::MissionState>,
+    #[serde(default)]
+    effects: Vec<(u32, bool, bool, f32)>,
+    #[serde(default)]
+    bridges: Vec<(usize, f32)>,
+    #[serde(default)]
+    lit: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    thing_states: Vec<(u32, SavedState)>,
+    #[serde(default)]
+    script_events: Vec<(i64, String)>,
+    #[serde(default)]
+    crews: std::collections::BTreeMap<String, Vec<String>>,
+    /// Between two missions of the campaign.
+    #[serde(default)]
+    round: Option<super::round::Progress>,
     score: i64,
     arrests: usize,
     #[serde(default)]
@@ -123,6 +144,40 @@ struct SavedVehicle {
     ladder: Option<[f32; 3]>,
     commands: Vec<String>,
     state: SavedState,
+    #[serde(default)]
+    more: Option<MoreVehicle>,
+}
+
+/// What earlier versions did not save.
+#[derive(Serialize, Deserialize)]
+struct MoreVehicle {
+    orders: Vec<Action>,
+    hidden: bool,
+    script_speed: Option<f32>,
+    stolen: bool,
+    blinker: i64,
+    held_up: f32,
+    part_anim: Option<(String, f32)>,
+    hatch: Option<(bool, f32)>,
+    follow: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MorePerson {
+    orders: Vec<Action>,
+    health: crate::persons::Health,
+    unseen: bool,
+    busy_anim: Option<String>,
+    aloft: Option<f32>,
+    aiming: bool,
+    tows: bool,
+    held: f32,
+    pause: f32,
+    found: bool,
+    pulls: bool,
+    facing: Option<f32>,
+    jump: Option<super::helpers::Jump>,
+    danger: Option<super::foes::Danger>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,6 +230,8 @@ struct SavedPerson {
     on_route: bool,
     pace: f32,
     state: SavedState,
+    #[serde(default)]
+    more: Option<MorePerson>,
 }
 
 /// A named map object that changed, or a road block.
@@ -186,10 +243,36 @@ struct SavedObject {
     commands: Vec<String>,
     barrier: Option<f32>,
     state: SavedState,
+    #[serde(default)]
+    lamp: Option<bool>,
+    #[serde(default)]
+    orders: Vec<Action>,
 }
 
 fn folder() -> Option<PathBuf> {
     Some(eframe::storage_dir("OpenEmergency")?.join("saves"))
+}
+
+/// (test) the first place where two saved games are not the same.
+fn difference(at: &str, a: &serde_json::Value, b: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) if x.len() == y.len() => {
+            x.iter().find_map(|(k, v)| {
+                let other = y.get(k).unwrap_or(&Value::Null);
+                difference(&format!("{at}.{k}"), v, other)
+            })
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            let mut both = x.iter().zip(y).enumerate();
+            both.find_map(|(i, (v, w))| difference(&format!("{at}[{i}]"), v, w))
+        }
+        _ if a == b => None,
+        _ => {
+            let cut = |v: &Value| v.to_string().chars().take(300).collect::<String>();
+            Some(format!("{at}: was {} now {}", cut(a), cut(b)))
+        }
+    }
 }
 
 fn flat(p: &[V2]) -> Vec<[f32; 2]> {
@@ -288,6 +371,17 @@ impl App {
                 .map(|l| [l.now.yaw, l.now.pitch, l.now.out]),
             commands: v.commands.clone(),
             state: self.save_state(&v.script),
+            more: Some(MoreVehicle {
+                orders: v.actions.orders(),
+                hidden: v.hidden,
+                script_speed: v.script_speed,
+                stolen: v.stolen,
+                blinker: v.blinker,
+                held_up: v.held_up,
+                part_anim: v.part_anim.clone(),
+                hatch: v.hatch,
+                follow: v.follow,
+            }),
         });
         let persons = self.persons.iter().map(|p| SavedPerson {
             id: p.id,
@@ -308,9 +402,8 @@ impl App {
                 .iter()
                 .map(|d| (d.0, d.1.and_then(|h| object_of(h.0))))
                 .collect(),
-            boarding: match (&p.task, &p.actions.current) {
-                (crate::persons::Task::Boarding(v), _) => Some(*v),
-                (_, Some(Action::EnterCar(v))) => Some(*v),
+            boarding: match &p.task {
+                crate::persons::Task::Boarding(v) => Some(*v),
                 _ => None,
             },
             commands: p.commands.clone(),
@@ -337,12 +430,31 @@ impl App {
             on_route: p.on_route,
             pace: p.pace,
             state: self.save_state(&p.script),
+            more: Some(MorePerson {
+                orders: p.actions.orders(),
+                health: p.health.clone(),
+                unseen: p.unseen,
+                busy_anim: p.busy_anim.map(str::to_string),
+                aloft: p.aloft,
+                aiming: p.aiming,
+                tows: p.tows,
+                held: p.held,
+                pause: p.pause,
+                found: p.found,
+                pulls: p.pulls,
+                facing: p.facing,
+                jump: p.jump,
+                danger: p.danger,
+            }),
         });
         // objects scripts made for a moment (sirens) come back by themselves
         let objects = self
             .dummies
             .iter()
-            .filter(|d| d.barrier.is_some() || d.id >= crate::fire::OBJECT_ID_BASE)
+            .filter(|d| {
+                let made = d.barrier.is_none() && d.id < crate::fire::OBJECT_ID_BASE;
+                !made || self.in_mission()
+            })
             .map(|d| SavedObject {
                 id: d.id,
                 name: d.name.clone(),
@@ -350,6 +462,8 @@ impl App {
                 commands: d.commands.clone(),
                 barrier: d.barrier,
                 state: self.save_state(&d.script),
+                lamp: d.lamp,
+                orders: d.actions.orders(),
             });
         Save {
             version: VERSION,
@@ -369,6 +483,25 @@ impl App {
             fleet: Some(self.fleet.clone()),
             difficulty: self.difficulty,
             challenge: self.challenge,
+            run: self.save_run(),
+            kept: Some(self.state.clone()),
+            effects: self.fires.save_effects(),
+            bridges: self.things.bridges.clone(),
+            lit: self.things.lit.clone(),
+            thing_states: self
+                .things
+                .list
+                .iter()
+                .filter(|t| t.script != Default::default())
+                .map(|t| (t.id, self.save_state(&t.script)))
+                .collect(),
+            script_events: self
+                .script_events
+                .iter()
+                .map(|e| (e.id, e.text.clone()))
+                .collect(),
+            crews: self.crews.clone().into_iter().collect(),
+            round: self.round.as_ref().map(|r| r.progress.clone()),
             score: self.street.score,
             arrests: self.street.arrests,
             crashes: self.street.crashes.clone(),
@@ -409,8 +542,8 @@ impl App {
     }
 
     pub(super) fn quick_save(&mut self) {
-        if self.in_mission() {
-            self.toast("A mission can't be saved yet");
+        if !self.can_save() {
+            self.toast("The game can't be saved right now");
             return;
         }
         self.save_game(QUICK);
@@ -471,6 +604,9 @@ impl App {
                 self.select_mod(save.active_mod.clone());
                 self.challenge = save.challenge;
                 self.difficulty = save.difficulty;
+                if let Some(p) = &save.round {
+                    self.resume_round(p.clone());
+                }
                 let (map, title) = (save.map.clone(), save.title.clone());
                 self.start_loading(ctx, &map, &title);
                 // continue once the map is there
@@ -550,6 +686,17 @@ impl App {
             }
             v.commands = s.commands;
             v.script = self.load_state(s.state);
+            if let Some(m) = s.more {
+                v.actions = crate::actions::ActionList::from_orders(m.orders);
+                v.hidden = m.hidden;
+                v.script_speed = m.script_speed;
+                v.stolen = m.stolen;
+                v.blinker = m.blinker;
+                v.held_up = m.held_up;
+                v.part_anim = m.part_anim;
+                v.hatch = m.hatch;
+                v.follow = m.follow;
+            }
             v.update_transform(&world.map);
             self.vehicles.push(v);
         }
@@ -606,6 +753,22 @@ impl App {
             p.on_route = s.on_route;
             p.pace = s.pace;
             p.script = self.load_state(s.state);
+            if let Some(m) = s.more {
+                p.actions = crate::actions::ActionList::from_orders(m.orders);
+                p.health = m.health;
+                p.unseen = m.unseen;
+                p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
+                p.aloft = m.aloft;
+                p.aiming = m.aiming;
+                p.tows = m.tows;
+                p.held = m.held;
+                p.pause = m.pause;
+                p.found = m.found;
+                p.pulls = m.pulls;
+                p.facing = m.facing;
+                p.jump = m.jump;
+                p.danger = m.danger;
+            }
             if let Some(v) = s.boarding {
                 p.actions
                     .push(crate::actions::Push::Append, Action::EnterCar(v));
@@ -640,6 +803,20 @@ impl App {
             }
         }
         self.things.restore(&save.things);
+        self.things.lit = save.lit;
+        for (site, time) in save.bridges {
+            let there = world.map.bridge_sites.get(site);
+            if there.is_some_and(|s| time >= bridge::time_to_lay(s)) {
+                self.things.new_bridges.push(site);
+            }
+            self.things.bridges.push((site, time));
+        }
+        for (id, state) in save.thing_states {
+            let state = self.load_state(state);
+            if let Some(t) = self.things.get_mut(id as i64) {
+                t.script = state;
+            }
+        }
         self.dummies.clear();
         for o in save.objects {
             let script = self.load_state(o.state);
@@ -648,14 +825,15 @@ impl App {
                 name: o.name,
                 position: Vec3::from_array(o.position),
                 script,
-                actions: Default::default(),
+                actions: crate::actions::ActionList::from_orders(o.orders),
                 commands: o.commands,
                 barrier: o.barrier,
-                lamp: None,
+                lamp: o.lamp,
             });
         }
         if let Some(vfs) = self.vfs.clone() {
             self.fires.restore(&vfs, &save.fires);
+            self.fires.restore_effects(&save.effects);
         }
         self.street.incidents = save.incidents;
         self.street.solved = save.solved;
@@ -677,6 +855,18 @@ impl App {
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
         self.sim_time = save.time;
+        self.script_events = save
+            .script_events
+            .into_iter()
+            .map(|(id, text)| tactics::ScriptEvent { id, text })
+            .collect();
+        self.crews.extend(save.crews);
+        if let Some(kept) = save.kept {
+            self.state = kept;
+        }
+        if let Some(run) = save.run {
+            self.resume_run(run);
+        }
         if let Some(c) = save.clock {
             self.state.clock = c;
         }
@@ -744,27 +934,21 @@ impl App {
             Err(e) => println!("save: can't read it back: {e}"),
         }
         let after = text(self);
+        let value = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+        let same = value(&before) == value(&after);
         println!(
             "save: {} bytes, {} vehicles, {} persons; game went on {}; restored the same {}",
             before.len(),
             self.vehicles.len(),
             self.persons.len(),
             later != before,
-            after == before
+            same
         );
-        if after != before {
-            let i = before
-                .bytes()
-                .zip(after.bytes())
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            let cut = |s: &str| {
-                s.chars()
-                    .skip(i.saturating_sub(80))
-                    .take(160)
-                    .collect::<String>()
-            };
-            println!("  was {}\n  now {}", cut(&before), cut(&after));
+        if !same {
+            let empty = serde_json::Value::Null;
+            let (a, b) = (value(&before), value(&after));
+            let (a, b) = (a.as_ref().unwrap_or(&empty), b.as_ref().unwrap_or(&empty));
+            println!("  {}", difference("", a, b).unwrap_or_default());
         }
         for _ in 0..600 {
             self.simulate(1.0 / 30.0);

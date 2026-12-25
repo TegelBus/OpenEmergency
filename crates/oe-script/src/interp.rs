@@ -242,6 +242,16 @@ impl Program {
     pub fn global(&self, name: &str) -> Option<Value> {
         self.globals.borrow().get(name).cloned()
     }
+
+    pub(crate) fn all_globals(&self) -> std::cell::Ref<'_, HashMap<String, Value>> {
+        self.globals.borrow()
+    }
+
+    pub(crate) fn set_global(&self, name: &str, value: Value) {
+        if let Some(v) = self.globals.borrow_mut().get_mut(name) {
+            *v = value;
+        }
+    }
 }
 
 fn default_for(ty: &TypeRef) -> Option<Value> {

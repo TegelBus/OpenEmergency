@@ -12,6 +12,7 @@ mod fire;
 mod hud;
 mod ladder;
 mod mission;
+mod names;
 mod particles;
 mod persons;
 mod post;

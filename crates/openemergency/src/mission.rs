@@ -1,10 +1,11 @@
 //! What a mission script keeps in the engine: timers, counters, cut scenes,
 //! the camera's flights, falling objects and the weather.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Mat4, Quat, Vec3};
 use oe_formats::e4m::{Map, MapCamera};
+use serde::{Deserialize, Serialize};
 
 use crate::persons::Person;
 use crate::world_renderer::RtsCamera;
@@ -15,6 +16,7 @@ pub const TRIGGER_ID_BASE: i64 = 2_500_000;
 pub const PATH_ID_BASE: i64 = 3_000_000;
 pub const FIRE_ID_BASE: i64 = 4_000_000;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Timer {
     pub name: String,
     pub every: f32,
@@ -24,7 +26,7 @@ pub struct Timer {
 }
 
 /// Something the script wants to hear about.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Timer(String, f32),
     CameraDone,
@@ -37,7 +39,7 @@ pub enum Event {
 }
 
 /// Where the camera is: angles in degrees, as scripts give them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub eye: Vec3,
     pub yaw: f32,
@@ -94,6 +96,7 @@ impl View {
 }
 
 /// The camera on its way.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flight {
     from: View,
     to: View,
@@ -102,6 +105,7 @@ pub struct Flight {
 }
 
 /// An object that falls, or would if it were let go.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Body {
     pub id: u32,
     pub frozen: bool,
@@ -109,10 +113,10 @@ pub struct Body {
     /// Axis times radians per second.
     pub spin: Vec3,
     pub resting: bool,
-    pub hit: HashSet<u32>,
+    pub hit: BTreeSet<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Level {
     pub amount: f32,
     pub visible: bool,
@@ -138,7 +142,7 @@ impl Level {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
     pub rain: Level,
     pub snow: Level,
@@ -150,7 +154,7 @@ pub struct Weather {
 }
 
 /// What the player has open, for scripts that teach how to play.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Opened {
     /// The department of the vehicle menu.
     pub menu: Option<String>,
@@ -160,27 +164,28 @@ pub struct Opened {
     pub command: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MissionState {
     /// A mission of the campaign, not free play.
     pub running: bool,
     pub timers: Vec<Timer>,
     /// Counters by lower case name: the script's own, and what adds up
     /// during the mission.
-    counters: HashMap<String, i64>,
+    counters: BTreeMap<String, i64>,
     /// Injured or dead already, so nobody counts twice.
-    known: HashMap<u32, (bool, bool)>,
+    known: BTreeMap<u32, (bool, bool)>,
     counted: bool,
     pub cut_scene: bool,
     pub bars: bool,
     /// Triggers that were switched off.
-    pub quiet: HashSet<String>,
+    pub quiet: BTreeSet<String>,
     pub view: Option<View>,
     pub flight: Option<Flight>,
     /// Where the camera was before the cut scene.
     pub before: Option<View>,
     /// Comments for when an objective is reached.
-    pub praise: HashMap<String, String>,
+    pub praise: BTreeMap<String, String>,
     pub count_down: Option<f32>,
     /// Seconds since midnight, and how fast they go by.
     pub clock: f32,
@@ -194,23 +199,26 @@ pub struct MissionState {
     /// Seconds until these physics events.
     pub physics: Vec<(u32, f32)>,
     pub events: Vec<Event>,
-    pub highlighted: HashSet<i64>,
+    pub highlighted: BTreeSet<i64>,
     /// Paths whose followers stay when they get to the end.
-    pub keep_at_end: HashSet<usize>,
+    pub keep_at_end: BTreeSet<usize>,
     /// Who follows which path.
-    pub followers: HashMap<u32, usize>,
+    pub followers: BTreeMap<u32, usize>,
     /// Paths to run away along.
-    pub escape: HashMap<u32, usize>,
-    pub fleeing: HashSet<u32>,
+    pub escape: BTreeMap<u32, usize>,
+    pub fleeing: BTreeSet<u32>,
+    #[serde(skip)]
     pub opened: Opened,
     /// Units on their way after being ordered.
     pub coming: Vec<u32>,
     /// Things that contaminate whoever comes this near.
-    pub poison: HashMap<i64, f32>,
+    pub poison: BTreeMap<i64, f32>,
     /// Areas that got another terrain class: number and class.
     pub areas: Vec<(usize, String)>,
+    /// All that did so far.
+    pub changed_areas: BTreeMap<usize, String>,
     /// Sound zones that were turned down, and how far.
-    pub quiet_zones: HashMap<String, f32>,
+    pub quiet_zones: BTreeMap<String, f32>,
     pub time: f32,
 }
 
@@ -251,7 +259,7 @@ impl MissionState {
                 velocity: Vec3::ZERO,
                 spin: Vec3::ZERO,
                 resting: false,
-                hit: HashSet::new(),
+                hit: BTreeSet::new(),
             });
             self.bodies.len() - 1
         });

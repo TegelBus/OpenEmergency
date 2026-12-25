@@ -554,6 +554,19 @@ impl App {
                     None => "not possible here".into(),
                 }
             }
+            "round" => self.round_state(),
+            "save" => {
+                self.save_game(rest);
+                format!("as {rest}")
+            }
+            "money" => {
+                self.hud.money = rest.parse().unwrap_or(self.hud.money);
+                format!("{}", self.hud.money)
+            }
+            "task" => match self.buy_task(rest.parse().unwrap_or(0)) {
+                true => format!("done, {} left", self.hud.money),
+                false => "no".into(),
+            },
             "events" => {
                 let all = self.street.incidents.iter();
                 let all = all.filter(|i| rest.is_empty() || i.tag == rest).map(|i| {

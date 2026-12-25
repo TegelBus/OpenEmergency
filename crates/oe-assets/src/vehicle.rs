@@ -304,7 +304,7 @@ pub fn load_vehicle(
 }
 
 /// A unit the player can order in free play.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UnitEntry {
     /// "Ambulance", "Fire Department", "Police", "TEC" or a mod's own.
     pub department: String,
@@ -313,8 +313,8 @@ pub struct UnitEntry {
     /// Display name, e.g. "ITW".
     pub name: String,
     pub prototype: String,
-    /// Crew with the most training looks (and can do) like this.
-    pub trained: String,
+    /// Prototypes by how much training somebody had.
+    pub levels: Vec<(i32, String)>,
     pub price: Option<i32>,
     pub speed: Option<f32>,
     pub icon: Option<Arc<Texture>>,
@@ -329,6 +329,15 @@ pub struct UnitEntry {
     pub count: Option<u32>,
     /// Not in the menu; something else brings it.
     pub hidden: bool,
+}
+
+impl UnitEntry {
+    /// The prototype of somebody with this much training.
+    pub fn at_level(&self, level: i32) -> String {
+        let known = self.levels.iter().filter(|l| l.0 <= level);
+        let best = known.max_by_key(|l| l.0);
+        best.map_or(&self.prototype, |l| &l.1).clone()
+    }
 }
 
 /// All vehicle units of the game (and active mod) available in free play, or
@@ -423,7 +432,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
                 name
             },
             prototype: params.prototype,
-            trained: params.trained,
+            levels: params.levels,
             price: params.price,
             speed: params.speed,
             icon,

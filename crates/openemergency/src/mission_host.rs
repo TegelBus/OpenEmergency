@@ -89,7 +89,9 @@ impl ScriptWorld<'_> {
             }
             ("Mission", "IsObjectiveAccomplished") => {
                 let t = text(args, 0);
-                Value::Bool(self.objectives.iter().any(|o| o.0 == t && o.1))
+                // one that was never set stands for nothing left to do:
+                // scripts would praise the player over and over
+                Value::Bool(!self.objectives.iter().any(|o| o.0 == t && !o.1))
             }
             ("Mission", "AddObjective") => {
                 let t = text(args, 0);
@@ -981,7 +983,7 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "PushActionInterruptAnim" => {
-                let a = intern(&text(args, 1));
+                let a = crate::names::intern(&text(args, 1));
                 self.push(id, args, Action::SwitchAnim(a))
             }
             "PushActionNOP" => self.push(id, args, Action::Wait(0.0)),
@@ -1062,7 +1064,7 @@ impl ScriptWorld<'_> {
                         && !a.is_empty()
                         && !["none", "idle"].contains(&a.to_lowercase().as_str());
                     if name != "SetAnimationTime" {
-                        self.persons[i].busy_anim = on.then(|| intern(&a));
+                        self.persons[i].busy_anim = on.then(|| crate::names::intern(&a));
                     }
                 }
                 Value::Void

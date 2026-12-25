@@ -6,4 +6,5 @@ license = "GPL-3.0-or-later"
 description = "Interpreter for Emergency 4's C++-like scripts"
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true

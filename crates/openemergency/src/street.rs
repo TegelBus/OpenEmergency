@@ -379,9 +379,10 @@ impl App {
 
     /// Something that can burn, of what is to be seen on the map.
     pub(super) fn burnable(&mut self, near: Option<Vec3>, reach: f32) -> Option<u32> {
-        let things = &self.things;
-        self.fires
-            .random_object(near, reach, |id| things.is_hidden(id as i64))
+        let (things, round) = (&self.things, &self.round);
+        self.fires.random_object(near, reach, |id, at| {
+            things.is_hidden(id as i64) || (near.is_none() && !super::round::covers(round, at))
+        })
     }
 
     /// Somewhere on the map near a building or a tree, reachable on foot.
@@ -402,6 +403,7 @@ impl App {
             .persons
             .iter()
             .filter(|p| p.ambient && p.role == 1 && p.on_foot() && !p.is_down())
+            .filter(|p| self.in_quarter(p.position))
             .map(|p| p.id)
             .collect();
         if walkers.is_empty() {
@@ -460,7 +462,8 @@ impl App {
         } else {
             0.0
         };
-        let bored = self.quiet > self.street.params.max_idle;
+        let p = &self.street.params;
+        let bored = self.quiet > p.max_idle && self.sim_time > p.first_wait;
         if self.next_incident > 0.0 && !bored {
             return;
         }

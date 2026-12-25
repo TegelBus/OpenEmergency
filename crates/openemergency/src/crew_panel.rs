@@ -208,7 +208,7 @@ mod tests {
             key: String::new(),
             name: String::new(),
             prototype: String::new(),
-            trained: String::new(),
+            levels: Vec::new(),
             price: None,
             speed: None,
             icon: None,
