@@ -166,8 +166,7 @@ impl App {
     /// An officer shoots at `target`; false when it is over.
     pub(super) fn shoot(&mut self, pi: usize, target: u32) -> bool {
         let me = self.persons[pi].position;
-        let rifle = self.consts.as_ref().and_then(|c| c.known("EQUIP_RIFLE"));
-        let rifle = rifle == Some(self.persons[pi].equipment);
+        let rifle = self.holds(pi, "EQUIP_RIFLE");
         let at = self
             .persons
             .iter()
@@ -181,19 +180,37 @@ impl App {
                 let t = self.things.get(target as i64).filter(|t| !t.gone)?;
                 Some(t.center().truncate())
             });
+        let dummy = self.holds(pi, "EQUIP_DUMMYRIFLE");
         let p = &mut self.persons[pi];
-        let Some(at) = at.filter(|a| a.distance(me) < SHOT_RANGE) else {
+        let gangster = p.role == 3;
+        // a little more than what they walk up to
+        let range = p.aim.range.map_or(SHOT_RANGE, |r| r * 1.1);
+        let Some(at) = at.filter(|a| a.distance(me) < range) else {
             p.busy_anim = None;
+            p.aim.target = None;
             return false;
         };
         p.heading = (at - me).y.atan2((at - me).x);
-        p.busy_anim = Some(if rifle { "shootrifle" } else { "pistolshoot" });
+        p.busy_anim = Some(if dummy {
+            "idle"
+        } else if rifle {
+            "shootrifle"
+        } else {
+            "pistolshoot"
+        });
         if p.actions.elapsed < 1.0 {
             return true;
         }
-        p.busy_anim = None;
         let (id, from) = (p.id, p.center());
-        self.sound_at(foes::Weapon::Gun.sound(0), from);
+        if dummy {
+            self.dummy_shoots(pi, target);
+        } else {
+            self.sound_at(foes::Weapon::Gun.sound(0), from);
+        }
+        if gangster {
+            return self.fire_on(pi, target);
+        }
+        self.persons[pi].busy_anim = None;
         self.has_hit(id, target);
         if let Some(t) = self.persons.iter_mut().find(|p| p.id == target) {
             t.stop();
@@ -207,6 +224,66 @@ impl App {
             v.energy = v.energy.min(units::MAX_ENERGY * 0.4);
         }
         false
+    }
+
+    /// Gangsters go on shooting until their target is down, and don't always
+    /// hit it.
+    fn fire_on(&mut self, pi: usize, target: u32) -> bool {
+        let n = self.incident_rng.next_u32() % 5;
+        let p = &mut self.persons[pi];
+        p.aim.target = Some(target);
+        p.actions.elapsed = 1.0 - p.aim.every.unwrap_or(2.0);
+        let (id, power) = (p.id, p.aim.power.unwrap_or(100.0));
+        if n < 2 {
+            return true;
+        }
+        self.has_hit(id, target);
+        let down = match self.persons.iter_mut().find(|p| p.id == target) {
+            Some(t) => {
+                if t.health.hurt(power) {
+                    t.stop();
+                    t.ambient = false;
+                    t.busy_anim = None;
+                }
+                t.is_down()
+            }
+            None => {
+                self.dent(target, power);
+                let v = self.vehicles.iter().find(|v| v.id == target);
+                v.is_none_or(|v| v.wreck)
+            }
+        };
+        if down {
+            self.persons[pi].busy_anim = None;
+            self.persons[pi].aim.target = None;
+        }
+        !down
+    }
+
+    /// Closer to somebody or something, until a shot can hit it.
+    pub(super) fn close_in(&mut self, pi: usize, target: u32) -> bool {
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let at = self
+            .place_of(target)
+            .map(|m| m.w_axis.truncate().truncate());
+        let p = &mut self.persons[pi];
+        let range = p.aim.range.unwrap_or(1100.0) * 0.9;
+        let Some(at) = at.filter(|a| a.distance(p.position) > range) else {
+            p.stop();
+            return false;
+        };
+        let lost = p.path.last().is_none_or(|e| e.distance(at) > range * 0.5);
+        if lost || !p.is_moving() {
+            // no way there
+            if !lost && p.actions.elapsed > 1.0 {
+                return false;
+            }
+            p.walk_to(&world, at);
+            p.running = true;
+        }
+        true
     }
 
     /// Wet something near a fire; false when it is wet through.
@@ -355,11 +432,15 @@ impl App {
 
     /// Traffic near the officer turns around, for as long as the order lasts.
     pub(super) fn redirect(&mut self, pi: usize) -> bool {
-        let me = self.persons[pi].position;
-        for v in &mut self.vehicles {
+        let (officer, me) = (self.persons[pi].id, self.persons[pi].position);
+        for i in 0..self.vehicles.len() {
+            let v = &self.vehicles[i];
             let to = me - v.position;
             let coming = to.dot(V2::from_angle(v.heading)) > 0.0;
-            if v.ambient && coming && to.length() < 450.0 {
+            let near = !v.selectable && coming && to.length() < 450.0;
+            if near && !self.refuses("OnRedirectVehicle", officer, v.id) && self.vehicles[i].ambient
+            {
+                let v = &mut self.vehicles[i];
                 v.held_up = 0.5;
                 v.turn_round = true;
             }
@@ -369,10 +450,15 @@ impl App {
 
     /// Cars stop for the officer.
     pub(super) fn halt_vehicles(&mut self, pi: usize, radius: f32) -> bool {
-        let me = self.persons[pi].position;
-        for v in &mut self.vehicles {
-            if (v.ambient || v.stolen) && v.position.distance(me) < radius + v.half_length() {
-                v.held_up = 0.5;
+        let (officer, me) = (self.persons[pi].id, self.persons[pi].position);
+        for i in 0..self.vehicles.len() {
+            let v = &self.vehicles[i];
+            let near = !v.selectable && v.position.distance(me) < radius + v.half_length();
+            if near && !self.refuses("OnHalt", officer, v.id) {
+                let v = &mut self.vehicles[i];
+                if v.ambient || v.stolen {
+                    v.held_up = 0.5;
+                }
             }
         }
         true

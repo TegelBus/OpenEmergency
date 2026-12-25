@@ -1144,10 +1144,12 @@ impl App {
 
     /// Passers-by near the officer stand still; goes on until told otherwise.
     pub(super) fn halt_persons(&mut self, pi: usize, radius: f32) -> bool {
-        let me = self.persons[pi].position;
-        for p in &mut self.persons {
-            if p.ambient && p.position.distance(me) < radius {
-                p.held = 0.5;
+        let (officer, me) = (self.persons[pi].id, self.persons[pi].position);
+        for i in 0..self.persons.len() {
+            let p = &self.persons[i];
+            let near = p.role != 2 && p.on_foot() && p.position.distance(me) < radius;
+            if near && !self.refuses("OnHalt", officer, p.id) && self.persons[i].ambient {
+                self.persons[i].held = 0.5;
             }
         }
         true
@@ -1195,12 +1197,47 @@ impl App {
                 .count();
             if heat > 0 {
                 let before = v.energy;
-                v.energy = (v.energy - 2.5 * heat.min(3) as f32 * dt).max(BROKEN + 1.0);
+                v.energy =
+                    (v.energy - 2.5 * heat.min(3) as f32 * dt / v.toughness).max(BROKEN + 1.0);
                 broken |= before > DAMAGED && v.energy <= DAMAGED;
             }
         }
         if broken {
             self.toast("A vehicle is badly damaged by the fire: have it repaired");
+        }
+    }
+
+    /// Vehicles that smoke get worse, unless somebody does something about it
+    /// or they are taken away; in the end they explode.
+    pub(super) fn smoulder(&mut self, dt: f32) {
+        for v in self.vehicles.iter_mut() {
+            let Some(s) = v.smoke.filter(|s| s.on) else {
+                continue;
+            };
+            let id = v.id;
+            let cooled = self.persons.iter().any(|p| {
+                !p.is_moving()
+                    && match p.actions.current {
+                        Some(Action::Cool(t) | Action::Extinguish(t, _)) => t == id as i64,
+                        _ => false,
+                    }
+            });
+            let mut s = s;
+            // water is quicker than the smoke
+            let dt = if cooled {
+                dt * (s.every * 0.5).max(1.0)
+            } else {
+                dt
+            };
+            if s.pass(dt, cooled || v.loaded_on.is_some()) {
+                s.on = false;
+                v.stop();
+                v.energy = 0.0;
+                v.wreck = true;
+                self.doomed.push(id);
+            }
+            v.smoke = Some(s);
+            self.fires.smoke(id as i64, s.on.then(|| v.center()));
         }
     }
 

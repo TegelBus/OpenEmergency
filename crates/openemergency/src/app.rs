@@ -54,6 +54,8 @@ mod hud_game;
 mod incidents;
 #[path = "lessons.rs"]
 mod lessons;
+#[path = "news.rs"]
+mod news;
 #[path = "play.rs"]
 mod play;
 #[path = "rope.rs"]
@@ -258,6 +260,8 @@ pub struct App {
     placing: Option<usize>,
     next_id: u32,
     sim_time: f32,
+    /// Vehicles that have had it, and are about to explode.
+    doomed: Vec<u32>,
     /// Where the last order went, and how long ago.
     order_marker: Option<(Vec3, f32)>,
     /// Free play: incidents happen on their own.
@@ -429,6 +433,7 @@ impl App {
             placing: None,
             next_id: 1,
             sim_time: 0.0,
+            doomed: Vec::new(),
             order_marker: None,
             freeplay: false,
             round: None,
@@ -1923,7 +1928,12 @@ impl App {
         }
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id as i64 == id) {
             v.energy = 0.0;
+            v.wreck = true;
+            v.smoke = None;
             v.stop();
+        }
+        if at.is_some() {
+            self.fires.smoke(id, None);
         }
     }
 
@@ -2531,6 +2541,7 @@ impl App {
                 Some(Action::HaltVehicles(radius)) => self.halt_vehicles(pi, radius),
                 Some(Action::Redirect) => self.redirect(pi),
                 Some(Action::Shoot(t)) => self.shoot(pi, t),
+                Some(Action::MoveToShoot(t)) => self.close_in(pi, t),
                 Some(Action::CheckVictim(t)) => self.examine(pi, t),
                 Some(Action::ThrowStone(at)) => self.hurl(pi, at, foes::Weapon::Stones),
                 Some(Action::ThrowMolotov(at)) => self.hurl(pi, at, foes::Weapon::Molotov),
@@ -3095,6 +3106,7 @@ impl App {
 
     fn simulate(&mut self, dt: f32) {
         self.take_away();
+        self.things.advance(dt);
         self.settle_ground();
         let Some(world) = self.world.clone() else {
             return;
@@ -3137,6 +3149,7 @@ impl App {
         self.cover();
         self.check_hoses();
         self.damage_vehicles(dt);
+        self.smoulder(dt);
         self.turn_at_barriers();
         self.run_dummies(dt);
         self.update_health(dt);

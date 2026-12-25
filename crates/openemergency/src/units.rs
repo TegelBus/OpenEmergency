@@ -41,6 +41,44 @@ const HELICOPTERS: [i32; 4] = [102, 16, 22, 29];
 
 /// A vehicle in perfect order.
 pub const MAX_ENERGY: f32 = 100.0;
+
+/// A vehicle that smokes: with ten levels it goes up in flames.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Smoke {
+    pub on: bool,
+    pub level: f32,
+    /// Seconds from one level to the next.
+    pub every: f32,
+}
+
+impl Default for Smoke {
+    fn default() -> Smoke {
+        Smoke {
+            on: false,
+            level: 1.0,
+            every: 60.0,
+        }
+    }
+}
+
+impl Smoke {
+    /// It gets worse, or better when somebody does something about it.
+    /// True: this was the last level.
+    pub fn pass(&mut self, dt: f32, better: bool) -> bool {
+        if !self.on {
+            return false;
+        }
+        let step = dt / self.every.max(0.01);
+        self.level += if better { -step } else { step };
+        if self.level <= 0.0 {
+            *self = Smoke {
+                every: self.every,
+                ..Default::default()
+            };
+        }
+        self.level >= 10.0
+    }
+}
 /// How far right of the middle of a street vehicles keep.
 pub const LANE: f32 = 130.0;
 const MAX_STEER: f32 = 0.6;
@@ -138,6 +176,9 @@ pub struct Vehicle {
     pub bucket: Option<Bucket>,
     /// Condition, up to `MAX_ENERGY`; below a tenth it does not drive.
     pub energy: f32,
+    /// Damage counts so many times less.
+    pub toughness: f32,
+    pub smoke: Option<Smoke>,
     /// Driving around this parked vehicle, for so many more seconds.
     pub passing: Option<(u32, f32)>,
     /// Seconds left in which parked vehicles are no obstacle.
@@ -280,6 +321,8 @@ impl Vehicle {
             crane,
             bucket,
             energy: MAX_ENERGY,
+            toughness: 1.0,
+            smoke: None,
             passing: None,
             squeeze: 0.0,
             actions: Default::default(),

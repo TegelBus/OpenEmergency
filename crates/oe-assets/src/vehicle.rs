@@ -177,7 +177,8 @@ impl Builder<'_> {
                 Some(m) if m.skinned => load_still(self.vfs, self.textures, model_path).ok(),
                 m => m,
             };
-            if let Some(model) = model {
+            if let Some(mut model) = model {
+                model.learn(&proto);
                 if !model.skinned {
                     if let Some(d) = door.filter(|_| kind == PartKind::Door) {
                         let b = model.bounds;

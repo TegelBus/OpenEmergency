@@ -99,6 +99,16 @@ pub struct Part {
     pub id: i32,
 }
 
+/// One of the animations a prototype lists (`animations/animation`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Way {
+    /// Lower case.
+    pub name: String,
+    /// `mode` 1: over and over.
+    pub looping: bool,
+    pub speed: f32,
+}
+
 /// How a door swings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Door {
@@ -294,6 +304,26 @@ impl Prototype {
     }
 
     /// Model file (`mod:Models/...v3o`), if the prototype has a visible model.
+    /// How its animations are played.
+    pub fn ways(&self) -> Vec<Way> {
+        let list = self.root.child("animations");
+        let all = list.into_iter().flat_map(|l| &l.children);
+        all.filter_map(|a| {
+            Some(Way {
+                name: a.attr_str("name")?.to_lowercase(),
+                looping: a.attr_i32("mode") == Some(1),
+                speed: a.attr_f32("speed").filter(|s| *s > 0.0).unwrap_or(1.0),
+            })
+        })
+        .collect()
+    }
+
+    /// What it does when nobody asks for anything else (`defanim`).
+    pub fn default_animation(&self) -> Option<String> {
+        let name = self.root.child("defanim")?.attr_str("name")?.to_lowercase();
+        (!name.is_empty() && name != "none").then_some(name)
+    }
+
     pub fn model_name(&self) -> Option<&str> {
         self.root
             .attr_str("ModelName")

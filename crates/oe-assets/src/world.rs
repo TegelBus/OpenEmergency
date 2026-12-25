@@ -373,6 +373,9 @@ impl Loader<'_> {
                     .model_name()
                     .map(str::to_string)
                     .and_then(|m| self.model(&m));
+                if let Some(m) = model.filter(|m| self.models[*m].ways.is_empty()) {
+                    Arc::make_mut(&mut self.models[m]).learn(&proto);
+                }
                 let set = |name| proto.int(name).map(|v| v != 0);
                 let even = set("PureAmbient") == Some(true);
                 let look = Look {

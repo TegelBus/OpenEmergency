@@ -322,6 +322,9 @@ pub struct MissionState {
     pub keep_at_end: BTreeSet<usize>,
     /// Who follows which path.
     pub followers: BTreeMap<u32, usize>,
+    /// Those told to wait on it.
+    #[serde(default)]
+    pub paused: BTreeSet<u32>,
     /// Paths to run away along.
     pub escape: BTreeMap<u32, usize>,
     pub fleeing: BTreeSet<u32>,

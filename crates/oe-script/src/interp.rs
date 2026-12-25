@@ -906,6 +906,8 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                     Value::Struct(_, map) => {
                         map.borrow().get(field).cloned().unwrap_or(Value::Null)
                     }
+                    // one past the end of an array: whatever is there in C++
+                    Value::Null => Value::Null,
                     other => self
                         .host
                         .get_member(&other, field)

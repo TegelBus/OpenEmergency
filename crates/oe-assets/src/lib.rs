@@ -73,12 +73,46 @@ pub struct ModelAsset {
     pub skinned: bool,
     /// Vertex animations: rotors, support legs, …
     pub animations: Vec<oe_formats::muscle::MuscleAnimation>,
+    /// The bones of a thing that moves with those (a radar, a dead cow).
+    pub body: Option<Arc<person::PersonAsset>>,
+    /// How its prototype has the animations played, and which one goes on
+    /// all the time.
+    pub ways: Vec<oe_formats::e4p::Way>,
+    pub always: Option<String>,
 }
 
 impl ModelAsset {
+    /// Take over what the prototype says about the animations.
+    pub fn learn(&mut self, proto: &oe_formats::e4p::Prototype) {
+        self.ways = proto.ways();
+        self.always = proto.default_animation().filter(|n| self.can(n));
+    }
+
+    pub fn can(&self, name: &str) -> bool {
+        self.animations.iter().any(|a| a.name == name)
+            || self.body.as_ref().is_some_and(|b| b.has_animation(name))
+    }
+
+    /// Does this animation go round, and how fast?
+    pub fn way(&self, name: &str) -> (bool, f32) {
+        let way = self.ways.iter().find(|w| w.name == name);
+        way.map_or((false, 1.0), |w| (w.looping, w.speed))
+    }
+
+    /// Seconds one round of an animation takes.
+    pub fn length(&self, name: &str) -> Option<f32> {
+        let own = self.animations.iter().find(|a| a.name == name);
+        let long = own.map(|a| a.duration() / 1000.0);
+        long.or_else(|| self.body.as_ref()?.length(name))
+            .map(|l| l / self.way(name).1)
+    }
+
     /// The vertices of every surface at `time` (ms) into animation `name`.
     pub fn posed(&self, name: &str, time: f32, looping: bool) -> Option<Vec<Vec<[f32; 8]>>> {
         use oe_formats::muscle::MuscleAnimation;
+        if let Some(b) = self.body.as_ref().filter(|b| b.has_animation(name)) {
+            return Some(b.skin(&b.pose(b.animation(name), time, looping)));
+        }
         let anim = self.animations.iter().find(|a| a.name == name)?;
         let (a, b, k) = anim.at(time, looping)?;
         let surface = |s: &SurfaceMesh| {
@@ -317,6 +351,9 @@ pub(crate) fn build_asset(
         missing_textures,
         skinned: model.header.contains_key("SKELETAL"),
         animations: oe_formats::muscle::animations(model),
+        body: None,
+        ways: Vec::new(),
+        always: None,
     }
 }
 

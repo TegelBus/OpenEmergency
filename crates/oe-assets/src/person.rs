@@ -162,6 +162,7 @@ pub fn load_still(
     }
     model.bounds = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
     model.skinned = false;
+    model.body = Some(Arc::new(body));
     Ok(model)
 }
 

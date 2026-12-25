@@ -675,7 +675,11 @@ impl Fires {
             }
         }
         for (id, e) in &mut self.smoking {
-            e.stopping = !self.smoke_wanted.contains_key(id);
+            let at = self.smoke_wanted.get(id);
+            e.stopping = at.is_none();
+            if let Some(at) = at {
+                e.position = *at;
+            }
             e.update(dt, &mut self.rng);
         }
         self.smoking.retain(|_, e| !e.finished());

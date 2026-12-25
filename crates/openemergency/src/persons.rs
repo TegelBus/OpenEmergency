@@ -48,7 +48,7 @@ pub struct Person {
     pub running: bool,
     pub task: Task,
     pub anim: &'static str,
-    anim_time: f32,
+    pub anim_time: f32,
     moving: bool,
     pub transform: Mat4,
     /// The house the person is in, and the height of its floor.
@@ -132,6 +132,7 @@ pub struct Person {
     pub jump: Option<crate::app::helpers::Jump>,
     /// Attacks others, and how.
     pub danger: Option<crate::app::foes::Danger>,
+    pub aim: crate::app::foes::Aim,
     /// Seconds until the next attack.
     pub reload: f32,
     pub script: ScriptState,
@@ -309,6 +310,7 @@ impl Person {
             facing: None,
             jump: None,
             danger: None,
+            aim: Default::default(),
             reload: 0.0,
             script: Default::default(),
             name: unit.to_string(),

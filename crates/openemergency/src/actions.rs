@@ -15,6 +15,8 @@ pub enum Action {
     LayBridge(usize),
     /// Go next to another object (`TARGET_PASSENGERDOOR` etc.).
     MoveToObject(u32),
+    /// Go where one can shoot at it (`TARGET_SHOOT`).
+    MoveToShoot(u32),
     /// Get into this vehicle.
     EnterCar(u32),
     /// Get out of the vehicle the person is in.
@@ -260,7 +262,7 @@ impl Action {
     /// What scripts call this action.
     pub fn name(&self) -> &'static str {
         match self {
-            Action::Move(_) | Action::MoveToObject(_) => "EActionMove",
+            Action::Move(_) | Action::MoveToObject(_) | Action::MoveToShoot(_) => "EActionMove",
             Action::EnterCar(_) => "EActionEnterCar",
             Action::LeaveCar => "EActionLeaveCar",
             Action::Wait(_) => "EActionWait",

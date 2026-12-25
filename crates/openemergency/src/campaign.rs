@@ -138,6 +138,8 @@ pub struct MissionRun {
     trigger_wait: f32,
     state_wait: f32,
     movers: BTreeMap<u32, Mover>,
+    /// What the script was told already.
+    pub(super) known: Option<super::news::Known>,
     /// Problems already reported.
     errors: BTreeSet<String>,
     /// Who the script knows to have arrived.
@@ -248,6 +250,7 @@ impl App {
             trigger_wait: 0.0,
             state_wait: 2.0,
             movers: BTreeMap::new(),
+            known: None,
             errors: BTreeSet::new(),
             outcome: None,
             briefing: self.screenshot.is_none(),
@@ -354,6 +357,8 @@ impl App {
         self.drop_things(dt);
         self.move_along(dt);
         self.arrivals();
+        self.tell_news(dt);
+        self.hold_paused();
         for e in std::mem::take(&mut self.state.events) {
             self.tell(e);
         }
@@ -455,6 +460,14 @@ impl App {
             let r = self.mission_call(Vec3::ZERO, "OnStartBurning", args);
             if r.is_some_and(|v| matches!(v, Value::Bool(false))) {
                 self.fires.calm(id as i64);
+            }
+        }
+        for id in std::mem::take(&mut self.doomed) {
+            let args = vec![self.handle(id)];
+            let r = self.mission_call(Vec3::ZERO, "OnExplode", args);
+            let vfs = self.vfs.clone().filter(|_| r.is_none_or(|v| v.truthy()));
+            if let Some(vfs) = vfs {
+                self.blow_up(&vfs, id as i64);
             }
         }
         for i in std::mem::take(&mut self.fires.ready) {
@@ -669,6 +682,9 @@ impl App {
             if !self.state.followers.contains_key(id) {
                 return false;
             }
+            if self.state.paused.contains(id) {
+                return true;
+            }
             let Some(at) = self.place_of(*id) else {
                 return false;
             };
@@ -716,6 +732,21 @@ impl App {
         done.dedup();
         for id in done {
             self.end_of_path(id);
+        }
+    }
+
+    /// Whoever moves along a path without legs or wheels.
+    pub(super) fn moved_things(&self) -> Vec<u32> {
+        let run = self.run.iter();
+        run.flat_map(|r| r.movers.keys().copied()).collect()
+    }
+
+    /// `SetPausePath`: they wait on their way.
+    fn hold_paused(&mut self) {
+        for id in &self.state.paused {
+            if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == *id) {
+                v.held_up = 0.5;
+            }
         }
     }
 
@@ -833,6 +864,7 @@ impl App {
         let me = self.persons.iter().find(|p| p.id == id);
         let mut p: Vec<Value> = match a {
             Action::MoveToObject(t)
+            | Action::MoveToShoot(t)
             | Action::EnterCar(t)
             | Action::TurnToObject(t)
             | Action::Lift(t)

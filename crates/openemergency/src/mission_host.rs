@@ -285,6 +285,10 @@ impl ScriptWorld<'_> {
                 }
             }
 
+            ("Game", "ExistsCarWithEnclosedPerson") => {
+                Value::Bool(self.persons.iter().any(|p| p.trapped_in.is_some()))
+            }
+            ("Camera", "EnableEntryPoint") => Value::Void,
             ("Game", "ActivateTrigger") => {
                 self.mission.quiet.remove(&text(args, 0).to_lowercase());
                 Value::Void
@@ -906,10 +910,20 @@ impl ScriptWorld<'_> {
             "SetSmoking" => {
                 let at = self.position_of(id)?;
                 self.fires.smoke(id, yes(args, 0).then_some(at));
+                if let Ent::Vehicle(i) = self.find(id) {
+                    let smoke = self.vehicles[i].smoke.get_or_insert_default();
+                    smoke.on = yes(args, 0);
+                }
                 Value::Void
             }
             "IsSmoking" => Value::Bool(self.fires.smokes(id)),
-            "SetSmokeLevelDuration" => Value::Void,
+            "SetSmokeLevelDuration" => {
+                if let Ent::Vehicle(i) = self.find(id) {
+                    let smoke = self.vehicles[i].smoke.get_or_insert_default();
+                    smoke.every = float(args, 0);
+                }
+                Value::Void
+            }
             "GetObjectsInRange" => {
                 let (r, mask) = (float(args, 0), args.get(1).map_or(!0, |v| v.as_int()));
                 let ids = self.near(id, r, |w, o| w.actor_type(o) & mask != 0);
@@ -950,6 +964,10 @@ impl ScriptWorld<'_> {
                     Ent::Vehicle(i) => w.vehicles[i].name.to_lowercase().starts_with(&p),
                     _ => false,
                 });
+                // which one it was
+                if let (Some(a), Some(v)) = (args.get_mut(2), hit.first()) {
+                    *a = Value::Int(*v);
+                }
                 Value::Bool(!hit.is_empty())
             }
             "GetSquadPersonsInside" | "GetNonSquadPersonsInside" => {
@@ -1127,17 +1145,30 @@ impl ScriptWorld<'_> {
                     if name != "SetAnimationTime" {
                         self.persons[i].busy_anim = on.then(|| crate::names::intern(&a));
                         self.persons[i].posed = self.persons[i].busy_anim;
+                        self.persons[i].anim_time = 0.0;
                     }
+                } else if name == "SetAnimationTime" {
+                    if let Some(p) = self.things.get_mut(id).and_then(|t| t.pose.as_mut()) {
+                        p.1 = float(args, 0);
+                    }
+                } else if name != "ChangeModel" {
+                    let a = text(args, 0);
+                    self.things.play(id, (name == "SetAnimation").then_some(&a));
                 }
                 Value::Void
             }
             // nothing in this engine to switch
             "SetNeverResort"
+            | "SetSightAngle"
+            | "SetAutoHealDistance"
+            | "AddRifleToGetawayCar"
+            | "AddExplosionForceField"
+            | "SetTraceAccuracy_Polygons"
+            | "SetEffect"
+            | "SetActive"
             | "SetCivilsFleeRange"
             | "SetAutoShoot"
             | "SetVehicleRole"
-            | "SetShootRange"
-            | "SetShootFrequency"
             | "SetShootAtPsychologist"
             | "SetPrimaryTarget"
             | "SetResistance"
@@ -1160,9 +1191,44 @@ impl ScriptWorld<'_> {
             | "Restart"
             | "PauseParticleEffectChild"
             | "EnableCommand" => Value::Void,
-            "IsResorting" | "IsPathPaused" | "WasStoppedByRoadblock" | "IsPolarBear" => {
-                Value::Bool(false)
+            "SetPausePath" => {
+                let me = id.max(0) as u32;
+                if yes(args, 0) {
+                    self.mission.paused.insert(me);
+                } else {
+                    self.mission.paused.remove(&me);
+                }
+                Value::Void
             }
+            "IsPathPaused" => Value::Bool(self.mission.paused.contains(&(id.max(0) as u32))),
+            "GetSmokeLevelDuration" => Value::Float(match self.find(id) {
+                Ent::Vehicle(i) => self.vehicles[i].smoke.unwrap_or_default().every as f64,
+                _ => 60.0,
+            }),
+            "GetOBBCollision" => Value::Bool(true),
+            "IsPhysicsObjectFloating" => {
+                let mut all = self.mission.bodies.iter();
+                Value::Bool(all.any(|b| i64::from(b.id) == id && b.resting))
+            }
+            // on the way there, not back
+            "IsForwardOnPath" => Value::Bool(true),
+            "IsCollidingWithTrigger" => {
+                let at = self.position_of(id)?;
+                let n = text(args, 0);
+                let mut all = self.world.map.triggers.iter();
+                Value::Bool(
+                    all.any(|t| t.name.eq_ignore_ascii_case(&n) && within(&t.points, t.height, at)),
+                )
+            }
+            "IsInSight" => {
+                let to = match args.first()? {
+                    Value::Int(i) => *i,
+                    v => v.handle_id(),
+                };
+                let far = self.position_of(id)?.distance(self.position_of(to)?);
+                Value::Bool(far < 3000.0)
+            }
+            "IsResorting" | "WasStoppedByRoadblock" | "IsPolarBear" => Value::Bool(false),
             "SetMessageGroup" => {
                 let group = text(args, 0);
                 if let Some(p) = self.persons.iter_mut().find(|p| p.id as i64 == id) {
@@ -1208,7 +1274,30 @@ impl ScriptWorld<'_> {
                 let f = p.rsplit('/').next().unwrap_or(&p);
                 Value::str(f.trim_end_matches(".e4p"))
             }
-            "GetAimTargetID" => Value::Int(-1),
+            "GetAimTargetID" => {
+                let Ent::Person(i) = self.find(id) else {
+                    return Some(Value::Int(-1));
+                };
+                let p = &self.persons[i];
+                let told = match p.actions.current {
+                    Some(Action::Shoot(t) | Action::MoveToShoot(t)) => Some(t),
+                    _ => None,
+                };
+                Value::Int(told.or(p.aim.target).map_or(-1, |t| t as i64))
+            }
+            // in paces of half a metre
+            "SetShootRange" => {
+                if let Ent::Person(i) = self.find(id) {
+                    self.persons[i].aim.range = Some(float(args, 0) * 50.0);
+                }
+                Value::Void
+            }
+            "SetShootFrequency" => {
+                if let Ent::Person(i) = self.find(id) {
+                    self.persons[i].aim.every = Some((float(args, 0) / 1000.0).max(0.2));
+                }
+                Value::Void
+            }
             "GetNumOpenHouses" => Value::Int(self.house_of(id).is_some() as i64),
             "IsPolice" | "IsAmbulance" | "IsThw" | "IsFirefighter" | "IsFireFighterABC"
             | "IsEngineer" | "IsDoctor" | "IsParamedicTeam" => {
@@ -1339,7 +1428,15 @@ impl ScriptWorld<'_> {
             let Some(p) = self.position_of(o).filter(|_| o != id) else {
                 continue;
             };
-            let d = p.truncate().distance(me.truncate());
+            let mut d = p.truncate().distance(me.truncate());
+            if let Ent::Vehicle(i) = self.find(o) {
+                // up to its side, not its middle
+                let v = &self.vehicles[i];
+                let at = v.transform.inverse().transform_point3(me).truncate();
+                let half = v.asset.size.truncate() * 0.5;
+                let side = at.clamp(-half, half);
+                d = side.distance(at);
+            }
             if d <= r && fits(self, o) {
                 found.push((d, o));
             }
@@ -1349,7 +1446,7 @@ impl ScriptWorld<'_> {
     }
 
     /// A path by its name or as an object.
-    fn path_arg(&self, v: &Value) -> Option<usize> {
+    pub(super) fn path_arg(&self, v: &Value) -> Option<usize> {
         let paths = &self.world.map.paths;
         match v {
             Value::Str(n) if !n.is_empty() => {
@@ -1381,6 +1478,7 @@ impl ScriptWorld<'_> {
                 let p = text(args, 0).to_lowercase();
                 Value::Bool(path.name.to_lowercase().starts_with(&p))
             }
+            "GetPointID" => Value::Int(int(args, 0).max(0)),
             "GetNumPoints" => Value::Int(path.points.len() as i64),
             "GetPoint" => point(int(args, 0).max(0) as usize),
             "GetStartPosition" | "GetPosition" => point(0),

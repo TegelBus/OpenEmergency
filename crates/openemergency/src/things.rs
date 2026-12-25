@@ -49,6 +49,8 @@ pub struct Thing {
     pub blown: f32,
     /// The way a gate moves, and since how many seconds.
     pub pose: Option<(&'static str, f32)>,
+    /// A script set it in motion: the clock of `pose` runs by itself.
+    playing: bool,
     models: Vec<(Arc<ModelAsset>, Mat4)>,
     instances: Range<usize>,
     /// What it blocks, where it stands now.
@@ -217,6 +219,7 @@ impl Things {
                 changed: false,
                 blown: 1.0,
                 pose: None,
+                playing: false,
                 models,
                 instances: s.instances.clone(),
                 blocks: s.blocks.clone(),
@@ -248,6 +251,7 @@ impl Things {
             changed: false,
             blown: 1.0,
             pose: None,
+            playing: false,
             models: asset
                 .parts
                 .iter()
@@ -391,12 +395,12 @@ impl Things {
             return;
         };
         let t = &mut self.list[i];
-        if t.moved || t.hidden || t.pose.is_none() && pose.is_none() {
+        if t.hidden || t.pose.is_none() && pose.is_none() {
             return;
         }
         let was = t.pose.is_some();
         t.pose = pose;
-        if was != pose.is_some() {
+        if was != pose.is_some() && !t.moved {
             // drawn on its own while it moves
             let all = Arc::make_mut(&mut self.hidden);
             for n in t.instances.clone() {
@@ -404,6 +408,42 @@ impl Things {
                     true => all.insert(n),
                     false => all.remove(&n),
                 };
+            }
+        }
+    }
+
+    /// `SetAnimation` of a script; `None` and unknown ones stop it. A gate
+    /// that opens is out of the way.
+    pub fn play(&mut self, id: i64, name: Option<&str>) {
+        let Some(i) = self.index(id) else {
+            return;
+        };
+        let name = name.map(str::to_lowercase);
+        let name = name.filter(|n| self.list[i].models.iter().any(|(m, _)| m.can(n)));
+        let t = &mut self.list[i];
+        let open = |n: &str| ["open", "opened"].contains(&n);
+        let was = t.pose.is_some_and(|p| open(p.0));
+        let now = name.as_deref().is_some_and(open);
+        if was != now && !t.blocks.is_empty() {
+            self.changes.push((t.blocks.clone(), !now));
+        }
+        t.playing = name.is_some();
+        self.set_pose(id, name.map(|n| (crate::names::intern(&n), 0.0)));
+    }
+
+    /// The animation a script had it play, and whether that is over.
+    pub fn plays(&self, id: i64) -> Option<(&'static str, bool)> {
+        let t = self.get(id)?;
+        let (name, time) = t.pose?;
+        let model = t.models.iter().map(|m| &m.0).find(|m| m.can(name))?;
+        let over = !model.way(name).0 && time >= model.length(name)?;
+        Some((name, over))
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        for t in self.list.iter_mut().filter(|t| t.playing) {
+            if let Some(p) = &mut t.pose {
+                p.1 += dt;
             }
         }
     }
@@ -434,11 +474,18 @@ impl Things {
 
     pub fn draw(&self, scene: &mut FrameScene) {
         scene.hidden = self.hidden.clone();
-        for t in self.list.iter().filter(|t| t.pose.is_some() && !t.moved) {
-            let Some((name, time)) = t.pose else { continue };
+        for t in &self.list {
+            if t.gone || t.hidden || !t.moved && t.pose.is_none() {
+                continue;
+            }
+            let air = Mat4::from_scale(Vec3::new(1.0, 1.0, t.blown));
             for (model, local) in &t.models {
-                let transform = t.transform * *local;
-                match model.posed(name, time * 1000.0, false) {
+                let transform = t.transform * air * *local;
+                let posed = t.pose.and_then(|(name, time)| {
+                    let (again, speed) = model.way(name);
+                    model.posed(name, time * speed * 1000.0, again)
+                });
+                match posed {
                     Some(surfaces) => scene.skinned.push(SkinnedModel {
                         model: model.clone(),
                         surfaces,
@@ -451,21 +498,12 @@ impl Things {
                 }
             }
         }
-        for t in self.list.iter().filter(|t| t.moved && !t.gone && !t.hidden) {
-            let air = Mat4::from_scale(Vec3::new(1.0, 1.0, t.blown));
-            for (model, local) in &t.models {
-                scene.dynamic.push(DynamicModel {
-                    model: model.clone(),
-                    transform: t.transform * air * *local,
-                });
-            }
-        }
     }
 
     pub fn save(&self) -> Vec<SavedThing> {
         self.list
             .iter()
-            .filter(|t| t.moved || t.changed)
+            .filter(|t| t.moved || t.changed || t.playing)
             .map(|t| SavedThing {
                 id: t.id,
                 prototype: (t.id < OBJECT_ID_BASE).then(|| t.prototype.clone()),
@@ -477,6 +515,7 @@ impl Things {
                 moved: t.moved,
                 hidden: t.hidden,
                 blown: Some(t.blown),
+                playing: t.pose.filter(|_| t.playing).map(|p| (p.0.into(), p.1)),
             })
             .collect()
     }
@@ -491,6 +530,12 @@ impl Things {
             t.flags = s.flags;
             t.blown = s.blown.unwrap_or(t.blown);
             self.show(id, !s.hidden);
+            if let Some((name, time)) = &s.playing {
+                self.play(id, Some(name));
+                if let Some(p) = self.get_mut(id).and_then(|t| t.pose.as_mut()) {
+                    p.1 = *time;
+                }
+            }
             if !s.moved {
                 continue;
             }
@@ -525,6 +570,8 @@ pub struct SavedThing {
     hidden: bool,
     #[serde(default)]
     blown: Option<f32>,
+    #[serde(default)]
+    playing: Option<(String, f32)>,
 }
 
 fn yes() -> bool {
@@ -556,6 +603,7 @@ mod tests {
             changed: false,
             blown: 1.0,
             pose: None,
+            playing: false,
             models: Vec::new(),
             instances: 4..6,
             blocks: vec![Footprint {

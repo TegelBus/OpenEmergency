@@ -1288,7 +1288,15 @@ impl ScriptWorld<'_> {
 
     /// `PushActionMove(mode, target-or-position, …)`
     fn push_move(&mut self, id: i64, args: &[Value]) -> Value {
+        let shoot = self.consts.get("TARGET_SHOOT");
+        let to_shoot = shoot.is_some() && args.get(2).map(|v| v.as_int()) == shoot;
+        let known = |w: &Self, t: i64| !matches!(w.find(t), Ent::Object | Ent::None);
         let action = match args.get(1) {
+            Some(v) if to_shoot && known(self, number(v)) => {
+                Some(Action::MoveToShoot(number(v) as u32))
+            }
+            // somebody by number, not a landing stage
+            Some(Value::Int(t)) if known(self, *t) => Some(Action::MoveToObject(*t as u32)),
             Some(v @ Value::Vec3(_)) => vec2(v).map(Action::Move),
             Some(Value::Handle { id: t, .. }) if *t == FLOOR_ID => {
                 Some(Action::Move(self.command_pos.truncate()))
@@ -1312,6 +1320,14 @@ impl ScriptWorld<'_> {
             Some(a) => self.push(id, args, a),
             None => Value::Void,
         }
+    }
+}
+
+/// Which object is meant: scripts give it itself, or its `GetID()`.
+fn number(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        v => v.handle_id(),
     }
 }
 
@@ -1618,7 +1634,7 @@ impl Host for ScriptWorld<'_> {
             ("Game", "GetActor") => Value::handle("Actor", args.first().map_or(-1, |v| v.as_int())),
             ("Game", "ExecuteCommand") => {
                 let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let caller = args.get(1).map_or(-1, |v| v.handle_id());
+                let caller = args.get(1).map_or(-1, number);
                 let target = args.get(2).map_or(caller, |v| v.handle_id());
                 let child = args.get(3).map_or(0, |v| v.as_int());
                 self.requests.execute.push((cmd, caller, target, child));
@@ -2012,7 +2028,7 @@ impl Host for ScriptWorld<'_> {
                 });
             }
             "PushActionScoutHouse" => {
-                let h = args.get(1).map_or(-1, |v| v.handle_id());
+                let h = args.get(1).map_or(-1, number);
                 return Ok(match self.house_of(h) {
                     Some(h) => self.push(id, args, Action::ScoutHouse(h)),
                     None => Value::Void,
@@ -2020,7 +2036,7 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionLetDownEngineer" => return Ok(self.push(id, args, Action::LetDownEngineer)),
             "PushActionLiftWithRope" | "PushActionEvacuatePerson" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::LiftWithRope(t)));
             }
             "HasJumppadTarget"
@@ -2061,7 +2077,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(Value::Bool(is));
             }
             "PushActionPull" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::Pull(t)));
             }
             "PushActionStopPulling" => return Ok(self.push(id, args, Action::StopPulling)),
@@ -2070,7 +2086,7 @@ impl Host for ScriptWorld<'_> {
             "PushActionMoveWithDog" => return Ok(self.push_move(id, args)),
             "PushActionScoutArea" => return Ok(self.push(id, args, Action::ScoutArea)),
             "PushActionUse" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 return Ok(self.push(id, args, Action::Use(t)));
             }
             "GetHydrant" => {
@@ -2231,9 +2247,8 @@ impl Host for ScriptWorld<'_> {
             }
             "SetShootPower" => {
                 if let Ent::Person(i) = ent {
-                    if let Some(d) = &mut self.persons[i].danger {
-                        d.power = args.first().map_or(100.0, |v| v.as_float()).max(1.0) as f32;
-                    }
+                    let power = args.first().map_or(100.0, |v| v.as_float()).max(1.0) as f32;
+                    self.persons[i].aim.power = Some(power);
                 }
                 return Ok(Value::Void);
             }
@@ -2267,7 +2282,28 @@ impl Host for ScriptWorld<'_> {
             "PushActionDrop" if matches!(ent, Ent::Vehicle(_)) => {
                 return Ok(self.push(id, args, Action::Drop))
             }
-            "IsAnimationFinished" => return Ok(Value::Bool(true)),
+            "IsAnimationFinished" => {
+                let over = match ent {
+                    Ent::Person(i) => {
+                        let p = &self.persons[i];
+                        let long = p.busy_anim.and_then(|a| p.asset.length(a));
+                        long.is_none_or(|l| p.anim_time >= l * 1000.0)
+                    }
+                    _ => self.things.plays(id).is_none_or(|p| p.1),
+                };
+                return Ok(Value::Bool(over));
+            }
+            "IsCurrentAnimation" => {
+                let asked = match args.first() {
+                    Some(Value::Str(s)) => s.to_lowercase(),
+                    _ => String::new(),
+                };
+                let now = match ent {
+                    Ent::Person(i) => self.persons[i].busy_anim.unwrap_or("idle"),
+                    _ => self.things.plays(id).map_or("none", |p| p.0),
+                };
+                return Ok(Value::Bool(now == asked));
+            }
             "GetPhysicsLinearVelocity" | "GetPhysicsAngularVelocity" => {
                 return Ok(vec3_value(Vec3::ZERO))
             }
@@ -2309,7 +2345,7 @@ impl Host for ScriptWorld<'_> {
             | "PushActionLoadUp"
             | "PushActionPlanate"
             | "PushActionLiftWithCrane" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 let a = match name {
                     "PushActionShoot" => Action::Shoot(t),
                     "PushActionHeliFollow" => Action::HeliFollow(t),
@@ -2333,7 +2369,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, a));
             }
             "PushActionCool" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 return Ok(self.push(id, args, Action::Cool(t)));
             }
             "PushActionThrow" => {
@@ -2344,7 +2380,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::Throw(at)));
             }
             "PushActionNegotiate" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::Negotiate(t)));
             }
             "PushActionWaterOn" => return Ok(self.push(id, args, Action::WaterCannon(true))),
@@ -2370,17 +2406,17 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::BasketDown(at)));
             }
             "PushActionEnterBasket" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::EnterBasket(t)));
             }
             "PushActionTurnBase" if matches!(ent, Ent::Person(i) if self.persons[i].basket.is_some()) =>
             {
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 return Ok(self.push(id, args, Action::TurnBase(t)));
             }
             "PushActionCannonExtinguish" if matches!(ent, Ent::Person(i) if self.persons[i].basket.is_some()) =>
             {
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 let e = args.get(2).map_or(25.0, |v| v.as_float()) as f32;
                 return Ok(self.push(id, args, Action::CannonExtinguish(t, e)));
             }
@@ -2390,7 +2426,7 @@ impl Host for ScriptWorld<'_> {
                     let site = (*site).max(0) as usize;
                     return Ok(self.push(id, args, Action::LayBridge(site)));
                 }
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 let a = self
                     .house_of(t)
                     .map_or(Action::Install(true), Action::InstallAt);
@@ -2411,18 +2447,34 @@ impl Host for ScriptWorld<'_> {
                     .get(1)
                     .and_then(vec2)
                     .unwrap_or(self.command_pos.truncate());
+                // along a path, from one of its points to another
+                if let Some(n) = args.get(1).and_then(|p| self.path_arg(p)) {
+                    let points = self.world.map.paths[n].points.clone();
+                    let k = |i: usize, or: usize| {
+                        let k = args.get(i).map_or(or as i64, |v| v.as_int());
+                        (k.max(0) as usize).min(points.len().saturating_sub(1))
+                    };
+                    let (from, to) = (k(2, 0), k(3, points.len()));
+                    let mut args = args.to_vec();
+                    for p in points.iter().take(to + 1).skip(from) {
+                        let to = glam::Vec2::new(p[0], p[1]);
+                        self.push(id, &args, Action::FlyTo(to, false));
+                        args[0] = Value::Int(self.consts.get("ACTION_APPEND").unwrap_or(1));
+                    }
+                    return Ok(Value::Void);
+                }
                 let land = args.get(2).is_some_and(|v| v.truthy());
                 return Ok(self.push(id, args, Action::FlyTo(to, land)));
             }
             "GetEquipment" => return Ok(Value::Int(self.equipment_of(id))),
             "PushActionGetEquipment" => {
-                let from = args.get(1).map_or(-1, |v| v.handle_id());
+                let from = args.get(1).map_or(-1, number);
                 let equip = args.get(2).map_or(0, |v| v.as_int());
                 return Ok(self.push(id, args, Action::GetEquipment(from.max(0) as u32, equip)));
             }
             "PushActionRemoveEquipment" => return Ok(self.push(id, args, Action::RemoveEquipment)),
             "PushActionExtinguish" | "PushActionCannonExtinguish" => {
-                let target = args.get(1).map_or(-1, |v| v.handle_id());
+                let target = args.get(1).map_or(-1, number);
                 let energy = args.get(2).map_or(10.0, |v| v.as_float()) as f32;
                 return Ok(self.push(id, args, Action::Extinguish(target, energy)));
             }
@@ -2497,7 +2549,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, a));
             }
             "PushActionEnterCar" => {
-                let car = args.get(1).map_or(-1, |v| v.handle_id());
+                let car = args.get(1).map_or(-1, number);
                 return Ok(self.push(id, args, Action::EnterCar(car.max(0) as u32)));
             }
             "PushActionLeaveCar" => return Ok(self.push(id, args, Action::LeaveCar)),
@@ -2514,7 +2566,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::ExecuteCommand(cmd, target, child)));
             }
             "PushActionHeal" | "PushActionLift" | "PushActionPutInCar" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 let a = match name {
                     "PushActionHeal" => Action::Heal(t),
                     "PushActionLift" => Action::Lift(t),
@@ -2523,16 +2575,16 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, a));
             }
             "PushActionArrest" | "PushActionFistFight" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::Arrest(t)));
             }
             "PushActionPutInBase" => return Ok(self.push(id, args, Action::PutInBase)),
             "PushActionCheckVictim" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::CheckVictim(t)));
             }
             "PushActionEvacuate" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 let t = if self.position_of(t).is_some() { t } else { -1 };
                 return Ok(self.push(id, args, Action::Evacuate(t)));
             }
@@ -2585,7 +2637,7 @@ impl Host for ScriptWorld<'_> {
                     let at = glam::Vec2::new(p[0] as f32, p[1] as f32);
                     return Ok(self.push(id, args, Action::PlaceBarrier(at)));
                 }
-                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = args.get(1).map_or(-1, number);
                 if t == id && self.consts.get("EQUIP_ROADBLOCK") == Some(self.equipment_of(id)) {
                     let at = self.position_of(id).unwrap_or_default().truncate();
                     return Ok(self.push(id, args, Action::PlaceBarrier(at)));
@@ -2597,11 +2649,11 @@ impl Host for ScriptWorld<'_> {
             "PushActionMoveWithHose" => return Ok(self.push_move(id, args)),
             "PushActionCheckFreeConnector" => return Ok(self.push(id, args, Action::Wait(0.0))),
             "PushActionAskPerson" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 return Ok(self.push(id, args, Action::Ask(t)));
             }
             "PushActionRepair" | "PushActionPickUp" => {
-                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
                 let a = if name == "PushActionRepair" {
                     Action::Repair(t)
                 } else {
@@ -3024,13 +3076,84 @@ impl ScriptWorld<'_> {
                     .is_some_and(|p| p.truncate().distance(from.truncate()) < CANNON_RANGE);
                 Value::Bool(ok)
             }
-            "GetEnergy" => Value::Float(self.vehicles[i].energy as f64),
-            "GetMaxEnergy" => Value::Float(crate::units::MAX_ENERGY as f64),
+            // an ordinary vehicle has a thousand
+            "GetEnergy" | "GetMaxEnergy" => {
+                let v = &self.vehicles[i];
+                let part = match name {
+                    "GetEnergy" => v.energy / crate::units::MAX_ENERGY,
+                    _ => 1.0,
+                };
+                Value::Float((part * v.toughness * 1000.0) as f64)
+            }
+            "Damage" => {
+                let by = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                let v = &mut self.vehicles[i];
+                let by = by * crate::units::MAX_ENERGY / 1000.0 / v.toughness;
+                v.energy = (v.energy - by).max(0.0);
+                if v.energy <= 0.0 {
+                    v.stop();
+                    v.wreck = true;
+                }
+                Value::Void
+            }
+            "Destroy" => {
+                let v = &mut self.vehicles[i];
+                v.stop();
+                v.energy = 0.0;
+                v.wreck = true;
+                Value::Void
+            }
+            // where it goes, corner by corner
+            "GetDestination" => {
+                let v = &self.vehicles[i];
+                let to = v.path.get(v.next).copied().unwrap_or(v.position);
+                let z = self.world.map.height_at(to.x, to.y);
+                for (a, k) in args.iter_mut().zip([to.x, to.y, z]) {
+                    *a = Value::Float(k as f64);
+                }
+                Value::Void
+            }
+            "CheckCollision" => {
+                let to = args.first().and_then(vec2).unwrap_or_default();
+                let me = &self.vehicles[i];
+                let far = me.half_length() * 2.0;
+                let mut others = self.vehicles.iter().filter(|v| v.id != vid && !v.hidden);
+                Value::Bool(others.any(|v| v.position.distance(to) < far))
+            }
+            "GetFollowTarget" => {
+                let t = self.vehicles[i].follow.map_or(-1, i64::from);
+                Value::handle("GameObject", t)
+            }
+            "RemoveEnclosedPerson" => {
+                for p in self.persons.iter_mut() {
+                    if p.trapped_in == Some(vid) {
+                        p.trapped_in = None;
+                        p.hidden = true;
+                    }
+                }
+                Value::Void
+            }
+            "SetEnclosedPerson" => {
+                let who = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let at = self.vehicles[i].position;
+                let mut all = self.persons.iter_mut();
+                if let Some(p) = all.find(|p| p.name.eq_ignore_ascii_case(&who)) {
+                    p.trapped_in = Some(vid);
+                    p.position = at;
+                }
+                Value::Void
+            }
+            // how much more than an ordinary one it can take
+            "SetMaxEnergy" => {
+                let most = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                self.vehicles[i].toughness = (most / 1000.0).max(0.1);
+                Value::Void
+            }
             "SetEnergy" => {
-                self.vehicles[i].energy = args
-                    .first()
-                    .map_or(0.0, |v| v.as_float() as f32)
-                    .clamp(0.0, crate::units::MAX_ENERGY);
+                let left = args.first().map_or(0.0, |v| v.as_float()) as f32;
+                let v = &mut self.vehicles[i];
+                let most = crate::units::MAX_ENERGY;
+                v.energy = (left * most / 1000.0 / v.toughness).clamp(0.0, most);
                 Value::Void
             }
             "AddPassenger" | "AddSquad" => {
@@ -3143,6 +3266,26 @@ impl ScriptWorld<'_> {
             }
             "GetInstallTargetID" => Value::Int(-1),
             "IsEquipped" => Value::Bool(self.persons[i].equipment != 0),
+            "RemoveEquipment" => {
+                self.persons[i].equipment = 0;
+                Value::Void
+            }
+            "IsCarryingContaminatedPerson" | "IsLinkedWithContaminatedPerson" => {
+                let me = self.persons[i].id;
+                let mine = |p: &&Person| match name {
+                    "IsCarryingContaminatedPerson" => p.carried_by == Some(me),
+                    _ => p.arrested_by == Some(me) && p.in_vehicle.is_none(),
+                };
+                let mut all = self.persons.iter().filter(mine);
+                Value::Bool(all.any(|p| p.health.contaminated))
+            }
+            // carried no more, and by whom that was
+            "Carried" => {
+                if !args.first().is_some_and(|v| v.truthy()) {
+                    self.persons[i].carried_by = None;
+                }
+                Value::Void
+            }
             "SetEquipment" => {
                 self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());
                 Value::Void

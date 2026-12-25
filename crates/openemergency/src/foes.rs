@@ -26,6 +26,16 @@ pub struct Danger {
     pub power: f32,
 }
 
+/// How a script has somebody shoot, and at whom they do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Aim {
+    pub power: Option<f32>,
+    pub range: Option<f32>,
+    /// Seconds from one shot to the next.
+    pub every: Option<f32>,
+    pub target: Option<u32>,
+}
+
 impl Weapon {
     fn range(self) -> f32 {
         match self {
@@ -137,7 +147,16 @@ impl App {
         for i in 0..self.persons.len() {
             let p = &mut self.persons[i];
             p.reload = (p.reload - dt).max(0.0);
-            let Some(danger) = p.danger else { continue };
+            let Some(mut danger) = p.danger else {
+                continue;
+            };
+            // what they were told to shoot at goes first
+            if matches!(p.actions.current, Some(Action::Shoot(_))) {
+                continue;
+            }
+            if let Some(power) = p.aim.power {
+                danger.power = power;
+            }
             let free = p.on_foot()
                 && !p.is_down()
                 && !p.hidden
@@ -155,7 +174,10 @@ impl App {
                 continue;
             }
             let (id, me, role, house) = (p.id, p.position, p.role, p.house.map(|h| h.0));
-            let range = danger.weapon.range();
+            let range = match danger.weapon {
+                Weapon::Gun => self.persons[i].aim.range.unwrap_or(danger.weapon.range()),
+                w => w.range(),
+            };
             let sight = range.max(danger.reach);
             let prey = self
                 .persons
@@ -170,8 +192,10 @@ impl App {
             let Some((target, at, far)) = prey else {
                 // look around again in a moment
                 self.persons[i].reload = 0.3;
+                self.persons[i].aim.target = None;
                 continue;
             };
+            self.persons[i].aim.target = Some(target);
             if far > range {
                 let p = &mut self.persons[i];
                 p.reload = 0.4;
@@ -195,9 +219,16 @@ impl App {
         }
         p.heading = to.y.atan2(to.x);
         p.busy_anim = Some(danger.weapon.animation());
-        p.reload = danger.weapon.pause() * (0.8 + 0.4 * (n % 100) as f32 / 100.0);
+        let every = p.aim.every.filter(|_| danger.weapon == Weapon::Gun);
+        let every = every.unwrap_or(danger.weapon.pause());
+        p.reload = every * (0.8 + 0.4 * (n % 100) as f32 / 100.0);
         let from = p.center();
-        self.sound_at(danger.weapon.sound(n), from);
+        if self.holds(i, "EQUIP_DUMMYRIFLE") {
+            self.persons[i].busy_anim = None;
+            self.dummy_shoots(i, target);
+        } else {
+            self.sound_at(danger.weapon.sound(n), from);
+        }
         // not every shot hits
         let misses = !matches!(danger.weapon, Weapon::Fists | Weapon::Teeth) && n % 5 < 2;
         if danger.weapon == Weapon::Molotov {
@@ -215,6 +246,18 @@ impl App {
             }
         }
         self.has_hit(me, target);
+    }
+
+    pub(super) fn holds(&self, i: usize, what: &str) -> bool {
+        let what = self.consts.as_ref().and_then(|c| c.known(what));
+        what == Some(self.persons[i].equipment)
+    }
+
+    /// A machine gun stands in front of them, and does the shooting.
+    pub(super) fn dummy_shoots(&mut self, i: usize, target: u32) {
+        let (id, from) = (self.persons[i].id, self.persons[i].center());
+        let args = vec![self.handle(id), self.handle(target)];
+        self.mission_call(from, "OnDummyRifleShoot", args);
     }
 
     /// `OnHit`: somebody or something was hit by a shot, a stone or a fist.

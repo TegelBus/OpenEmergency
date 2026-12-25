@@ -115,6 +115,10 @@ struct SavedVehicle {
     route: Option<usize>,
     wreck: bool,
     energy: f32,
+    #[serde(default)]
+    toughness: Option<f32>,
+    #[serde(default)]
+    smoke: Option<units::Smoke>,
     flies: bool,
     altitude: f32,
     flight: Option<([f32; 2], bool)>,
@@ -178,6 +182,8 @@ struct MorePerson {
     facing: Option<f32>,
     jump: Option<super::helpers::Jump>,
     danger: Option<super::foes::Danger>,
+    #[serde(default)]
+    aim: super::foes::Aim,
     #[serde(default)]
     talk: Option<String>,
 }
@@ -348,6 +354,8 @@ impl App {
             route: v.route,
             wreck: v.wreck,
             energy: v.energy,
+            toughness: Some(v.toughness),
+            smoke: v.smoke,
             flies: v.flies,
             altitude: v.altitude,
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
@@ -447,6 +455,7 @@ impl App {
                 facing: p.facing,
                 jump: p.jump,
                 danger: p.danger,
+                aim: p.aim,
                 talk: p.talk.clone(),
             }),
         });
@@ -657,6 +666,8 @@ impl App {
             v.route = s.route;
             v.wreck = s.wreck;
             v.energy = s.energy;
+            v.toughness = s.toughness.unwrap_or(1.0);
+            v.smoke = s.smoke;
             v.flies = s.flies;
             v.altitude = s.altitude;
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
@@ -771,6 +782,7 @@ impl App {
                 p.facing = m.facing;
                 p.jump = m.jump;
                 p.danger = m.danger;
+                p.aim = m.aim;
                 p.talk = m.talk;
             }
             if let Some(v) = s.boarding {

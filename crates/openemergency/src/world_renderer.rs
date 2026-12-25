@@ -232,6 +232,8 @@ pub struct WorldRenderer {
     terrain_textures: Vec<glow::Texture>,
     models: Vec<Vec<GpuSurface>>,
     looks: HashMap<usize, oe_assets::Look>,
+    /// Models that are never still.
+    movers: Vec<(usize, Arc<ModelAsset>)>,
     water: Option<Mesh>,
     /// per model: (transform, bounding sphere) of each instance
     instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show, usize)>>,
@@ -913,6 +915,7 @@ impl WorldRenderer {
             terrain_textures: Vec::new(),
             models: Vec::new(),
             looks: HashMap::new(),
+            movers: Vec::new(),
             water: None,
             instances: Vec::new(),
             textures: HashMap::new(),
@@ -1006,9 +1009,13 @@ impl WorldRenderer {
         }
         self.terrain_textures = tile_textures.into_values().collect();
 
-        for asset in &world.models {
+        self.movers.clear();
+        for (n, asset) in world.models.iter().enumerate() {
             let surfaces = self.upload_model(gl, asset);
             self.models.push(surfaces);
+            if asset.always.is_some() {
+                self.movers.push((n, asset.clone()));
+            }
         }
         for d in &world.decals {
             let key = Arc::as_ptr(&d.texture) as usize;
@@ -1100,6 +1107,31 @@ impl WorldRenderer {
             if !self.dynamic.contains_key(&key) {
                 let surfaces = self.upload_model(gl, model);
                 self.dynamic.insert(key, (model.clone(), surfaces));
+            }
+        }
+    }
+
+    /// Flags and trees in the wind, fans, radars, neon signs: those of one
+    /// kind move together, so each kind is posed once.
+    unsafe fn stir(&self, gl: &glow::Context, planes: &[Vec4; 6], scene: &FrameScene) {
+        for (n, asset) in &self.movers {
+            let Some(name) = asset.always.as_deref() else {
+                continue;
+            };
+            let seen = |i: &(Mat4, Vec4, Show, usize)| {
+                !scene.hidden.contains(&i.3) && sphere_visible(planes, i.1)
+            };
+            if !self.instances[*n].iter().any(seen) {
+                continue;
+            }
+            let speed = asset.way(name).1;
+            // these always go round, whatever the list says
+            let Some(posed) = asset.posed(name, scene.sky.time * speed * 1000.0, true) else {
+                continue;
+            };
+            for (s, vertices) in self.models[*n].iter().zip(&posed) {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(s.mesh.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(vertices), glow::DYNAMIC_DRAW);
             }
         }
     }
@@ -1411,6 +1443,9 @@ impl WorldRenderer {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.depth_mask(true);
+
+            let view = frustum_planes(&camera.view_proj(aspect));
+            self.stir(gl, &view, scene);
 
             // ---- shadow map ------------------------------------------------
             let (light_vp, _) = Self::light_view_proj(camera, scene.sky.sun_dir);
