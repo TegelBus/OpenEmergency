@@ -18,6 +18,15 @@ const TOOLS: &[(&str, &str)] = &[
     ("EQUIP_REDIRECTSIGN", "scoop"),
     ("EQUIP_ROADBLOCK", "roadblock"),
     ("EQUIP_JUMPPAD", "jumppad01"),
+    ("EQUIP_STARTERFLAG", "starterflag"),
+    ("EQUIP_THW_CASE", "thwbag"),
+    ("EQUIP_MEGAPHONE", "megaphone"),
+    ("EQUIP_JACKHAMMER", "jackhammer"),
+    ("EQUIP_BOTTLE", "bottle"),
+    ("EQUIP_LAPTOP", "scoutlaptop01"),
+    ("EQUIP_DEALERCASE", "dealerbag"),
+    ("EQUIP_TVCAMERA", "tvcamera"),
+    ("EQUIP_DUMMYRIFLE", "dummyrifle"),
 ];
 
 /// Where the ladder has to go for the basket to hang in front of the
@@ -216,15 +225,21 @@ impl App {
     /// Give everybody the model of what they carry.
     pub(super) fn hold_equipment(&mut self) {
         for i in 0..self.persons.len() {
-            let e = self.persons[i].equipment;
+            // the end of the hose, not the roll
+            let sprays = self.persons[i].busy_anim == Some("usehose");
+            let e = match self.persons[i].equipment {
+                e if sprays => -e,
+                e => e,
+            };
             if self.persons[i].in_hand.0 == e {
                 continue;
             }
+            let nozzle = sprays.then_some("firehose02");
             let file = TOOLS.iter().find_map(|(name, file)| {
                 let known = self.consts.as_mut()?.get(name)?;
                 (known == e && e != 0).then_some(*file)
             });
-            let model = file.and_then(|f| self.tool_model(f));
+            let model = nozzle.or(file).and_then(|f| self.tool_model(f));
             self.persons[i].in_hand = (e, model);
         }
     }

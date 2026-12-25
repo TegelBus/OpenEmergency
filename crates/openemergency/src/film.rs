@@ -224,7 +224,12 @@ impl App {
         );
         let gap = if film.is_some() { 6.0 } else { 0.0 };
         let size = Vec2::new(wide, picture.y + gap + text.size().y) + Vec2::splat(16.0);
-        let corner = rect.right_top() + Vec2::new(-12.0 - size.x, 34.0);
+        // the tasks of a round are in that corner too
+        let beside = match self.round.is_some() && !self.round_waits() {
+            true => 300.0,
+            false => 0.0,
+        };
+        let corner = rect.right_top() + Vec2::new(-12.0 - beside - size.x, 34.0);
         let panel = Rect::from_min_size(corner, size);
         painter.rect_filled(panel, 8.0, PANEL);
         let inner = panel.shrink(8.0);

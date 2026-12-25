@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// What those do who are attacked with bare hands.
+const HIT_BACK: &str = "fistfight02";
+
 /// How somebody attacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Weapon {
@@ -144,9 +147,20 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
+        let fights = |p: &Person| match p.actions.current {
+            Some(Action::Fight(t, _)) => Some(t),
+            _ => None,
+        };
+        let fought: Vec<u32> = self.persons.iter().filter_map(fights).collect();
         for i in 0..self.persons.len() {
             let p = &mut self.persons[i];
             p.reload = (p.reload - dt).max(0.0);
+            if p.busy_anim == Some(HIT_BACK) && !fought.contains(&p.id) {
+                p.busy_anim = None;
+            }
+            if fights(p).is_some() || fought.contains(&p.id) {
+                continue;
+            }
             let Some(mut danger) = p.danger else {
                 continue;
             };
@@ -207,6 +221,85 @@ impl App {
                 continue;
             }
             self.attack(i, target, at, danger);
+        }
+    }
+
+    /// One step of a fight with bare hands; false when it is over. Both get
+    /// hurt, those who are trained for it less.
+    pub(super) fn fight(&mut self, pi: usize, target: u32, most: f32, dt: f32) -> bool {
+        const BLOW: f32 = 1.2;
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        let foe = self.persons.iter().find(|p| p.id == target);
+        let foe = foe.filter(|p| p.on_foot() && !p.is_down() && !p.hidden);
+        let foe = foe.filter(|p| p.arrested_by.is_none()).map(|p| {
+            // whether they hit by themselves already
+            let hits = matches!(p.actions.current, Some(Action::Fight(..)));
+            (p.position, p.role, hits)
+        });
+        let p = &mut self.persons[pi];
+        let long = p.actions.elapsed;
+        let over = p.is_down() || long > 60.0 || most > 0.0 && p.work > most;
+        let (Some((at, role, hits)), false) = (foe, over) else {
+            p.busy_anim = None;
+            p.work = 0.0;
+            p.stop();
+            return false;
+        };
+        let to = at - p.position;
+        if to.length() > Weapon::Fists.range() + 15.0 {
+            p.busy_anim = None;
+            if p.path.last().is_none_or(|e| e.distance(at) > 90.0) {
+                if !p.walk_to(&world, at) {
+                    return false;
+                }
+                p.running = true;
+            }
+            return true;
+        }
+        p.stop();
+        p.heading = to.y.atan2(to.x);
+        p.busy_anim = Some(Weapon::Fists.animation());
+        let before = (p.work / BLOW) as i32;
+        p.work += dt;
+        let blow = (p.work / BLOW) as i32 != before;
+        let (me, from, mine) = (p.id, p.center(), p.role);
+        let back = p.actions.takes.unwrap_or(1.0);
+        if let Some(t) = self.person_mut(target) {
+            t.stop();
+            t.heading = (-to.y).atan2(-to.x);
+            // no time for anything else
+            t.pause = t.pause.max(0.5);
+            t.reload = if hits { t.reload } else { t.reload.max(0.7) };
+            if !hits {
+                t.busy_anim = Some(HIT_BACK);
+            }
+        }
+        if !blow {
+            return true;
+        }
+        let n = self.incident_rng.next_u32() as usize;
+        self.sound_at(Weapon::Fists.sound(n), from);
+        let takes = |role: i32| if role == 2 { 0.4 } else { 1.0 };
+        let power = Weapon::Fists.power() * (0.7 + 0.6 * (n % 100) as f32 / 100.0);
+        self.knock(target, power * takes(role));
+        self.has_hit(me, target);
+        if !hits && back > 0.0 {
+            self.knock(me, power * back * takes(mine));
+        }
+        true
+    }
+
+    fn knock(&mut self, who: u32, power: f32) {
+        let Some(t) = self.person_mut(who) else {
+            return;
+        };
+        if t.health.hurt(power) {
+            t.stop();
+            t.ambient = false;
+            t.busy_anim = None;
+            self.scream(who, "Shot");
         }
     }
 

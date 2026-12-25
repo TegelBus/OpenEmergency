@@ -582,6 +582,13 @@ impl App {
                     t.left = 0.0;
                     return format!("{} goes off", t.name);
                 }
+                // one that was not started yet: `timer name!`
+                if let Some(name) = rest.strip_suffix('!') {
+                    self.state
+                        .events
+                        .push(crate::mission::Event::Timer(name.into(), 0.0));
+                    return format!("{name} goes off");
+                }
                 let all: Vec<_> = all.iter().map(|t| (&t.name, t.left as i32)).collect();
                 format!("{all:?}")
             }
@@ -622,6 +629,17 @@ impl App {
             // the end of the mission: `finish won`
             "finish" => {
                 self.finish(rest == "won");
+                String::new()
+            }
+            // everybody selected gets the next one in their hands
+            "hold" => {
+                let all = self.selected_persons.clone();
+                for (id, what) in all.into_iter().zip(rest.split_whitespace().cycle()) {
+                    let what = self.consts.as_mut().and_then(|c| c.get(what)).unwrap_or(0);
+                    if let Some(p) = self.person_mut(id) {
+                        p.equipment = what;
+                    }
+                }
                 String::new()
             }
             "goals" => {

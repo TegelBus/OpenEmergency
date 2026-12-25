@@ -83,6 +83,8 @@ pub struct Person {
     pub basket_exit: Option<Vec2>,
     /// What it holds: equipment number and model.
     pub in_hand: (i64, Option<Arc<oe_assets::ModelAsset>>),
+    /// Whether it hangs from the arm, in the animation of this name.
+    hangs: (&'static str, bool),
     /// What a script lets them do: once, if it is something one does once.
     pub posed: Option<&'static str>,
     /// Taking aim with a rifle.
@@ -165,6 +167,12 @@ pub struct Stroll {
     pub heights: Vec<f32>,
 }
 
+/// `EQUIP_PISTOL`
+const PISTOL: i64 = 64;
+/// `EQUIP_FIREAXE`
+const AXE: i64 = 512;
+/// `EQUIP_BOTTLE`
+const BOTTLE: i64 = 65536;
 /// `EQUIP_RIFLE`
 const RIFLE: i64 = 128;
 
@@ -308,6 +316,7 @@ impl Person {
             ledge: None,
             basket_exit: None,
             in_hand: (0, None),
+            hangs: ("", true),
             posed: None,
             aiming: false,
             role,
@@ -576,6 +585,8 @@ impl Person {
         let moving = self.is_moving() && self.held <= 0.0;
         let equipped = self.equipment != 0;
         let rifle = self.equipment == RIFLE;
+        let gun = self.equipment == PISTOL;
+        let axe = self.equipment == AXE;
         self.dive = self
             .dive
             .map(|(t, long)| (t + dt, long))
@@ -615,16 +626,28 @@ impl Person {
                 None if self.stance.is_some() => self.stance.unwrap_or_default(),
                 None if rifle && self.aiming => "targetrifle",
                 None if rifle => "idlerifle",
+                None if gun && self.aiming => "pistoltarget",
+                None if gun => "idlegun",
+                None if axe => "idleequipped2",
+                None if self.equipment == BOTTLE => "drunkenwaiting",
                 None if equipped => "idleequipped",
                 None => crate::names::intern(&self.asset.idle),
             },
             (true, true, true) if rifle => "runrifle",
             (true, false, true) if rifle => "walkrifle",
+            (true, true, true) if axe => "runequipped2",
+            (true, false, true) if axe => "walkequipped2",
+            (true, true, true) if gun => "rungun",
+            (true, false, true) if gun => "walkgun",
             (true, true, true) => "runequipped",
             (true, true, false) => "run",
             (true, false, true) => "walkequipped",
             (true, false, false) => "walk",
         };
+        if equipped && self.hangs.0 != anim {
+            let hangs = self.asset.arm_hangs(self.asset.animation(anim));
+            self.hangs = (anim, hangs);
+        }
         if anim != self.anim {
             self.anim = anim;
             self.anim_time = 0.0;
@@ -709,7 +732,7 @@ impl Person {
 
     /// Where something is that this person holds.
     pub fn grip(&self) -> Option<glam::Mat4> {
-        Some(self.transform * self.asset.hand(&self.pose())?)
+        Some(self.transform * self.asset.hand(&self.pose(), self.hangs.1)?)
     }
 
     fn pose(&self) -> oe_assets::person::Pose {
@@ -729,7 +752,7 @@ impl Person {
             surfaces: self.asset.skin(&pose),
             transform: self.transform,
         });
-        if let (Some(tool), Some(hand)) = (&self.in_hand.1, self.asset.hand(&pose)) {
+        if let (Some(tool), Some(hand)) = (&self.in_hand.1, self.asset.hand(&pose, self.hangs.1)) {
             scene.dynamic.push(crate::world_renderer::DynamicModel {
                 model: tool.clone(),
                 transform: self.transform * hand,

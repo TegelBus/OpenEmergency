@@ -2574,9 +2574,22 @@ impl Host for ScriptWorld<'_> {
                 };
                 return Ok(self.push(id, args, a));
             }
-            "PushActionArrest" | "PushActionFistFight" => {
+            "PushActionFistFight" => {
                 let t = args.get(1).map_or(-1, number).max(0) as u32;
-                return Ok(self.push(id, args, Action::Arrest(t)));
+                return Ok(self.push(id, args, Action::Fight(t, 0.0)));
+            }
+            "PushActionArrest" => {
+                let t = args.get(1).map_or(-1, number).max(0) as u32;
+                let mut args = args.to_vec();
+                // whoever is violent does not come along just like that
+                let violent = |p: &&Person| p.id == t && p.danger.is_some() && p.held <= 0.0;
+                if args.get(2).is_some_and(|f| f.truthy())
+                    && self.persons.iter().any(|p| violent(&p))
+                {
+                    self.push(id, &args, Action::Fight(t, 4.0));
+                    args[0] = Value::Int(0);
+                }
+                return Ok(self.push(id, &args, Action::Arrest(t)));
             }
             "PushActionPutInBase" => return Ok(self.push(id, args, Action::PutInBase)),
             "PushActionCheckVictim" => {

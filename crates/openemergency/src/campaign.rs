@@ -899,6 +899,8 @@ impl App {
             | Action::CraneLift(t)
             | Action::Flatten(t) => vec![thing(*t)],
             Action::Arrest(t) => vec![thing(*t), Value::Bool(true)],
+            // how much it hurts themselves, and a weapon they draw after it
+            Action::Fight(t, _) => vec![thing(*t), Value::Float(1.0), Value::Int(0)],
             Action::LeaveCar => vec![Value::Int(
                 me.and_then(|p| p.in_vehicle).map_or(-1, |v| v as i64),
             )],
@@ -992,6 +994,7 @@ impl App {
             let set = |n| parameter(&data, n);
             match a {
                 Action::Use(_) => p.actions.takes = set(2).map(|t| t.as_float() as f32),
+                Action::Fight(..) => p.actions.takes = set(1).map(|t| t.as_float() as f32),
                 Action::ThrowStone(_) => p.actions.reports = set(4).is_some_and(|r| r.truthy()),
                 _ => {}
             }
@@ -1194,6 +1197,7 @@ impl App {
         const INJUREREASON_DROWN: u8 = 4;
         p.health.drain = start.drain;
         p.health.gain = start.gain;
+        p.equipment = start.equipment as i64;
         match start.state {
             1 | 2 => p.health.injure(start.life.clamp(MAX_LIFE * 0.05, MAX_LIFE)),
             3 => {

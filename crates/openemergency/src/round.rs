@@ -65,6 +65,8 @@ pub struct Round {
     pub(super) progress: Progress,
     /// The supervisor explains what to do.
     intro: bool,
+    /// Whether the supervisor has said the first and the last text.
+    said: [bool; 2],
     areas: Vec<Vec<[f32; 3]>>,
     general: String,
 }
@@ -259,7 +261,8 @@ impl App {
         self.next_round = Some(Round {
             definition,
             progress,
-            intro: self.screenshot.is_none(),
+            intro: self.screenshot.is_none() || std::env::var("OE_INTRO").is_ok(),
+            said: [false; 2],
             areas: Vec::new(),
             general,
         });
@@ -458,7 +461,14 @@ impl App {
             } else {
                 &r.definition.intro
             };
-            let text = self.text(id);
+            let (id, text) = (id.clone(), self.text(id));
+            let said = r.said[done as usize];
+            if let (false, Some(r)) = (said, &mut self.round) {
+                r.said[done as usize] = true;
+                if self.clip_of(&id).is_some() {
+                    self.comment(&id, text.clone());
+                }
+            }
             let next = self.campaign.iter().find(|m| m.index == mission);
             let next = next.map_or(String::new(), |m| self.mission_title(m));
             ui.painter()
@@ -497,6 +507,9 @@ impl App {
                             });
                         });
                 });
+            if mission_now || on {
+                self.supervisor.silence();
+            }
             if mission_now {
                 self.start_mission_nr(&ctx, mission);
             } else if let (true, Some(r)) = (on, &mut self.round) {
@@ -580,6 +593,7 @@ mod tests {
                 ..Default::default()
             },
             intro: false,
+            said: [false; 2],
             areas: Vec::new(),
             general,
         }

@@ -2554,6 +2554,7 @@ impl App {
                 Some(Action::Heal(t)) => self.treat(pi, t),
                 Some(Action::Lift(t)) => self.lift(pi, t),
                 Some(Action::Arrest(t)) => self.arrest(pi, t, dt),
+                Some(Action::Fight(t, most)) => self.fight(pi, t, most, dt),
                 Some(Action::UseEquipment(t, child, time)) => {
                     self.use_equipment(pi, t, child, time)
                 }

@@ -178,6 +178,8 @@ pub struct PersonStart {
     pub life: f32,
     /// `INJUREREASON_…`
     pub reason: u8,
+    /// `EQUIP_…`: what they have in their hands.
+    pub equipment: u32,
     /// Life an injured person loses in a second.
     pub drain: f32,
     /// Life they win in a second with a doctor.
@@ -252,7 +254,7 @@ fn flags_after(b: &[u8], pos: usize) -> Option<(i32, usize)> {
 }
 
 /// Behind the flags: `i32 -1, u8 1, u32 n`, n times a fire point (`u32 id,
-/// u8 burning, u8`), and for persons `16 bytes, u8 state, 3 bytes, f32
+/// u8 burning, u8`), and for persons `12 bytes, u32 equipment, u8 state, 3 bytes, f32
 /// health, f32 life, u8 reason`; 51 bytes on from the start of that a list
 /// (`u32 n`, n times 8 bytes) and `f32` the life lost in a second while
 /// injured, while contaminated, and won under a doctor.
@@ -282,6 +284,7 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
         health: f32_at(b, q + 20),
         life: f32_at(b, q + 24),
         reason: b[q + 28],
+        equipment: i32_at(q + 12).unwrap_or(0) as u32,
         drain: rates.map_or(2.0, |r| r[0]),
         gain: rates.map_or(10.0, |r| r[2]),
     });
@@ -1748,8 +1751,8 @@ mod tests {
             b.extend_from_slice(&id.to_le_bytes());
             b.extend_from_slice(&[on, on]);
         }
-        b.extend_from_slice(&[0; 16]);
-        b.extend_from_slice(&[1, 0, 0, 0]);
+        b.extend_from_slice(&[0; 12]);
+        b.extend_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0]);
         b.extend_from_slice(&0f32.to_le_bytes());
         b.extend_from_slice(&800f32.to_le_bytes());
         b.push(3);
@@ -1763,7 +1766,7 @@ mod tests {
         assert_eq!(burning, [3941]);
         let p = person.unwrap();
         assert_eq!((p.state, p.life, p.reason), (1, 800.0, 3));
-        assert_eq!((p.drain, p.gain), (0.5, 7.0));
+        assert_eq!((p.drain, p.gain, p.equipment), (0.5, 7.0, 64));
     }
 
     #[test]

@@ -426,15 +426,33 @@ impl PersonAsset {
         Pose { bones: world }
     }
 
-    /// The right hand in `pose`, turned the way things to carry are modelled:
-    /// x forward and z up when the arm hangs down.
-    pub fn hand(&self, pose: &Pose) -> Option<Mat4> {
-        let i = self
-            .bones
-            .iter()
-            .position(|b| b.eq_ignore_ascii_case("hand_r"))?;
-        let turn = Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
-        pose.bones.get(i).map(|b| *b * turn)
+    /// The right hand in `pose`. Things to carry point along the fingers with
+    /// their front; from an arm that hangs down they hang themselves.
+    pub fn hand(&self, pose: &Pose, hangs: bool) -> Option<Mat4> {
+        let hand = pose.bones.get(self.right_hand()?)?;
+        Some(match hangs {
+            true => *hand * Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+            false => *hand,
+        })
+    }
+
+    fn right_hand(&self) -> Option<usize> {
+        let mut all = self.bones.iter();
+        all.position(|b| b.eq_ignore_ascii_case("hand_r"))
+    }
+
+    /// Whether the right arm hangs down most of the time in this animation.
+    pub fn arm_hangs(&self, anim: Option<&Animation>) -> bool {
+        const TIMES: usize = 6;
+        let (Some(a), Some(hand)) = (anim, self.right_hand()) else {
+            return true;
+        };
+        let long = self.length(&a.name).unwrap_or(0.0);
+        let down = |i: usize| {
+            let pose = self.pose(anim, long * i as f32 / TIMES as f32, true);
+            pose.bones.get(hand).map_or(-1.0, |b| b.x_axis.z)
+        };
+        (0..TIMES).map(down).sum::<f32>() / (TIMES as f32) < -0.62
     }
 
     /// Vertices of every surface in `pose` (same layout as the model).

@@ -57,6 +57,9 @@ pub enum Action {
     ScoutHouse(usize),
     /// Look for mines around here.
     ScoutArea,
+    /// Fight somebody with bare hands, until one of them is down or for at
+    /// most so many seconds (0: no matter how long).
+    Fight(u32, f32),
     /// Pull a lever, press a button.
     Use(i64),
     /// Put the road block down here.
@@ -288,6 +291,7 @@ impl Action {
             Action::UnloadPerson => "EActionUnloadPerson",
             Action::PutInCar(_) => "EActionPutInCar",
             Action::Arrest(_) => "EActionArrestPerson",
+            Action::Fight(..) => "EActionFistFight",
             Action::Release => "EActionRelease",
             Action::UseEquipment(..) => "EActionUseEquipment",
             Action::PlaceBarrier(_) => "EActionUseEquipment",
