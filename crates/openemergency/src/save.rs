@@ -914,7 +914,7 @@ impl App {
             self.street.climate = super::sky::Changing::resume(kind, left);
         }
         self.prepare_train();
-        self.net_broadcast_snapshot();
+        self.net_send_snapshot(None);
         self.toast(match missing {
             0 => "Game loaded".to_string(),
             n => format!("Game loaded; {n} units could not be placed"),
@@ -1223,137 +1223,83 @@ impl App {
             let pos = s.position;
             let heading = s.heading;
             let id = s.id;
-            if let Some(vi) = self.vehicles.iter().position(|v| v.id == id) {
-                let script = self.load_state(s.state);
-                let v = &mut self.vehicles[vi];
-                let jump = v.position.distance(V2::from_array(pos)) > 600.0 || v.hidden;
-                v.name = s.name;
-                v.selectable = s.selectable;
-                v.max_speed = s.max_speed;
-                v.blue_lights = s.blue_lights;
-                v.light_on = s.light_on;
-                v.siren = s.siren;
-                v.leaving = s.leaving;
-                v.crew = s.crew;
-                v.capacity = s.capacity;
-                v.transports = s.transports;
-                v.ambient = s.ambient;
-                v.route = s.route;
-                v.wreck = s.wreck;
-                v.energy = s.energy;
-                v.toughness = s.toughness.unwrap_or(1.0);
-                v.smoke = s.smoke;
-                v.flies = s.flies;
-                v.altitude = s.altitude;
-                v.below = s.below;
-                v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
-                v.raid = s.raid;
-                v.loaded_on = s.loaded_on;
-                v.boat_gone = s.boat_gone;
-                v.from_base = s.from_base;
-                v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
-                v.hangs = s.hangs;
-                v.rope = s.rope;
-                if let (Some(cr), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
-                    cr.now = crane::Pose {
-                        yaw,
-                        pitch,
-                        out,
-                        drop,
-                    };
-                    cr.goal = Some(cr.now);
-                }
-                if let Some(b) = &mut v.bucket {
-                    b.down = s.bucket_down;
-                }
-                v.installed = s.installed;
-                v.install_target = s
-                    .install_target
-                    .and_then(|o| world.houses.iter().position(|h| h.object == o));
-                v.cannon = s.cannon;
-                if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
-                    l.now = crate::ladder::Reach { yaw, pitch, out };
-                    l.goal = Some(l.now);
-                }
-                v.commands = s.commands;
-                v.script = script;
-                if let Some(m) = s.more {
-                    v.hidden = m.hidden;
-                    v.script_speed = m.script_speed;
-                    v.stolen = m.stolen;
-                    v.blinker = m.blinker;
-                    v.part_anim = m.part_anim;
-                    v.hatch = m.hatch;
-                    v.follow = m.follow;
-                }
-                if jump {
-                    v.position = V2::from_array(pos);
-                    v.heading = heading;
-                    v.update_transform(&world.map);
-                }
-            } else if let Ok(asset) = self.vehicle_asset(&s.prototype) {
-                let mut v = Vehicle::new(s.id, &s.unit, asset, 100.0, V2::from_array(pos), heading);
-                v.name = s.name;
-                v.selectable = s.selectable;
-                v.max_speed = s.max_speed;
-                v.blue_lights = s.blue_lights;
-                v.light_on = s.light_on;
-                v.siren = s.siren;
-                v.leaving = s.leaving;
-                v.crew = s.crew;
-                v.capacity = s.capacity;
-                v.transports = s.transports;
-                v.ambient = s.ambient;
-                v.route = s.route;
-                v.wreck = s.wreck;
-                v.energy = s.energy;
-                v.toughness = s.toughness.unwrap_or(1.0);
-                v.smoke = s.smoke;
-                v.flies = s.flies;
-                v.altitude = s.altitude;
-                v.below = s.below;
-                v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
-                v.raid = s.raid;
-                v.loaded_on = s.loaded_on;
-                v.boat_gone = s.boat_gone;
-                v.from_base = s.from_base;
-                v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
-                v.hangs = s.hangs;
-                v.rope = s.rope;
-                if let (Some(cr), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
-                    cr.now = crane::Pose {
-                        yaw,
-                        pitch,
-                        out,
-                        drop,
-                    };
-                    cr.goal = Some(cr.now);
-                }
-                if let Some(b) = &mut v.bucket {
-                    b.down = s.bucket_down;
-                }
-                v.installed = s.installed;
-                v.install_target = s
-                    .install_target
-                    .and_then(|o| world.houses.iter().position(|h| h.object == o));
-                v.cannon = s.cannon;
-                if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
-                    l.now = crate::ladder::Reach { yaw, pitch, out };
-                    l.goal = Some(l.now);
-                }
-                v.commands = s.commands;
-                v.script = self.load_state(s.state);
-                if let Some(m) = s.more {
-                    v.hidden = m.hidden;
-                    v.script_speed = m.script_speed;
-                    v.stolen = m.stolen;
-                    v.blinker = m.blinker;
-                    v.part_anim = m.part_anim;
-                    v.hatch = m.hatch;
-                    v.follow = m.follow;
-                }
-                v.update_transform(&world.map);
+            let known = self.vehicles.iter().position(|v| v.id == id);
+            let new = known.is_none();
+            if new {
+                let Ok(asset) = self.vehicle_asset(&s.prototype) else {
+                    continue;
+                };
+                let at = V2::from_array(pos);
+                let v = Vehicle::new(id, &s.unit, asset, 100.0, at, heading);
                 self.vehicles.push(v);
+            }
+            let vi = known.unwrap_or(self.vehicles.len() - 1);
+            let script = self.load_state(s.state);
+            let v = &mut self.vehicles[vi];
+            let jump = new || v.position.distance(V2::from_array(pos)) > 600.0 || v.hidden;
+            v.name = s.name;
+            v.selectable = s.selectable;
+            v.max_speed = s.max_speed;
+            v.blue_lights = s.blue_lights;
+            v.light_on = s.light_on;
+            v.siren = s.siren;
+            v.leaving = s.leaving;
+            v.crew = s.crew;
+            v.capacity = s.capacity;
+            v.transports = s.transports;
+            v.ambient = s.ambient;
+            v.route = s.route;
+            v.wreck = s.wreck;
+            v.energy = s.energy;
+            v.toughness = s.toughness.unwrap_or(1.0);
+            v.smoke = s.smoke;
+            v.flies = s.flies;
+            v.altitude = s.altitude;
+            v.below = s.below;
+            v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
+            v.raid = s.raid;
+            v.loaded_on = s.loaded_on;
+            v.boat_gone = s.boat_gone;
+            v.from_base = s.from_base;
+            v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
+            v.hangs = s.hangs;
+            v.rope = s.rope;
+            if let (Some(cr), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
+                cr.now = crane::Pose {
+                    yaw,
+                    pitch,
+                    out,
+                    drop,
+                };
+                cr.goal = Some(cr.now);
+            }
+            if let Some(b) = &mut v.bucket {
+                b.down = s.bucket_down;
+            }
+            v.installed = s.installed;
+            v.install_target = s
+                .install_target
+                .and_then(|o| world.houses.iter().position(|h| h.object == o));
+            v.cannon = s.cannon;
+            if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
+                l.now = crate::ladder::Reach { yaw, pitch, out };
+                l.goal = Some(l.now);
+            }
+            v.commands = s.commands;
+            v.script = script;
+            if let Some(m) = s.more {
+                v.hidden = m.hidden;
+                v.script_speed = m.script_speed;
+                v.stolen = m.stolen;
+                v.blinker = m.blinker;
+                v.part_anim = m.part_anim;
+                v.hatch = m.hatch;
+                v.follow = m.follow;
+            }
+            if jump {
+                v.position = V2::from_array(pos);
+                v.heading = heading;
+                v.update_transform(&world.map);
             }
             if !moving {
                 resting.push(RestingSpot {
@@ -1388,129 +1334,80 @@ impl App {
             let id = s.id;
             let equip = self.constant(&s.equipment);
             let script = self.load_state(s.state);
-            if let Some(pi) = self.persons.iter().position(|p| p.id == id) {
-                let p = &mut self.persons[pi];
-                let was_inside = p.in_vehicle.is_some() || p.hidden || p.unseen;
-                let jump = p.position.distance(V2::from_array(pos)) > 450.0 || was_inside;
-                p.name = s.name;
-                p.selectable = s.selectable;
-                p.running = s.running;
-                if p.in_vehicle.is_none() && s.in_vehicle.is_some() {
-                    self.selected_persons.retain(|x| *x != id);
-                }
-                p.in_vehicle = s.in_vehicle;
-                p.commands = s.commands;
-                p.equipment = equip;
-                p.health.life = s.life;
-                p.health.injured = s.injured;
-                p.health.drain = s.drain;
-                p.health.gain = s.gain;
-                p.health.classified = s.classified;
-                p.carried_by = s.carried_by;
-                p.patient = s.patient;
-                p.hidden = s.hidden;
-                p.basket = s.basket;
-                p.role = s.role;
-                p.arrested_by = s.arrested_by;
-                p.hose = s.hose;
-                p.trapped_in = s.trapped_in;
-                p.victim = s.victim;
-                p.drowning = s.drowning;
-                p.in_water = s.in_water;
-                p.below = s.below;
-                p.swim_from = s.swim_from;
-                p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
-                p.ambient = s.ambient;
-                p.on_route = s.on_route;
-                p.stroll = s.stroll;
-                p.stance = s.stance.as_deref().map(crate::names::intern);
-                p.pace = s.pace;
-                p.script = script;
-                if let Some(m) = s.more {
-                    p.health = m.health;
-                    p.unseen = m.unseen;
-                    p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
-                    p.aloft = m.aloft;
-                    p.aiming = m.aiming;
-                    p.tows = m.tows;
-                    p.found = m.found;
-                    p.pulls = m.pulls;
-                    p.facing = m.facing;
-                    p.jump = m.jump;
-                    p.danger = m.danger;
-                    p.aim = m.aim;
-                    p.nerves = m.nerves;
-                    p.talk = m.talk;
-                }
-                p.house = s.house.and_then(house_at);
-                p.doors = s
-                    .doors
-                    .iter()
-                    .map(|d| (d.0, d.1.and_then(house_at)))
-                    .collect();
-                if jump {
-                    p.position = V2::from_array(pos);
-                    p.heading = heading;
-                    p.place(&world.map);
-                }
-            } else if let Some(asset) = self.person_asset(&s.prototype) {
-                let mut p =
-                    Person::new(s.id, &s.unit, &s.title, asset, V2::from_array(pos), heading);
-                p.name = s.name;
-                p.selectable = s.selectable;
-                p.running = s.running;
-                p.in_vehicle = s.in_vehicle;
-                p.commands = s.commands;
-                p.equipment = equip;
-                p.health.life = s.life;
-                p.health.injured = s.injured;
-                p.health.drain = s.drain;
-                p.health.gain = s.gain;
-                p.health.classified = s.classified;
-                p.carried_by = s.carried_by;
-                p.patient = s.patient;
-                p.hidden = s.hidden;
-                p.basket = s.basket;
-                p.role = s.role;
-                p.arrested_by = s.arrested_by;
-                p.hose = s.hose;
-                p.trapped_in = s.trapped_in;
-                p.victim = s.victim;
-                p.drowning = s.drowning;
-                p.in_water = s.in_water;
-                p.below = s.below;
-                p.swim_from = s.swim_from;
-                p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
-                p.ambient = s.ambient;
-                p.on_route = s.on_route;
-                p.stroll = s.stroll;
-                p.stance = s.stance.as_deref().map(crate::names::intern);
-                p.pace = s.pace;
-                p.script = script;
-                if let Some(m) = s.more {
-                    p.health = m.health;
-                    p.unseen = m.unseen;
-                    p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
-                    p.aloft = m.aloft;
-                    p.aiming = m.aiming;
-                    p.tows = m.tows;
-                    p.found = m.found;
-                    p.pulls = m.pulls;
-                    p.facing = m.facing;
-                    p.jump = m.jump;
-                    p.danger = m.danger;
-                    p.aim = m.aim;
-                    p.nerves = m.nerves;
-                    p.talk = m.talk;
-                }
-                p.house = s.house.and_then(house_at);
-                p.doors = s
-                    .doors
-                    .iter()
-                    .map(|d| (d.0, d.1.and_then(house_at)))
-                    .collect();
-                p.place(&world.map);
+            let known = self.persons.iter().position(|p| p.id == id);
+            let new = known.is_none();
+            if new {
+                let Some(asset) = self.person_asset(&s.prototype) else {
+                    continue;
+                };
+                let at = V2::from_array(pos);
+                let p = Person::new(id, &s.unit, &s.title, asset, at, heading);
                 self.persons.push(p);
+            }
+            let pi = known.unwrap_or(self.persons.len() - 1);
+            let p = &mut self.persons[pi];
+            let was_inside = p.in_vehicle.is_some() || p.hidden || p.unseen;
+            let jump = new || p.position.distance(V2::from_array(pos)) > 450.0 || was_inside;
+            p.name = s.name;
+            p.selectable = s.selectable;
+            p.running = s.running;
+            if p.in_vehicle.is_none() && s.in_vehicle.is_some() {
+                self.selected_persons.retain(|x| *x != id);
+            }
+            p.in_vehicle = s.in_vehicle;
+            p.commands = s.commands;
+            p.equipment = equip;
+            p.health.life = s.life;
+            p.health.injured = s.injured;
+            p.health.drain = s.drain;
+            p.health.gain = s.gain;
+            p.health.classified = s.classified;
+            p.carried_by = s.carried_by;
+            p.patient = s.patient;
+            p.hidden = s.hidden;
+            p.basket = s.basket;
+            p.role = s.role;
+            p.arrested_by = s.arrested_by;
+            p.hose = s.hose;
+            p.trapped_in = s.trapped_in;
+            p.victim = s.victim;
+            p.drowning = s.drowning;
+            p.in_water = s.in_water;
+            p.below = s.below;
+            p.swim_from = s.swim_from;
+            p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
+            p.ambient = s.ambient;
+            p.on_route = s.on_route;
+            p.stroll = s.stroll;
+            p.stance = s.stance.as_deref().map(crate::names::intern);
+            p.pace = s.pace;
+            p.script = script;
+            if let Some(m) = s.more {
+                p.health = m.health;
+                p.unseen = m.unseen;
+                p.busy_anim = m.busy_anim.as_deref().map(crate::names::intern);
+                p.aloft = m.aloft;
+                p.aiming = m.aiming;
+                p.tows = m.tows;
+                p.found = m.found;
+                p.pulls = m.pulls;
+                p.facing = m.facing;
+                p.jump = m.jump;
+                p.danger = m.danger;
+                p.aim = m.aim;
+                p.nerves = m.nerves;
+                p.talk = m.talk;
+            }
+            p.house = s.house.and_then(house_at);
+            p.doors = s
+                .doors
+                .iter()
+                .map(|d| (d.0, d.1.and_then(house_at)))
+                .collect();
+            if jump {
+                p.position = V2::from_array(pos);
+                p.heading = heading;
+                p.place(&world.map);
             }
             if !moving {
                 resting.push(RestingSpot {
@@ -1558,9 +1455,8 @@ impl App {
         if let Some(f) = c.fires {
             self.fires.sync(&f);
         }
-        if let (Some(ef), Some(vfs)) = (c.effects, self.vfs.clone()) {
-            self.fires.restore_effects(&ef);
-            let _ = vfs;
+        if let Some(effects) = c.effects {
+            self.fires.restore_effects(&effects);
         }
         if let Some(inc) = c.incidents {
             self.street.incidents = inc;

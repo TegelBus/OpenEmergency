@@ -20,14 +20,24 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const ALPN: &[u8] = b"openemergency/mp/1";
-const PROTOCOL: u32 = 1;
+const ALPN: &[u8] = b"openemergency/mp/2";
+const PROTOCOL: u32 = 2;
 const MAX_GUESTS: usize = 3;
+/// The largest message a guest takes from the host (a snapshot is ~100 KB).
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// The largest message the host takes from anybody.
+const MAX_GUEST_FRAME: usize = 64 * 1024;
+/// How many may be knocking at the same time.
+const MAX_WAITING: usize = 8;
+/// Messages for one guest that may wait for a slow line (~13 s of play).
+const QUEUE: usize = 64;
+/// How long to wait for the internet, and for somebody to say who they are.
+const PATIENCE: Duration = Duration::from_secs(15);
 const MAX_DGRAM: usize = 900;
 const MOVES_EVERY: f32 = 0.10;
 const CHANGES_EVERY: f32 = 0.20;
 const INTERP_DELAY: f32 = 0.15;
+const NO_INTERNET: &str = "no connection to the internet";
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 /// Encode an `EndpointId` as 52 base32 characters in four groups of 13.
@@ -635,37 +645,63 @@ enum ClientMsg {
 
 #[derive(Serialize, Deserialize)]
 enum ServerMsg {
-    Welcome { player: u8, snapshot_gz: Vec<u8> },
+    /// With a snapshot behind it.
+    Welcome {
+        player: u8,
+    },
     Rejected(String),
-    Changes(Vec<u8>),
-    Snapshot(Vec<u8>),
+    /// With the packed changes behind it.
+    Changes,
+    /// With a snapshot behind it.
+    Snapshot,
     Pong(u64),
     Bye(String),
 }
 
-async fn write_frame<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<usize, String> {
-    let payload = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-    if payload.len() > MAX_FRAME {
-        return Err("message too large".into());
-    }
-    let len = (payload.len() as u32).to_le_bytes();
-    send.write_all(&len).await.map_err(|e| e.to_string())?;
-    send.write_all(&payload).await.map_err(|e| e.to_string())?;
-    Ok(payload.len() + 4)
+/// A message on its way to a guest: what it is, and packed data behind it.
+struct Parcel {
+    msg: ServerMsg,
+    data: Vec<u8>,
 }
 
-async fn read_frame<T: for<'de> Deserialize<'de>>(recv: &mut RecvStream) -> Result<T, String> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
+/// A frame: length of the message, length of the data, message, data.
+async fn write_frame<T: Serialize>(
+    send: &mut SendStream,
+    msg: &T,
+    data: &[u8],
+) -> Result<usize, String> {
+    let head = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+    if head.len() + data.len() > MAX_FRAME {
+        return Err("message too large".into());
+    }
+    let mut frame = Vec::with_capacity(8 + head.len() + data.len());
+    frame.extend((head.len() as u32).to_le_bytes());
+    frame.extend((data.len() as u32).to_le_bytes());
+    frame.extend(head);
+    frame.extend(data);
+    send.write_all(&frame).await.map_err(|e| e.to_string())?;
+    Ok(frame.len())
+}
+
+async fn read_frame<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    most: usize,
+) -> Result<(T, Vec<u8>), String> {
+    let mut lens = [0u8; 8];
+    recv.read_exact(&mut lens)
         .await
         .map_err(|e| e.to_string())?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME {
-        return Err(format!("invalid message size {len}"));
+    let len = |i: usize| u32::from_le_bytes([lens[i], lens[i + 1], lens[i + 2], lens[i + 3]]);
+    let (head, data) = (len(0) as usize, len(4) as usize);
+    if head == 0 || head.saturating_add(data) > most {
+        return Err(format!("invalid message size {head}+{data}"));
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = vec![0u8; head];
     recv.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
-    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+    let msg = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; data];
+    recv.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    Ok((msg, buf))
 }
 
 /// Fault injection for testing lag and lost packets on purpose.
@@ -678,8 +714,22 @@ pub struct Faults {
 enum HostOut {
     Moves(Vec<Vec<u8>>),
     Changes(Vec<u8>),
-    Snapshot(Vec<u8>),
+    /// For one guest who lost track, or for all.
+    Snapshot(Option<u8>, Vec<u8>),
+    /// Somebody may come in. What is sent after this reaches them too.
+    Admit {
+        door: Door,
+        player: u8,
+        snapshot_gz: Vec<u8>,
+    },
     Bye(String),
+}
+
+/// Somebody who knocks, and the way to answer.
+struct Door {
+    conn: Connection,
+    reliable: tokio::sync::mpsc::Sender<Arc<Parcel>>,
+    answer: tokio::sync::oneshot::Sender<Result<u8, String>>,
 }
 
 enum HostIn {
@@ -689,8 +739,10 @@ enum HostIn {
         name: String,
         active_mod: Option<String>,
         fingerprint: Vec<(String, u64)>,
-        reply: tokio::sync::oneshot::Sender<Result<(u8, Vec<u8>), String>>,
+        door: Door,
     },
+    /// The line of this guest was too slow: they need a fresh snapshot.
+    LostTrack(u8),
     GuestCamera(u8, [f32; 3]),
     GuestLeft(u8, String),
 }
@@ -831,7 +883,12 @@ fn spawn_host_thread(
                     return;
                 }
             };
-            ep.online().await;
+            if tokio::time::timeout(PATIENCE, ep.online()).await.is_err() {
+                let _ = in_tx.send(HostIn::Failed(NO_INTERNET.into()));
+                ctx.request_repaint();
+                ep.close().await;
+                return;
+            }
             let code = format_join_code(&ep.id());
             let _ = in_tx.send(HostIn::Ready(code));
             ctx.request_repaint();
@@ -839,8 +896,10 @@ fn spawn_host_thread(
             struct Peer {
                 player: u8,
                 conn: Connection,
-                reliable: tokio::sync::mpsc::Sender<Arc<ServerMsg>>,
-                needs_resync: bool,
+                reliable: tokio::sync::mpsc::Sender<Arc<Parcel>>,
+                /// Missed something: only a snapshot helps.
+                lost: bool,
+                asked: bool,
             }
             let peers: Arc<tokio::sync::Mutex<Vec<Peer>>> =
                 Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -850,25 +909,26 @@ fn spawn_host_thread(
             let ctx_accept = ctx.clone();
             let bytes_accept = bytes_sent.clone();
             let ep_accept = ep.clone();
+            let waiting = Arc::new(tokio::sync::Semaphore::new(MAX_WAITING));
             tokio::spawn(async move {
                 while let Some(incoming) = ep_accept.accept().await {
+                    let Ok(place) = waiting.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let peers = peers_accept.clone();
                     let in_tx = in_accept.clone();
                     let ctx = ctx_accept.clone();
                     let bytes_sent = bytes_accept.clone();
                     tokio::spawn(async move {
-                        let Ok(conn) = incoming.await else { return };
-                        let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        let hello = tokio::time::timeout(PATIENCE, async {
+                            let conn = incoming.await.ok()?;
+                            let (send, mut recv) = conn.accept_bi().await.ok()?;
+                            let (msg, _) = read_frame(&mut recv, MAX_GUEST_FRAME).await.ok()?;
+                            Some((conn, send, recv, msg))
+                        });
+                        let Ok(Some((conn, mut send, mut recv, hello))) = hello.await else {
                             return;
-                        };
-                        let hello: ClientMsg = match tokio::time::timeout(
-                            Duration::from_secs(10),
-                            read_frame(&mut recv),
-                        )
-                        .await
-                        {
-                            Ok(Ok(m)) => m,
-                            _ => return,
                         };
                         let ClientMsg::Hello {
                             game_version,
@@ -885,91 +945,76 @@ fn spawn_host_thread(
                                 "version mismatch (host v{}, you v{game_version})",
                                 env!("CARGO_PKG_VERSION")
                             );
-                            let _ = write_frame(&mut send, &ServerMsg::Rejected(reason)).await;
-                            let _ = send.finish();
+                            refuse(&conn, &mut send, reason).await;
                             return;
                         }
-                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                        if in_tx
-                            .send(HostIn::JoinRequest {
-                                name: name.clone(),
-                                active_mod,
-                                fingerprint,
-                                reply: reply_tx,
-                            })
-                            .is_err()
-                        {
+                        let (rel_tx, mut rel_rx) = tokio::sync::mpsc::channel::<Arc<Parcel>>(QUEUE);
+                        let (answer, answered) = tokio::sync::oneshot::channel();
+                        let request = HostIn::JoinRequest {
+                            name,
+                            active_mod,
+                            fingerprint,
+                            door: Door {
+                                conn: conn.clone(),
+                                reliable: rel_tx,
+                                answer,
+                            },
+                        };
+                        if in_tx.send(request).is_err() {
                             return;
                         }
                         ctx.request_repaint();
-                        let Ok(decision) = reply_rx.await else {
-                            return;
-                        };
-                        let (player, snapshot_gz) = match decision {
-                            Ok(ok) => ok,
-                            Err(reason) => {
-                                let _ = write_frame(&mut send, &ServerMsg::Rejected(reason)).await;
-                                let _ = send.finish();
+                        let player = match answered.await {
+                            Ok(Ok(player)) => player,
+                            Ok(Err(reason)) => {
+                                refuse(&conn, &mut send, reason).await;
                                 return;
                             }
-                        };
-                        let welcome = ServerMsg::Welcome {
-                            player,
-                            snapshot_gz,
-                        };
-                        match write_frame(&mut send, &welcome).await {
-                            Ok(n) => {
-                                bytes_sent.fetch_add(n as u64, Relaxed);
-                            }
                             Err(_) => return,
-                        }
+                        };
+                        drop(place);
 
-                        let (rel_tx, mut rel_rx) = tokio::sync::mpsc::channel::<Arc<ServerMsg>>(64);
-                        peers.lock().await.push(Peer {
-                            player,
-                            conn: conn.clone(),
-                            reliable: rel_tx,
-                            needs_resync: false,
-                        });
-
-                        let bytes_writer = bytes_sent.clone();
-                        let writer = tokio::spawn(async move {
-                            while let Some(msg) = rel_rx.recv().await {
+                        let writer = async {
+                            while let Some(p) = rel_rx.recv().await {
                                 if faults.lag_ms > 0 {
                                     tokio::time::sleep(Duration::from_millis(faults.lag_ms)).await;
                                 }
-                                let is_bye = matches!(&*msg, ServerMsg::Bye(_));
-                                match write_frame(&mut send, &*msg).await {
+                                match write_frame(&mut send, &p.msg, &p.data).await {
                                     Ok(n) => {
-                                        bytes_writer.fetch_add(n as u64, Relaxed);
+                                        bytes_sent.fetch_add(n as u64, Relaxed);
                                     }
                                     Err(_) => break,
                                 }
-                                if is_bye {
+                                if matches!(p.msg, ServerMsg::Bye(_)) {
                                     let _ = send.finish();
-                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                    let _ = send.stopped().await;
                                     break;
                                 }
                             }
-                        });
-
-                        let mut reason = "disconnected".to_string();
-                        loop {
-                            match read_frame::<ClientMsg>(&mut recv).await {
-                                Ok(ClientMsg::Camera(c)) => {
-                                    let _ = in_tx.send(HostIn::GuestCamera(player, c));
+                            "disconnected"
+                        };
+                        let reader = async {
+                            loop {
+                                match read_frame::<ClientMsg>(&mut recv, MAX_GUEST_FRAME).await {
+                                    Ok((ClientMsg::Camera(c), _)) => {
+                                        let _ = in_tx.send(HostIn::GuestCamera(player, c));
+                                    }
+                                    Ok((ClientMsg::Ping(_), _)) => {}
+                                    Ok((ClientMsg::Bye, _)) => break "left the game",
+                                    Ok((ClientMsg::Hello { .. }, _)) | Err(_) => {
+                                        break "disconnected"
+                                    }
                                 }
-                                Ok(ClientMsg::Ping(_)) => {}
-                                Ok(ClientMsg::Bye) => {
-                                    reason = "left the game".into();
-                                    break;
-                                }
-                                Ok(ClientMsg::Hello { .. }) | Err(_) => break,
                             }
-                        }
-                        writer.abort();
+                        };
+                        // whichever ends first ends it all
+                        let reason = tokio::select! {
+                            r = writer => r,
+                            r = reader => r,
+                        };
+                        conn.close(0u32.into(), b"bye");
                         peers.lock().await.retain(|p| p.player != player);
-                        let _ = in_tx.send(HostIn::GuestLeft(player, reason));
+                        let _ = in_tx.send(HostIn::GuestLeft(player, reason.into()));
                         ctx.request_repaint();
                     });
                 }
@@ -1016,29 +1061,65 @@ fn spawn_host_thread(
                         }
                     }
                     HostOut::Changes(gz) => {
-                        let msg = Arc::new(ServerMsg::Changes(gz));
-                        let mut guard = peers.lock().await;
-                        for p in guard.iter_mut() {
-                            if p.reliable.try_send(msg.clone()).is_err() {
-                                p.needs_resync = true;
+                        let parcel = Arc::new(Parcel {
+                            msg: ServerMsg::Changes,
+                            data: gz,
+                        });
+                        for p in peers.lock().await.iter_mut() {
+                            if !p.lost {
+                                p.lost = p.reliable.try_send(parcel.clone()).is_err();
+                                p.asked = false;
+                            } else if !p.asked && p.reliable.capacity() == QUEUE {
+                                // what was waiting is out: the line works again
+                                p.asked = true;
+                                let _ = in_tx.send(HostIn::LostTrack(p.player));
+                                ctx.request_repaint();
                             }
                         }
                     }
-                    HostOut::Snapshot(gz) => {
-                        let msg = Arc::new(ServerMsg::Snapshot(gz));
-                        let mut guard = peers.lock().await;
-                        for p in guard.iter_mut() {
-                            p.needs_resync = false;
-                            let _ = p.reliable.try_send(msg.clone());
+                    HostOut::Snapshot(to, gz) => {
+                        let parcel = Arc::new(Parcel {
+                            msg: ServerMsg::Snapshot,
+                            data: gz,
+                        });
+                        for p in peers.lock().await.iter_mut() {
+                            if to.is_none_or(|to| to == p.player) {
+                                p.lost = p.reliable.try_send(parcel.clone()).is_err();
+                                p.asked = false;
+                            }
                         }
+                    }
+                    HostOut::Admit {
+                        door,
+                        player,
+                        snapshot_gz,
+                    } => {
+                        let mut peers = peers.lock().await;
+                        let _ = door.reliable.try_send(Arc::new(Parcel {
+                            msg: ServerMsg::Welcome { player },
+                            data: snapshot_gz,
+                        }));
+                        if door.answer.send(Ok(player)).is_err() {
+                            // gone before the door was open
+                            let _ = in_tx.send(HostIn::GuestLeft(player, "disconnected".into()));
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        peers.push(Peer {
+                            player,
+                            conn: door.conn,
+                            reliable: door.reliable,
+                            lost: false,
+                            asked: false,
+                        });
                     }
                     HostOut::Bye(why) => {
-                        let msg = Arc::new(ServerMsg::Bye(why));
-                        {
-                            let guard = peers.lock().await;
-                            for p in guard.iter() {
-                                let _ = p.reliable.try_send(msg.clone());
-                            }
+                        let parcel = Arc::new(Parcel {
+                            msg: ServerMsg::Bye(why),
+                            data: Vec::new(),
+                        });
+                        for p in peers.lock().await.iter() {
+                            let _ = p.reliable.try_send(parcel.clone());
                         }
                         tokio::time::sleep(Duration::from_millis(180 + faults.lag_ms)).await;
                         break;
@@ -1050,6 +1131,13 @@ fn spawn_host_thread(
     });
 
     (out_tx, in_rx, stats)
+}
+
+/// Say why somebody can't come in, and wait until they have heard it.
+async fn refuse(conn: &Connection, send: &mut SendStream, reason: String) {
+    let _ = write_frame(send, &ServerMsg::Rejected(reason), &[]).await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
 }
 
 fn spawn_guest_thread(
@@ -1132,7 +1220,15 @@ fn spawn_guest_thread(
                     return;
                 }
             };
-            ep.online().await;
+            if tokio::time::timeout(PATIENCE, ep.online()).await.is_err() {
+                let _ = in_tx.send(GuestIn::Ended {
+                    reason: NO_INTERNET.into(),
+                    clean: false,
+                });
+                ctx.request_repaint();
+                ep.close().await;
+                return;
+            }
 
             let mut conn_res = ep.connect(target, ALPN).await;
             if conn_res.is_err() {
@@ -1172,7 +1268,7 @@ fn spawn_guest_thread(
                 active_mod,
                 fingerprint: fp,
             };
-            if let Err(e) = write_frame(&mut send, &hello).await {
+            if let Err(e) = write_frame(&mut send, &hello, &[]).await {
                 let _ = in_tx.send(GuestIn::Ended {
                     reason: format!("handshake failed: {e}"),
                     clean: false,
@@ -1182,8 +1278,9 @@ fn spawn_guest_thread(
                 return;
             }
 
-            let first: ServerMsg =
-                match tokio::time::timeout(Duration::from_secs(20), read_frame(&mut recv)).await {
+            let patience = Duration::from_secs(45);
+            let first: (ServerMsg, Vec<u8>) =
+                match tokio::time::timeout(patience, read_frame(&mut recv, MAX_FRAME)).await {
                     Ok(Ok(m)) => m,
                     Ok(Err(e)) => {
                         let _ = in_tx.send(GuestIn::Ended {
@@ -1206,7 +1303,7 @@ fn spawn_guest_thread(
                 };
 
             match first {
-                ServerMsg::Rejected(why) => {
+                (ServerMsg::Rejected(why), _) => {
                     let _ = in_tx.send(GuestIn::Ended {
                         reason: why,
                         clean: false,
@@ -1215,10 +1312,7 @@ fn spawn_guest_thread(
                     ep.close().await;
                     return;
                 }
-                ServerMsg::Welcome {
-                    player,
-                    snapshot_gz,
-                } => {
+                (ServerMsg::Welcome { player }, snapshot_gz) => {
                     let _ = in_tx.send(GuestIn::Welcome {
                         player,
                         snapshot_gz,
@@ -1252,12 +1346,15 @@ fn spawn_guest_thread(
                 while let Some(cmd) = out_rx.recv().await {
                     match cmd {
                         GuestOut::Camera(c) => {
-                            if write_frame(&mut send, &ClientMsg::Camera(c)).await.is_err() {
+                            if write_frame(&mut send, &ClientMsg::Camera(c), &[])
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
                         GuestOut::Bye => {
-                            let _ = write_frame(&mut send, &ClientMsg::Bye).await;
+                            let _ = write_frame(&mut send, &ClientMsg::Bye, &[]).await;
                             let _ = send.finish();
                             break;
                         }
@@ -1268,16 +1365,16 @@ fn spawn_guest_thread(
             let mut reason = "connection to host lost".to_string();
             let mut clean = false;
             loop {
-                match read_frame::<ServerMsg>(&mut recv).await {
-                    Ok(ServerMsg::Changes(gz)) => {
+                match read_frame::<ServerMsg>(&mut recv, MAX_FRAME).await {
+                    Ok((ServerMsg::Changes, gz)) => {
                         let _ = in_tx.send(GuestIn::Changes(gz));
                         ctx.request_repaint();
                     }
-                    Ok(ServerMsg::Snapshot(gz)) => {
+                    Ok((ServerMsg::Snapshot, gz)) => {
                         let _ = in_tx.send(GuestIn::Snapshot(gz));
                         ctx.request_repaint();
                     }
-                    Ok(ServerMsg::Bye(why)) => {
+                    Ok((ServerMsg::Bye(why), _)) => {
                         clean = why == "test_done";
                         reason = if clean {
                             "host finished".into()
@@ -1286,7 +1383,7 @@ fn spawn_guest_thread(
                         };
                         break;
                     }
-                    Ok(ServerMsg::Pong(_)) => {}
+                    Ok((ServerMsg::Pong(_), _)) => {}
                     Ok(_) | Err(_) => break,
                 }
             }
@@ -1413,25 +1510,77 @@ impl App {
             }
             Role::Guest { tx, .. } => {
                 let _ = tx.send(GuestOut::Bye);
-                self.player = 0;
+                self.leave_host();
             }
             Role::Idle => {}
         }
     }
 
-    /// Host loaded a save: send a fresh snapshot to everyone watching.
-    pub(super) fn net_broadcast_snapshot(&mut self) {
-        if !self.is_hosting() {
-            return;
+    /// Without its host a guest's world stands still: back to the menu.
+    fn leave_host(&mut self) {
+        self.net.role = Role::Idle;
+        self.player = 0;
+        if matches!(self.screen, Screen::InGame | Screen::Loading) {
+            self.pending_save = None;
+            self.loading = None;
+            self.paused = false;
+            self.screen = Screen::Multiplayer;
         }
-        let Ok(gz) = self.snapshot_bytes() else {
-            return;
-        };
+    }
+
+    /// The world as it is now, after bringing everybody up to this moment:
+    /// changes from here on fit both those who watched and those who start here.
+    fn fresh_snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.flush_host_changes();
+        let gz = self.snapshot_bytes()?;
         let seeded = self.seed_sent_world();
-        if let Role::Hosting { tx, sent_world, .. } = &mut self.net.role {
+        if let Role::Hosting { sent_world, .. } = &mut self.net.role {
             **sent_world = seeded;
-            let _ = tx.send(HostOut::Snapshot(gz));
         }
+        Ok(gz)
+    }
+
+    /// Send a fresh snapshot to one guest, or to everyone (a save was loaded).
+    pub(super) fn net_send_snapshot(&mut self, to: Option<u8>) {
+        if self.net_guest_count() == 0 {
+            return;
+        }
+        match self.fresh_snapshot() {
+            Ok(gz) => {
+                if let Role::Hosting { tx, .. } = &self.net.role {
+                    let _ = tx.send(HostOut::Snapshot(to, gz));
+                }
+            }
+            Err(e) => eprintln!("snapshot: {e}"),
+        }
+    }
+
+    /// The host's world comes in, on this map or another.
+    fn enter_world(&mut self, ctx: &egui::Context, save: save::Save) {
+        if let Role::Guest {
+            buffer,
+            queued_changes,
+            ..
+        } = &mut self.net.role
+        {
+            // all of that is older than this
+            buffer.clear();
+            queued_changes.clear();
+        }
+        let same_map = self.map_path == save.map && self.active_mod == save.active_mod;
+        if same_map && self.world.is_some() && self.screen == Screen::InGame {
+            let player = self.player;
+            self.restore(save);
+            self.player = player;
+            return;
+        }
+        self.challenge = save.challenge;
+        self.difficulty = save.difficulty;
+        if !(same_map && self.loading.is_some()) {
+            let (map, title) = (save.map.clone(), save.title.clone());
+            self.start_loading(ctx, &map, &title);
+        }
+        self.pending_save = self.loading.is_some().then(|| Box::new(save));
     }
 
     /// Poll network events regardless of which screen is open.
@@ -1466,16 +1615,28 @@ impl App {
                     self.net.notice = Some((e.clone(), true));
                     self.toast(e);
                     self.net.role = Role::Idle;
+                    self.net.host_file = None;
                 }
                 HostIn::JoinRequest {
                     name,
                     active_mod,
                     fingerprint: guest_fp,
-                    reply,
-                } => {
-                    let answer = self.accept_guest(&name, active_mod.as_deref(), &guest_fp);
-                    let _ = reply.send(answer);
-                }
+                    door,
+                } => match self.accept_guest(&name, active_mod.as_deref(), &guest_fp) {
+                    Ok((player, snapshot_gz)) => {
+                        if let Role::Hosting { tx, .. } = &self.net.role {
+                            let _ = tx.send(HostOut::Admit {
+                                door,
+                                player,
+                                snapshot_gz,
+                            });
+                        }
+                    }
+                    Err(why) => {
+                        let _ = door.answer.send(Err(why));
+                    }
+                },
+                HostIn::LostTrack(player) => self.net_send_snapshot(Some(player)),
                 HostIn::GuestCamera(player, [x, y, dist]) => {
                     self.as_player(player, |a| {
                         a.camera.target.x = x;
@@ -1537,31 +1698,14 @@ impl App {
                             player: slot,
                             status,
                             connected,
-                            buffer,
-                            queued_changes,
                             ..
                         } = &mut self.net.role
                         {
                             *slot = player;
                             *connected = true;
                             *status = format!("Connected as player {player}");
-                            buffer.clear();
-                            queued_changes.clear();
                         }
-                        let same_map = self.world.is_some()
-                            && self.screen == Screen::InGame
-                            && self.map_path == save.map
-                            && self.active_mod == save.active_mod;
-                        if same_map {
-                            self.restore(save);
-                            self.player = player;
-                        } else {
-                            self.challenge = save.challenge;
-                            self.difficulty = save.difficulty;
-                            let (map, title) = (save.map.clone(), save.title.clone());
-                            self.start_loading(ctx, &map, &title);
-                            self.pending_save = self.loading.is_some().then(|| Box::new(save));
-                        }
+                        self.enter_world(ctx, save);
                     }
                     Err(e) => {
                         self.net.notice = Some((e, true));
@@ -1570,21 +1714,15 @@ impl App {
                 },
                 GuestIn::Snapshot(gz) => {
                     if let Ok(save) = Self::decode_snapshot(&gz) {
-                        let keep_cam = self.camera;
-                        let keep_sel = self.selected;
-                        let keep_persons = self.selected_persons.clone();
-                        let keep_player = self.player;
-                        if self.world.is_some() && self.screen == Screen::InGame {
-                            self.restore(save);
-                            self.camera = keep_cam;
-                            self.selected = keep_sel;
-                            self.selected_persons = keep_persons;
-                            self.player = keep_player;
-                            if let Role::Guest { buffer, .. } = &mut self.net.role {
-                                buffer.clear();
+                        let camera = self.camera;
+                        let chosen = self.selected_ids();
+                        let there = self.map_path == save.map;
+                        self.enter_world(ctx, save);
+                        if there && self.screen == Screen::InGame {
+                            self.camera = camera;
+                            for id in chosen {
+                                self.select_also(id, true);
                             }
-                        } else {
-                            self.pending_save = Some(Box::new(save));
                         }
                     }
                 }
@@ -1616,8 +1754,7 @@ impl App {
                     } else {
                         self.net.notice = Some((reason.clone(), true));
                         self.toast(reason);
-                        self.net.role = Role::Idle;
-                        self.player = 0;
+                        self.leave_host();
                     }
                 }
             }
@@ -1670,21 +1807,14 @@ impl App {
             }
             _ => return Err("host is not accepting players".into()),
         };
-        // Bring any already-watching guests up to this exact moment first
-        self.flush_host_changes();
-        let gz = self.snapshot_bytes()?;
-        let seeded = self.seed_sent_world();
+        let gz = self.fresh_snapshot()?;
         let label = if name.trim().is_empty() {
             format!("Player {player}")
         } else {
             name.trim().chars().take(24).collect()
         };
-        if let Role::Hosting {
-            guests, sent_world, ..
-        } = &mut self.net.role
-        {
+        if let Role::Hosting { guests, .. } = &mut self.net.role {
             guests.push((player, label.clone()));
-            **sent_world = seeded;
         }
         self.as_player(player, |_| {});
         self.toast(format!("{label} joined the game"));
