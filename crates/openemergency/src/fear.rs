@@ -15,7 +15,7 @@ const FLEE_RANGE: f32 = 500.0;
 const FIRE: usize = 1;
 pub const SHOT: usize = 2;
 /// So much strength goes in a second for every degree that is too hot.
-const BURNS: f32 = 0.08;
+const BURNS: f32 = 0.03;
 
 /// What frightens somebody and what does not.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -114,7 +114,7 @@ impl App {
                     if heat > stands * 0.25 {
                         from = Some(at.truncate());
                     }
-                    if too_much > 0.0 && p.health.hurt((too_much * BURNS).min(150.0) * step) {
+                    if too_much > 0.0 && p.health.hurt((too_much * BURNS).min(80.0) * step) {
                         p.stop();
                         p.ambient = false;
                         p.busy_anim = None;

@@ -340,7 +340,11 @@ impl App {
                 Some(at)
             }
             Kind::CarAccident => self.car_accident(i),
-            Kind::CarDefect => self.car_on_fire(i),
+            Kind::CarDefect => {
+                let fuse = e.number("averagetimetillexplode", 90.0);
+                let fuse = fuse * (0.5 + self.random());
+                self.car_on_fire(i, fuse)
+            }
             Kind::CarTheft => {
                 let cars: Vec<u32> = self
                     .vehicles
@@ -703,7 +707,7 @@ impl App {
     }
 
     /// A parked car that burns, and blows up when nobody comes.
-    fn car_on_fire(&mut self, i: &mut Incident) -> Option<V2> {
+    fn car_on_fire(&mut self, i: &mut Incident, fuse: f32) -> Option<V2> {
         let cars: Vec<(u32, V2)> = self
             .fires
             .objects
@@ -715,6 +719,7 @@ impl App {
             .collect();
         let (car, at) = self.any_of(&cars)?;
         self.fires.ignite(car as i64, false);
+        self.fires.set_fuse(car as i64, fuse);
         i.fires.push(car);
         // the driver got out in time
         if let Some(p) = self.walkable_near(at, 400.0) {

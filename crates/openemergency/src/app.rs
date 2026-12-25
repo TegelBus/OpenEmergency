@@ -2198,12 +2198,44 @@ impl App {
         };
         let nav = world.nav_for(self.vehicles[vi].asset.mover);
         let spot = if stays {
-            self.vehicles[vi].place_beside(nav, to, &self.vehicles)
+            let lies = |t: &&things::Thing| !t.gone && !t.hidden && t.is_vehicle();
+            let wrecks = self.things.list.iter().filter(lies);
+            let wrecks: Vec<_> = wrecks
+                .map(|t| (t.center().truncate(), t.radius()))
+                .collect();
+            self.vehicles[vi].place_beside(nav, to, &self.vehicles, &wrecks)
         } else {
             to
         };
         let v = &mut self.vehicles[vi];
         v.drive_to(nav, spot) || spot != to && v.drive_to(nav, to)
+    }
+
+    /// The turn into its place was too sharp for a long vehicle: the last
+    /// few metres go slowly, turning as it goes.
+    fn squeezes_in(&mut self, vi: usize) -> bool {
+        let v = &self.vehicles[vi];
+        let Some(Action::Move(to)) = v.actions.current else {
+            return false;
+        };
+        let (from, left) = (v.position, v.position.distance(to));
+        if !v.selectable || v.flies || v.on_rails || v.wreck || !(80.0..600.0).contains(&left) {
+            return false;
+        }
+        let Some(world) = self.world.clone() else {
+            return false;
+        };
+        // a garage door is narrow, but there is a way through
+        let nav = &world.nav_person;
+        let steps = (left / 40.0).ceil();
+        let open = (1..=steps as usize).all(|n| nav.is_free(from.lerp(to, n as f32 / steps)));
+        let berth = |o: &Vehicle| v.berth(o);
+        let taken = |o: &Vehicle| o.id != v.id && o.takes_up(to, berth(o));
+        if !open || self.vehicles.iter().any(taken) {
+            return false;
+        }
+        self.vehicles[vi].shunts = Some((to, to + (to - from)));
+        true
     }
 
     /// Is somebody about to get into this vehicle?
@@ -2463,8 +2495,14 @@ impl App {
             let v = &mut self.vehicles[vi];
             let finished = match &v.actions.current {
                 None => true,
+                Some(Action::Move(_)) if v.shunts.is_some() => v.shunt(dt),
                 Some(Action::Move(_)) | Some(Action::MoveToObject(_)) => !v.is_moving(),
                 Some(Action::Wait(t)) => v.actions.elapsed >= *t,
+                // straight in front of its place in the garage, say
+                Some(Action::TurnTo(p)) if v.bucket.is_none() && !v.flies && !v.on_rails => {
+                    let p = *p;
+                    !v.is_moving() && v.turn_on_the_spot(p, dt)
+                }
                 Some(Action::TurnTo(_) | Action::TurnToObject(_)) if v.bucket.is_some() => {
                     let to = match v.actions.current {
                         Some(Action::TurnTo(p)) => Some(p),
@@ -2525,11 +2563,16 @@ impl App {
                 }
                 _ => true,
             };
-            if !finished {
+            if !finished || self.squeezes_in(vi) {
                 continue;
             }
             let v = &mut self.vehicles[vi];
             let (id, before) = (v.id, v.actions.current.take());
+            // it stands straight now, on purpose
+            let straight = match before {
+                Some(Action::TurnTo(at)) => Some(at),
+                _ => None,
+            };
             if let Some(a) = before {
                 self.has_ended(id, &a);
             }
@@ -2606,7 +2649,12 @@ impl App {
                 Action::Move(p) => {
                     // not on top of another one, unless it only passes by
                     let last = !matches!(v.actions.queue.front(), Some(Action::Move(_)));
-                    self.drive_beside(vi, *p, last);
+                    let near = v.position.distance(*p) < 600.0;
+                    if let Some(facing) = straight.filter(|_| near) {
+                        v.shunts = Some((*p, facing));
+                    } else {
+                        self.drive_beside(vi, *p, last);
+                    }
                 }
                 Action::MoveToObject(t) => {
                     let me = self.vehicles[vi].transform.w_axis.truncate();

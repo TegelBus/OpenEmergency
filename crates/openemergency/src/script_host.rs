@@ -1037,6 +1037,18 @@ impl ScriptWorld<'_> {
                         x.id as i64 == who || !x.on_foot() || x.position.distance(p) > 45.0
                     }))
         };
+        // its own place in a row of parked ones is fine as it is
+        let fits = vehicle.is_some_and(|i| {
+            let me = &self.vehicles[i];
+            nav.is_free(at)
+                && self
+                    .vehicles
+                    .iter()
+                    .all(|v| v.id == me.id || !v.takes_up(at, me.berth(v)))
+        });
+        if fits {
+            return Some(at);
+        }
         let step = if vehicle.is_some() { 60.0 } else { 45.0 };
         crate::units::nearest_place(at, reach, step, clear)
     }

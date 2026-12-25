@@ -75,6 +75,35 @@ impl App {
             let [x, y] = i.at;
             return Some((id.map_or(FLOOR_ID, i64::from), Vec3::new(x, y, 0.0)));
         }
+        // what burns in the first event that is a fire, and beside it
+        if matches!(what, "fire" | "kerb") {
+            let all = self.street.incidents.iter();
+            let id = all.flat_map(|i| &i.fires).next().copied()? as i64;
+            let at = self.fires.nearest_fire(id, from.extend(0.0))?;
+            if what == "fire" {
+                return Some((id, at));
+            }
+            let nav = &self.world.as_ref()?.nav;
+            let far = |p: V2| p.distance(at.truncate()) > 1100.0;
+            return Some((
+                FLOOR_ID,
+                nav.nearest_where(at.truncate(), far)?.extend(at.z),
+            ));
+        }
+        // who the first event is about, and the car they are stuck in
+        if matches!(what, "victim" | "culprit" | "crash") {
+            let i = self.street.incidents.first()?;
+            let id = *match what {
+                "culprit" => i.culprits.first()?,
+                _ => i.patients.first()?,
+            };
+            let p = self.persons.iter().find(|p| p.id == id)?;
+            if what == "crash" {
+                let v = p.trapped_in?;
+                return Some((v as i64, self.place_of(v)?.w_axis.truncate()));
+            }
+            return Some((id as i64, p.center()));
+        }
         // whoever needs a doctor most nearby
         if what == "patient" {
             let hurt = self.persons.iter().filter(|p| p.is_down() && p.role != 2);
@@ -783,6 +812,33 @@ impl App {
                     self.camera.target = at;
                     self.camera.distance = 1100.0;
                     String::new()
+                }
+                None => "not found".into(),
+            },
+            // how hot it is there, and what makes it so
+            "heat" => match self.play_find(rest) {
+                Some((_, at)) => {
+                    let z = self
+                        .world
+                        .as_ref()
+                        .map_or(at.z, |w| w.map.top_at(at.x, at.y));
+                    let all: Vec<_> = self.fires.points.iter().filter(|p| p.active()).collect();
+                    let near = all.iter().min_by(|a, b| {
+                        let far = |p: &&&crate::fire::FirePoint| p.world.distance(at);
+                        far(a).total_cmp(&far(b))
+                    });
+                    format!(
+                        "{:?}, {} points burn, nearest {:?}",
+                        self.fires.heat_at(at.truncate().extend(z + 90.0)),
+                        all.len(),
+                        near.map(|p| (
+                            p.world.round(),
+                            p.inner,
+                            p.outer,
+                            p.temp,
+                            p.material.max_temp
+                        ))
+                    )
                 }
                 None => "not found".into(),
             },

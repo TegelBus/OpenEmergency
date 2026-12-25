@@ -147,6 +147,9 @@ pub struct Vehicle {
     pub held_up: f32,
     /// Seconds it has stood waiting for crew that is about to get in.
     pub for_crew: f32,
+    /// The last bit into its place, often backwards, and what it keeps
+    /// facing meanwhile.
+    pub shunts: Option<(Vec2, Vec2)>,
     /// Told to turn around.
     pub turn_round: bool,
     /// A helicopter.
@@ -325,6 +328,7 @@ impl Vehicle {
             held: 0.0,
             held_up: 0.0,
             for_crew: 0.0,
+            shunts: None,
             turn_round: false,
             flies,
             altitude: 0.0,
@@ -426,9 +430,25 @@ impl Vehicle {
         }
     }
 
+    /// How far to stay from the side of this other one: close side by side
+    /// only with the own ones, as in a garage.
+    pub fn berth(&self, other: &Vehicle) -> f32 {
+        match other.selectable {
+            true => self.asset.size.y * 0.5,
+            false => self.asset.size.x * 0.5,
+        }
+    }
+
     /// Where to go for `to`: next to whoever stands there already or is on
-    /// the way to that spot.
-    pub fn place_beside(&self, nav: &NavGrid, to: Vec2, others: &[Vehicle]) -> Vec2 {
+    /// the way to that spot. `wrecks`: places and sizes of others that lie
+    /// around.
+    pub fn place_beside(
+        &self,
+        nav: &NavGrid,
+        to: Vec2,
+        others: &[Vehicle],
+        wrecks: &[(Vec2, f32)],
+    ) -> Vec2 {
         let spot = if nav.is_free(to) {
             to
         } else {
@@ -436,10 +456,17 @@ impl Vehicle {
         };
         let half = self.asset.size.truncate() * 0.5;
         let others = || others.iter().filter(|v| v.id != self.id);
-        if !others().any(|v| v.takes_up(spot, half.y)) {
+        let on = |p: Vec2| {
+            wrecks
+                .iter()
+                .any(|(at, r)| at.distance(p) < r * 0.7 + half.y)
+        };
+        let hits = |p: Vec2| wrecks.iter().any(|(at, r)| at.distance(p) < r + half.x);
+        if !others().any(|v| v.takes_up(spot, self.berth(v))) && !on(to) {
             return to;
         }
-        let clear = |p| nav.is_free(p) && !others().any(|v| v.takes_up(p, half.x * 0.7));
+        let clear =
+            |p| nav.is_free(p) && !hits(p) && !others().any(|v| v.takes_up(p, half.x + 20.0));
         nearest_place(spot, 2000.0, 60.0, clear).unwrap_or(to)
     }
 
@@ -452,12 +479,30 @@ impl Vehicle {
         self.transports = of(self.asset.transports, beds);
     }
 
+    /// One step of the last bit; true once it is there.
+    pub fn shunt(&mut self, dt: f32) -> bool {
+        const SPEED: f32 = 150.0;
+        let Some((to, facing)) = self.shunts else {
+            return true;
+        };
+        let left = to - self.position;
+        let step = left.clamp_length_max(SPEED * dt);
+        self.position += step;
+        self.wheel_spin += Vec2::from_angle(self.heading).dot(step) / 35.0;
+        self.turn_on_the_spot(facing, dt);
+        if left.length() <= SPEED * dt {
+            self.shunts = None;
+        }
+        self.shunts.is_none()
+    }
+
     pub fn stop(&mut self) {
+        self.shunts = None;
         self.path.clear();
         self.next = 0;
     }
 
-    /// A bulldozer turns where it stands; true when it looks at `to`.
+    /// It turns where it stands; true when it looks at `to`.
     pub fn turn_on_the_spot(&mut self, to: Vec2, dt: f32) -> bool {
         let d = to - self.position;
         let left = wrap_angle(d.y.atan2(d.x) - self.heading);

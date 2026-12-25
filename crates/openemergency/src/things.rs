@@ -116,6 +116,13 @@ impl Thing {
         (a + b) * 0.5
     }
 
+    /// A car that lies around: nobody can drive it.
+    pub fn is_vehicle(&self) -> bool {
+        self.prototype
+            .to_lowercase()
+            .contains("prototypes/vehicles/")
+    }
+
     pub fn radius(&self) -> f32 {
         let b = self.bounds;
         Vec2::new(b[3] - b[0], b[4] - b[1]).length() * 0.5

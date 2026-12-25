@@ -21,6 +21,8 @@ pub const OBJECT_ID_BASE: u32 = 1_000_000;
 const SMOKE_TIME: f32 = 25.0;
 /// Longest that cooling something lasts, seconds.
 const WET_TIME: f32 = 90.0;
+/// Cars burn so many seconds and then go up.
+const FUSE: f32 = 90.0;
 /// How long it lasts where a fire has just been put out.
 const SOAKED: f32 = 45.0;
 
@@ -69,6 +71,8 @@ pub struct FirePoint {
     /// Seconds burned (weighted by `temp`).
     pub burned: f32,
     pub burned_out: bool,
+    /// Of a car or person of the map that goes its own way: nothing is here.
+    elsewhere: bool,
     emitters: Vec<Emitter>,
     large_on: bool,
     smoke_left: f32,
@@ -298,6 +302,7 @@ impl Fires {
             p
         };
         for (index, obj) in world.map.objects.iter().enumerate() {
+            let elsewhere = oe_assets::world::is_actor(obj);
             let transform = Mat4::from_translation(Vec3::from(obj.position))
                 * Mat4::from_mat3(oe_assets::world::rotation_from_rows(&obj.rotation));
             let Some(proto) = load(&obj.prototype) else {
@@ -375,6 +380,7 @@ impl Fires {
                     large_on: false,
                     smoke_left: 0.0,
                     wet: 0.0,
+                    elsewhere,
                 });
             }
             // a vehicle without fire points burns as a whole
@@ -410,6 +416,7 @@ impl Fires {
                         large_on: false,
                         smoke_left: 0.0,
                         wet: 0.0,
+                        elsewhere,
                     });
                 }
             }
@@ -580,8 +587,10 @@ impl Fires {
 
     /// Nothing of it burned out: somebody was in time.
     pub fn unharmed(&self, id: i64) -> bool {
-        self.object(id)
-            .is_some_and(|o| o.points.iter().all(|&p| !self.points[p].burned_out))
+        self.object(id).is_some_and(|o| {
+            let mut all = o.points.iter().map(|&p| &self.points[p]);
+            all.all(|p| !p.burned_out && !p.elsewhere)
+        })
     }
 
     pub fn any_burning(&self) -> bool {
@@ -632,7 +641,7 @@ impl Fires {
                 break;
             }
             let p = &mut self.points[p];
-            if p.burned_out {
+            if p.burned_out || p.elsewhere {
                 continue;
             }
             p.burning = true;
@@ -643,7 +652,14 @@ impl Fires {
         any
     }
 
-    /// Change the particle object with this id, if it is one.
+    /// It goes up in about so many seconds.
+    pub fn set_fuse(&mut self, id: i64, secs: f32) {
+        let Some(o) = self.object(id) else { return };
+        for p in o.points.clone() {
+            self.points[p].burned = FUSE - secs;
+        }
+    }
+
     /// How hot it is at `at`, and where that comes from.
     pub fn heat_at(&self, at: Vec3) -> Option<(f32, Vec3)> {
         // some materials burn at a million degrees
@@ -655,8 +671,10 @@ impl Fires {
             .filter(|p| p.active())
             .filter_map(|p| {
                 let far = (p.world.distance(at) - BODY).max(0.0);
-                let near = 1.0 - far / (p.outer + p.inner * 0.5).max(1.0);
-                let heat = p.material.max_temp.min(HOTTEST) * p.temp * near;
+                // full in the flames, and soon less outside them
+                let core = p.inner * 0.5;
+                let near = 1.0 - (far - core).max(0.0) / (p.outer - core).max(1.0);
+                let heat = p.material.max_temp.min(HOTTEST) * p.temp * near * near;
                 (near > 0.0).then_some((heat, p.world))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -670,6 +688,7 @@ impl Fires {
         known.map_or(PERSON, |m| m.heat_resistance)
     }
 
+    /// Change the particle object with this id, if it is one.
     pub fn map_effect(&mut self, id: i64, change: impl FnOnce(&mut MapEffect)) {
         let mut all = self.map_effects.iter_mut();
         if let Some(e) = all.find(|e| e.id as i64 == id) {
@@ -858,7 +877,7 @@ impl Fires {
             .filter(|o| {
                 !o.points.iter().any(|&p| {
                     let p = &self.points[p];
-                    p.burning || p.burned_out
+                    p.burning || p.burned_out || p.elsewhere
                 })
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
@@ -959,7 +978,7 @@ impl Fires {
                 .map(|p| (p.world, p.outer, p.material.force, p.temp, p.object))
                 .collect();
             for p in &mut self.points {
-                if p.burning || p.burned_out {
+                if p.burning || p.burned_out || p.elsewhere {
                     continue;
                 }
                 let mut gain = 0.0;
@@ -993,8 +1012,7 @@ impl Fires {
                 p.temp = (p.temp + dt / p.material.charge_time.max(5.0)).min(1.0);
                 p.burned += dt * p.temp;
                 let lasts = if p.material.explode {
-                    // cars burn a while and then go up
-                    90.0
+                    FUSE
                 } else {
                     p.material.burn_time.max(30.0)
                 };
