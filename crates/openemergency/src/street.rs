@@ -671,7 +671,16 @@ impl App {
             let Some(event) = self.street.params.choose(pick).cloned() else {
                 return;
             };
-            if pressure + event.worth <= limit && self.announce(&event).is_some() {
+            let duplicate_drowning = event.kind == crate::events::Kind::Drowning
+                && self
+                    .street
+                    .incidents
+                    .iter()
+                    .any(|i| i.tag.eq_ignore_ascii_case(event.tag));
+            if !duplicate_drowning
+                && pressure + event.worth <= limit
+                && self.announce(&event).is_some()
+            {
                 self.since_incident = 0.0;
                 return;
             }

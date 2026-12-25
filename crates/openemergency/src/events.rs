@@ -223,6 +223,7 @@ impl EventDef {
     fn often(&self) -> f32 {
         match self.kind {
             Kind::CarTheft => self.frequency.min(1.5),
+            Kind::Drowning => self.frequency.min(1.0),
             Kind::Lightning | Kind::TrafficJam => 0.0,
             _ => self.frequency,
         }
@@ -680,5 +681,16 @@ mod tests {
         let w = &p.climate[0];
         assert_eq!((w.fog, w.fog_color, w.flash), (0.3, [127.0; 3], 1.0));
         assert_eq!(w.next, [("cloudy".to_string(), 1.5)]);
+    }
+
+    #[test]
+    fn tames_luck_based_frequencies() {
+        let mode = r#"<freeplayparameters><events>
+            <EFPEventSuicideDrowning><Enabled value="1"/><AverageFrequency value="50.0"/></EFPEventSuicideDrowning>
+            <EFPEventCarTheft><Enabled value="1"/><AverageFrequency value="30.0"/></EFPEventCarTheft>
+        </events></freeplayparameters>"#;
+        let p = Params::parse("", mode);
+        assert_eq!(p.event("EFPEventSuicideDrowning").unwrap().often(), 1.0);
+        assert_eq!(p.event("EFPEventCarTheft").unwrap().often(), 1.5);
     }
 }
