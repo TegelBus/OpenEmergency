@@ -141,6 +141,7 @@ mod tests {
             task_type: 0,
             flags: 0,
             transports: 0,
+            seats: 0,
             mover: oe_assets::Mover::Land,
         }
     }
