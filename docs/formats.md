@@ -37,8 +37,30 @@ EMERGENCY 4 Deluxe/
 * Mods can add top-level folders that the base game does not have
   (e.g. `Objects/`, `Supervisor/` in 112 Egmond).
 * `e4mod.info`: UTF-16 XML, `<e4mod><mod name="" author="" comment="" /></e4mod>`.
-* `e4mod.key`: 4 bytes, purpose unknown 🟡 (`ce 16 f3 a2` for 112 Egmond).
-* `.e4mod` package (made by ModInstaller): ❌ not analysed yet. It is not a zip.
+* `e4mod.key`: 4 bytes, purpose unknown 🟡. The one in a package (`1d ed 6b be`
+  for 112 Egmond) is another than after installing with the original
+  ModInstaller (`ce 16 f3 a2`); OpenEmergency does not use it.
+
+### `.e4mod` packages ✅
+
+One file with a whole mod, read by `oe-formats/src/e4mod.rs`. All numbers are
+little-endian. A *text* is a u32 length (closing zero included) and
+Windows-1252 bytes.
+
+| what | value |
+|------|-------|
+| magic | `45 34 4D 50 00 01 01 00 00` (`E4MP`, …) |
+| text | name of the mod and of its folder in `Mods/` |
+| folder | the list of contents, see below |
+| u32 | `0` |
+| data | the packed files |
+
+A folder is: u32 count and the names of its folders; u32 count and for each
+file a text name, u32 offset in the package, u32 unpacked size; then for every
+folder its name once more and its own list.
+
+A file is a row of blocks: u32 packed size, u32 unpacked size (at most 65535),
+zlib stream. Empty files have none.
 
 Implemented in `oe-vfs`.
 

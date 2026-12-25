@@ -4,6 +4,7 @@
 //! owned copy of the game. No original code or assets are included.
 
 pub mod e4m;
+pub mod e4mod;
 pub mod e4p;
 pub mod eft;
 pub mod emitter;

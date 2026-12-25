@@ -85,8 +85,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Campaign missions: scripts, cut scenes, briefing, win and lose, results and medals | ✅ |
 | Rounds in town between the missions | ✅ |
 | Working traffic lights, level crossings and trains | ✅ |
-| Installing an unpacked mod folder (Mods → Install mod folder, or `oe install`) | ✅ |
-| `.e4mod` packages | ⏳ |
+| Installing mods: `.e4mod` packages and unpacked folders (Mods screen, or `oe install`) | ✅ |
 
 Developer tools: a model viewer (Options → Model viewer) and the `oe`
 command-line tool.
@@ -160,7 +159,7 @@ $env:OE_GAME_DIR = "C:\Program Files (x86)\Steam\steamapps\common\EMERGENCY 4 De
 
 ```sh
 oe mods                                  # list installed mods
-oe install path/to/mod                   # copy an unpacked mod into Mods/
+oe install path/to/mod.e4mod             # install a mod (an unpacked folder works too)
 oe scan                                  # read every model of the base game
 oe scan --mod egmond                     # same, with a mod active
 oe api --mod egmond --out api-egmond.md  # which script functions a mod uses

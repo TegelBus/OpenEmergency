@@ -58,11 +58,12 @@ enum Command {
         #[command(flatten)]
         game: GameArgs,
     },
-    /// Install an unpacked mod folder into the game's Mods folder
+    /// Install an .e4mod package or an unpacked mod folder into Mods/
     Install {
         #[arg(long, env = "OE_GAME_DIR")]
         game: PathBuf,
-        folder: PathBuf,
+        /// The package or the folder
+        source: PathBuf,
     },
     /// Show what is inside a map (.e4m)
     Map {
@@ -130,8 +131,8 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Mods { game } => cmd_mods(&game),
-        Command::Install { game, folder } => {
-            let name = GameInstall::open(game)?.install_mod_folder(&folder)?;
+        Command::Install { game, source } => {
+            let name = GameInstall::open(game)?.install_mod(&source, &mut |_| ())?;
             println!("Installed {name}");
             Ok(())
         }

@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use oe_formats::e4mod::{unpack, Package};
 use oe_formats::modinfo::ModInfo;
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -28,6 +29,11 @@ pub enum VfsError {
     Unpack {
         path: PathBuf,
         source: oe_formats::packed::PackedError,
+    },
+    #[error("{path}: {source}")]
+    Package {
+        path: PathBuf,
+        source: oe_formats::e4mod::PackageError,
     },
     #[error("no Data folder found in {0}")]
     NoDataFolder(PathBuf),
@@ -346,6 +352,69 @@ impl GameInstall {
             .ok_or_else(not_a_mod)?
             .to_string_lossy()
             .into_owned();
+        self.put_in_place(name, |to| copy_dir(&from, to))
+    }
+
+    /// Unpack an `.e4mod` package into `Mods/`; returns the folder name.
+    /// `progress` hears how much is done, from 0 to 1.
+    pub fn install_mod_package(
+        &self,
+        source: &Path,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<String, VfsError> {
+        let wrong = |e| VfsError::Package {
+            path: source.to_path_buf(),
+            source: e,
+        };
+        let file = fs::File::open(source).map_err(|e| wrong(e.into()))?;
+        let mut file = io::BufReader::new(file);
+        let package = Package::read(&mut file).map_err(wrong)?;
+        let all = package.size().max(1);
+        self.put_in_place(package.name.clone(), |to| {
+            let io_error = |path: &Path, source: io::Error| VfsError::Io {
+                path: path.to_path_buf(),
+                source,
+            };
+            fs::create_dir_all(to).map_err(|e| io_error(to, e))?;
+            for folder in &package.folders {
+                let path = to.join(folder.iter().collect::<PathBuf>());
+                fs::create_dir_all(&path).map_err(|e| io_error(&path, e))?;
+            }
+            let mut done = 0;
+            for f in &package.files {
+                let path = to.join(f.path.iter().collect::<PathBuf>());
+                let out = fs::File::create(&path).map_err(|e| io_error(&path, e))?;
+                let mut out = io::BufWriter::new(out);
+                unpack(&mut file, f, &mut out).map_err(wrong)?;
+                // a full disk may only show here
+                out.into_inner()
+                    .map_err(|e| io_error(&path, e.into_error()))?;
+                done += f.size as u64;
+                progress(done as f32 / all as f32);
+            }
+            Ok(())
+        })
+    }
+
+    /// An `.e4mod` package or an unpacked folder.
+    pub fn install_mod(
+        &self,
+        source: &Path,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<String, VfsError> {
+        match source.is_file() {
+            true => self.install_mod_package(source, progress),
+            false => self.install_mod_folder(source),
+        }
+    }
+
+    /// Let `fill` make the folder of the mod `name`, under another name until
+    /// it is complete.
+    fn put_in_place(
+        &self,
+        name: String,
+        fill: impl FnOnce(&Path) -> Result<(), VfsError>,
+    ) -> Result<String, VfsError> {
         let mods = self.root.join("Mods");
         let target = mods.join(&name);
         if target.exists() {
@@ -354,7 +423,7 @@ impl GameInstall {
         let partial = mods.join(format!("{INSTALLING}{name}"));
         // left behind when an earlier copy was interrupted
         let _ = fs::remove_dir_all(&partial);
-        let result = copy_dir(&from, &partial).and_then(|()| {
+        let result = fill(&partial).and_then(|()| {
             fs::rename(&partial, &target).map_err(|source| VfsError::Io {
                 path: target.clone(),
                 source,
@@ -481,6 +550,20 @@ mod tests {
         write(&root.join("Mods/.installing-Half/Models/x.v3o"), b"");
         assert_eq!(game.mods().len(), 2);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_broken_package_leaves_nothing_behind() {
+        let root = temp_game();
+        let game = GameInstall::open(&root).unwrap();
+        // a file of ten bytes that are not there
+        let mut b = b"E4MP\x00\x01\x01\x00\x00\x04\0\0\0New\0".to_vec();
+        b.extend(b"\0\0\0\0\x01\0\0\0\x02\0\0\0a\0\xff\0\0\0\x0a\0\0\0");
+        write(&root.join("new.e4mod"), &b);
+        let r = game.install_mod(&root.join("new.e4mod"), &mut |_| ());
+        assert!(matches!(r, Err(VfsError::Package { .. })));
+        assert_eq!(fs::read_dir(root.join("Mods")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -3,6 +3,7 @@
 
 use crate::events::Difficulty;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, channel, Receiver};
 use std::sync::{Arc, Mutex};
 
@@ -122,6 +123,14 @@ struct ScreenshotJob {
 /// How high a patient lies on the stretcher.
 const STRETCHER_HEIGHT: f32 = 45.0;
 
+/// A mod on its way into the game folder.
+struct Installing {
+    root: PathBuf,
+    result: mpsc::Receiver<Result<String, String>>,
+    /// How far a package is unpacked.
+    percent: Option<Arc<AtomicU32>>,
+}
+
 pub struct App {
     gl: Option<Arc<glow::Context>>,
     game: Option<GameInstall>,
@@ -150,7 +159,7 @@ pub struct App {
     screen: Screen,
     message: Option<(String, Color32)>,
     /// A mod being copied into the game folder, and that game folder.
-    installing: Option<(PathBuf, mpsc::Receiver<Result<String, String>>)>,
+    installing: Option<Installing>,
 
     loading: Option<Loading>,
     world: Option<Arc<WorldAsset>>,
@@ -897,31 +906,50 @@ impl App {
         }
     }
 
-    fn install_mod(&mut self, ctx: &egui::Context) {
+    /// `package`: an `.e4mod` file, not an unpacked folder.
+    fn install_mod(&mut self, ctx: &egui::Context, package: bool) {
         let Some(game) = self.game.clone() else {
             return;
         };
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("Unpacked mod folder")
-            .pick_folder()
-        else {
+        let picked = match package {
+            true => rfd::FileDialog::new()
+                .set_title("Mod package")
+                .add_filter("Emergency 4 mod", &["e4mod", "E4MOD"])
+                .pick_file(),
+            false => rfd::FileDialog::new()
+                .set_title("Unpacked mod folder")
+                .pick_folder(),
+        };
+        let Some(source) = picked else {
             return;
         };
         let (tx, rx) = mpsc::channel();
-        self.installing = Some((game.root.clone(), rx));
+        let percent = Arc::new(AtomicU32::new(0));
+        self.installing = Some(Installing {
+            root: game.root.clone(),
+            result: rx,
+            percent: package.then(|| percent.clone()),
+        });
         self.message = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(game.install_mod_folder(&dir).map_err(|e| e.to_string()));
+            let mut progress = |done: f32| {
+                let now = (done * 100.0) as u32;
+                if percent.swap(now, Relaxed) != now {
+                    ctx.request_repaint();
+                }
+            };
+            let result = game.install_mod(&source, &mut progress);
+            let _ = tx.send(result.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
     }
 
     fn poll_install(&mut self) {
-        let Some((root, rx)) = &self.installing else {
+        let Some(Installing { root, result, .. }) = &self.installing else {
             return;
         };
-        let result = match rx.try_recv() {
+        let result = match result.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err("installing stopped".to_string()),
@@ -991,24 +1019,32 @@ impl App {
         self.poll_install();
         let active = self.active_mod.clone();
         let installing = self.installing.is_some();
+        let percent = self.installing.as_ref().and_then(|i| i.percent.as_ref());
+        let percent = percent.map(|p| p.load(Relaxed));
         let message = self.message.clone();
-        let mut install = false;
+        let mut install = None;
         let (back, choice) = Self::page(ui, "Mods", |ui| {
             ui.label(
                 RichText::new(
-                    "Pick the mod to play. Mods from the original ModInstaller are listed too; \
-                     .e4mod packages still need that installer.",
+                    "Pick the mod to play. A downloaded mod (.e4mod) can be installed right here.",
                 )
                 .color(Color32::GRAY),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                install = ui
-                    .add_enabled(!installing, egui::Button::new("Install mod folder…"))
-                    .clicked();
+                for (text, package) in [("Install .e4mod…", true), ("Install mod folder…", false)]
+                {
+                    let button = ui.add_enabled(!installing, egui::Button::new(text));
+                    if button.clicked() {
+                        install = Some(package);
+                    }
+                }
                 if installing {
                     ui.spinner();
-                    ui.label("Copying the mod…");
+                    ui.label(match percent {
+                        Some(p) => format!("Installing the mod… {p}%"),
+                        None => "Copying the mod…".to_string(),
+                    });
                 } else if let Some((text, color)) = &message {
                     ui.label(RichText::new(text).color(*color));
                 }
@@ -1053,9 +1089,9 @@ impl App {
             }
             choice
         });
-        if install {
+        if let Some(package) = install {
             let ctx = ui.ctx().clone();
-            self.install_mod(&ctx);
+            self.install_mod(&ctx, package);
         }
         if let Some(c) = choice {
             self.select_mod(c);
