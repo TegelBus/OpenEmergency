@@ -131,7 +131,8 @@ impl App {
             let i = self.street.incidents.first()?;
             let id = *match what {
                 "culprit" => i.culprits.first()?,
-                _ => i.patients.first()?,
+                // or whose body it is
+                _ => i.patients.first().or(i.repairs.first())?,
             };
             let p = self.persons.iter().find(|p| p.id == id)?;
             if what == "crash" {
@@ -594,7 +595,9 @@ impl App {
                 let at = target.map_or(Vec3::ZERO, |t| t.1);
                 match target {
                     // the host has to say when it is not possible
-                    Some((id, at)) if self.is_guest() => self.aim_command(name, id, at),
+                    Some((id, at)) if self.is_guest() || name.starts_with("alarm") => {
+                        self.aim_command(name, id, at)
+                    }
                     _ => self.run_command(name, target.map(|t| t.0), at),
                 }
                 .to_string()
@@ -790,6 +793,63 @@ impl App {
                 let crew = None;
                 self.call(players::CallFor::Send { unit, crew, to })
                     .to_string()
+            }
+            // vehicles that stand in each other, or on somebody who lies there
+            "overlap" => {
+                let there = |v: &&Vehicle| !v.hidden && v.loaded_on.is_none() && v.flight.is_none();
+                let all: Vec<&Vehicle> = self.vehicles.iter().filter(there).collect();
+                // how deep the box of `v` reaches over `at`, a little inside its edges
+                let over = |v: &Vehicle, at: Vec3| {
+                    let p = v.transform.inverse().transform_point3(at) - v.asset.center;
+                    let half = v.asset.size * 0.5 - Vec3::splat(15.0);
+                    (half.x - p.x.abs()).min(half.y - p.y.abs())
+                };
+                let edge = |v: &Vehicle| -> Vec<Vec3> {
+                    let half = v.asset.size * 0.5;
+                    let steps = [-1.0f32, -0.5, 0.0, 0.5, 1.0];
+                    let all = steps.iter().flat_map(|x| steps.map(|y| (*x, y)));
+                    all.map(|(x, y)| {
+                        let p = v.asset.center + Vec3::new(half.x * x, half.y * y, 0.0);
+                        v.transform.transform_point3(p)
+                    })
+                    .collect()
+                };
+                let mut out = Vec::new();
+                for (i, a) in all.iter().enumerate() {
+                    for b in &all[i + 1..] {
+                        if !(a.selectable || b.selectable)
+                            || a.position.distance(b.position) > 2000.0
+                        {
+                            continue;
+                        }
+                        let one = edge(a).into_iter().map(|p| over(b, p));
+                        let deep = one.chain(edge(b).into_iter().map(|p| over(a, p)));
+                        let deep = deep.fold(0.0, f32::max);
+                        if deep > 0.0 {
+                            let still =
+                                |v: &Vehicle| if v.is_moving() { "drives" } else { "stands" };
+                            out.push(format!(
+                                "{} {} {} in {} {} {} by {deep:.0} cm at {}",
+                                a.id,
+                                a.unit,
+                                still(a),
+                                b.id,
+                                b.unit,
+                                still(b),
+                                a.position.round()
+                            ));
+                        }
+                    }
+                }
+                for p in self.persons.iter().filter(|p| p.is_down() && p.on_foot()) {
+                    for v in all.iter().filter(|v| p.trapped_in != Some(v.id)) {
+                        let deep = over(v, p.position.extend(v.transform.w_axis.z));
+                        if deep > 0.0 && p.carried_by.is_none() {
+                            out.push(format!("{} {} on {} by {deep:.0} cm", v.id, v.unit, p.id));
+                        }
+                    }
+                }
+                format!("{}\n    {}", out.len(), out.join("\n    "))
             }
             "dismiss" => match me {
                 Some(id) => self.call(players::CallFor::Home(id)).to_string(),

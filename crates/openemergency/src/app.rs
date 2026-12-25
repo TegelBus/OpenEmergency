@@ -2366,18 +2366,64 @@ impl App {
             return false;
         };
         let nav = world.nav_for(self.vehicles[vi].asset.mover);
-        let spot = if stays {
-            let lies = |t: &&things::Thing| !t.gone && !t.hidden && t.is_vehicle();
-            let wrecks = self.things.list.iter().filter(lies);
-            let wrecks: Vec<_> = wrecks
-                .map(|t| (t.center().truncate(), t.radius()))
-                .collect();
-            self.vehicles[vi].place_beside(nav, to, &self.vehicles, &wrecks)
-        } else {
-            to
+        if !stays {
+            return self.vehicles[vi].drive_to(nav, to);
+        }
+        let mut wrecks = self.lying_about();
+        let way = (0..5).find_map(|_| {
+            let spot = self.vehicles[vi].place_beside(nav, to, &self.vehicles, &wrecks);
+            if self.vehicles[vi].drive_to(nav, spot) {
+                return Some(spot);
+            }
+            // no way there: not that one
+            wrecks.push((spot, 0.0));
+            None
+        });
+        let Some(spot) = way else {
+            return self.vehicles[vi].drive_to(nav, to);
         };
-        let v = &mut self.vehicles[vi];
-        v.drive_to(nav, spot) || spot != to && v.drive_to(nav, to)
+        // now that it is known from where it comes: not into the others
+        for _ in 0..3 {
+            let Some(end) = self.vehicles[vi].better_end(nav, &self.vehicles, &wrecks) else {
+                break;
+            };
+            if !self.vehicles[vi].drive_to(nav, end) {
+                return self.vehicles[vi].drive_to(nav, spot);
+            }
+        }
+        true
+    }
+
+    /// Places and sizes of what a vehicle should not stop on: wrecks, and
+    /// people who can't get out of the way.
+    fn lying_about(&self) -> Vec<(V2, f32)> {
+        let wrecks = self.things.list.iter();
+        let wrecks = wrecks.filter(|t| !t.gone && !t.hidden && t.is_vehicle());
+        let wrecks = wrecks.map(|t| (t.center().truncate(), t.radius()));
+        let lying = self.persons.iter();
+        let lying = lying.filter(|p| p.is_down() && p.on_foot() && p.carried_by.is_none());
+        wrecks.chain(lying.map(|p| (p.position, 90.0))).collect()
+    }
+
+    /// Almost there: did others take the place in the meantime?
+    fn look_for_room(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let wrecks = self.lying_about();
+        for vi in 0..self.vehicles.len() {
+            let v = &self.vehicles[vi];
+            let near = v.destination().map(|d| d.distance(v.position));
+            let stays = matches!(v.actions.current, Some(Action::Move(_)))
+                && !matches!(v.actions.queue.front(), Some(Action::Move(_)));
+            if !stays || v.ambient || !near.is_some_and(|d| (150.0..900.0).contains(&d)) {
+                continue;
+            }
+            let nav = world.nav_for(v.asset.mover);
+            if let Some(end) = v.better_end(nav, &self.vehicles, &wrecks) {
+                self.vehicles[vi].drive_to(nav, end);
+            }
+        }
     }
 
     /// The turn into its place was too sharp for a long vehicle: the last
@@ -2401,6 +2447,14 @@ impl App {
         let berth = |o: &Vehicle| v.berth(o);
         let taken = |o: &Vehicle| o.id != v.id && o.takes_up(to, berth(o));
         if !open || self.vehicles.iter().any(taken) {
+            return false;
+        }
+        // it stopped beside its place on purpose
+        let half = v.asset.size.x * 0.5;
+        let on = |(at, r): &(V2, f32)| at.distance(to) < r + half;
+        if v.stands_in(to, (to - from).to_angle(), &self.vehicles)
+            || self.lying_about().iter().any(on)
+        {
             return false;
         }
         self.vehicles[vi].shunts = Some((to, to + (to - from)));
@@ -3537,6 +3591,7 @@ impl App {
         self.crossings_step(dt);
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world, dt);
+        self.look_for_room();
         self.update_street(dt);
         self.frighten(dt);
         self.foes(dt);
@@ -3923,7 +3978,9 @@ impl App {
             let Some(carrier) = self.persons[i].carried_by else {
                 continue;
             };
-            let place = self.persons.iter().find(|c| c.id == carrier).map(|c| {
+            // who falls lets go
+            let able = |c: &&Person| c.id == carrier && !c.is_down();
+            let place = self.persons.iter().find(able).map(|c| {
                 let up = c.basket.map(|_| c.transform.w_axis.z);
                 (c.position, c.heading, c.house, up, c.in_water)
             });

@@ -254,6 +254,25 @@ pub fn nearest_place(
     })
 }
 
+/// Middle, half the size and heading of a box on the ground.
+type Footing = (Vec2, Vec2, f32);
+
+/// Do two boxes on the ground overlap?
+fn meet(a: Footing, b: Footing) -> bool {
+    let axes = |f: Footing| {
+        let x = Vec2::from_angle(f.2);
+        [x, x.perp()]
+    };
+    let reach = |f: Footing, along: Vec2| {
+        let [x, y] = axes(f);
+        f.1.x * x.dot(along).abs() + f.1.y * y.dot(along).abs()
+    };
+    let d = b.0 - a.0;
+    let all = axes(a).into_iter().chain(axes(b));
+    all.into_iter()
+        .all(|n| d.dot(n).abs() < reach(a, n) + reach(b, n))
+}
+
 impl Vehicle {
     /// Of the taxi, bus, press and so on kind (`VT_TAXI` … `VT_TV_HELI`).
     pub fn is_civil(&self) -> bool {
@@ -413,12 +432,60 @@ impl Vehicle {
         if self.hidden || self.loaded_on.is_some() {
             return false;
         }
-        let (at, heading) = match self.path[self.next.min(self.path.len())..] {
+        let (at, heading) = self.will_stand();
+        self.reaches(at, heading, p, margin)
+    }
+
+    /// Where it stands at the end of its way, and which way it looks then.
+    fn will_stand(&self) -> (Vec2, f32) {
+        match self.path[self.next.min(self.path.len())..] {
             [] => (self.position, self.heading),
             [to] => (to, (to - self.position).to_angle()),
             [.., before, to] => (to, (to - before).to_angle()),
-        };
-        self.reaches(at, heading, p, margin)
+        }
+    }
+
+    /// The box around it when it stands `at` a place: middle, half the size
+    /// (`more` on all sides) and heading.
+    fn stands_on(&self, at: Vec2, heading: f32, more: f32) -> Footing {
+        let middle = at + Vec2::from_angle(heading).rotate(self.asset.center.truncate());
+        (middle, self.asset.size.truncate() * 0.5 + more, heading)
+    }
+
+    /// Would it stand in one of the others at `at`? In a garage they are
+    /// parked side by side, whatever way they came in: next to one that looks
+    /// the same way is fine.
+    pub fn stands_in(&self, at: Vec2, heading: f32, others: &[Vehicle]) -> bool {
+        others.iter().any(|o| {
+            if o.id == self.id || o.hidden || o.loaded_on.is_some() || o.flight.is_some() {
+                return false;
+            }
+            let (there, looks) = o.will_stand();
+            if there.distance(at) > self.asset.size.x + o.asset.size.x {
+                return false;
+            }
+            let theirs = o.stands_on(there, looks, 0.0);
+            [heading, looks]
+                .iter()
+                .all(|h| meet(self.stands_on(at, *h, 10.0), theirs))
+        })
+    }
+
+    /// The way it takes ends inside somebody else: a better end for it.
+    pub fn better_end(
+        &self,
+        nav: &NavGrid,
+        others: &[Vehicle],
+        wrecks: &[(Vec2, f32)],
+    ) -> Option<Vec2> {
+        let (at, heading) = self.will_stand();
+        if !self.is_moving() || !self.stands_in(at, heading, others) {
+            return None;
+        }
+        let half = self.asset.size.x * 0.5;
+        let hits = |p: Vec2| wrecks.iter().any(|(at, r)| at.distance(p) < r + half);
+        let clear = |p| nav.is_free(p) && !hits(p) && !self.stands_in(p, heading, others);
+        nearest_place(at, 2500.0, 60.0, clear)
     }
 
     /// The same for where it is right now.
@@ -1176,6 +1243,19 @@ pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boxes_meet_when_they_overlap() {
+        let a = (Vec2::ZERO, Vec2::new(400.0, 125.0), 0.0);
+        // side by side, behind each other, across
+        assert!(!meet(a, (Vec2::new(0.0, 260.0), a.1, 0.0)));
+        assert!(meet(a, (Vec2::new(0.0, 240.0), a.1, 0.0)));
+        assert!(meet(a, (Vec2::new(700.0, 100.0), a.1, 0.0)));
+        assert!(!meet(a, (Vec2::new(810.0, 0.0), a.1, 0.0)));
+        let across = std::f32::consts::FRAC_PI_2;
+        assert!(meet(a, (Vec2::new(0.0, 500.0), a.1, across)));
+        assert!(!meet(a, (Vec2::new(0.0, 540.0), a.1, across)));
+    }
 
     #[test]
     fn points_beside_the_car_cannot_be_reached() {
