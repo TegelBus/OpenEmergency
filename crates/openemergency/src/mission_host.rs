@@ -126,6 +126,7 @@ impl ScriptWorld<'_> {
             ("Mission", "EndCutScene") => {
                 self.mission.cut_scene = false;
                 self.mission.bars = false;
+                self.mission.pursuit = Default::default();
                 let from = self.mission.view.unwrap_or(*self.view);
                 match self.mission.before.take() {
                     // the player goes on from here, unless the script says so
@@ -244,11 +245,44 @@ impl ScriptWorld<'_> {
                 }
                 Value::Bool(c.is_some())
             }
-            // the camera stays where it is
-            (
-                "Camera",
-                "FollowTarget" | "StartCamShake" | "Rotate" | "SetShakingEnabled" | "StopFollow",
-            ) => Value::Void,
+            ("Camera", "FollowTarget") => {
+                let goal = self.mission.flight.take().map(|f| f.goal());
+                self.mission.pursuit = mission::Pursuit {
+                    goal,
+                    follow: Some(id_at(args, 0)),
+                    ..Default::default()
+                };
+                Value::Void
+            }
+            ("Camera", "LookAtTarget") => {
+                self.mission.pursuit.look = Some(id_at(args, 0));
+                Value::Void
+            }
+            ("Camera", "Rotate") => {
+                // so many degrees, and how fast
+                self.mission.pursuit.turn = float(args, 0);
+                self.mission.pursuit.speed = float(args, 3);
+                Value::Void
+            }
+            ("Camera", "StopFollow") => {
+                self.mission.pursuit = Default::default();
+                Value::Void
+            }
+            ("Camera", "StartCamShake") => {
+                let takes = float(args, 0).max(0.1);
+                self.mission.shake = Some(mission::Shake {
+                    left: takes,
+                    takes,
+                    strength: float(args, 1),
+                });
+                Value::Void
+            }
+            ("Camera", "SetShakingEnabled") => {
+                if !yes(args, 0) {
+                    self.mission.shake = None;
+                }
+                Value::Void
+            }
 
             ("Weather", "SetFogColor") => {
                 let c = self.mission.weather.fog_color.get_or_insert([128.0; 3]);
@@ -1218,7 +1252,7 @@ impl ScriptWorld<'_> {
             "GetOBBCollision" => Value::Bool(true),
             "IsPhysicsObjectFloating" => {
                 let mut all = self.mission.bodies.iter();
-                Value::Bool(all.any(|b| i64::from(b.id) == id && b.resting))
+                Value::Bool(all.any(|b| i64::from(b.id) == id && b.wet))
             }
             // on the way there, not back
             "IsForwardOnPath" => Value::Bool(true),
@@ -1646,6 +1680,7 @@ impl ScriptWorld<'_> {
         Some(match name {
             "EnablePhysicsSimulation" | "EnablePhysics" => {
                 let frozen = args.get(1).is_some_and(|v| v.truthy());
+                self.things.free_house(me, self.world);
                 let b = self.mission.body(me);
                 b.frozen = frozen;
                 b.resting = false;
@@ -1669,14 +1704,21 @@ impl ScriptWorld<'_> {
                 Value::Bool(all.find(|b| b.id == me).is_none_or(|b| b.frozen))
             }
             "ApplyForce" => {
-                // a push; how heavy things are is not known here
                 let push = args.last().and_then(vec3)?;
-                let push = push.clamp_length_max(900.0);
+                let push = (push * 100.0 / self.mass_of(id)).clamp_length_max(900.0);
+                // off its middle it turns as well
+                let arm = self.things.get(id).map(|t| {
+                    let (low, high) = t.extent(&t.transform);
+                    let at = args.get(1).and_then(vec3).unwrap_or(t.center());
+                    let r = (high - low).max_element().max(20.0);
+                    (at - t.center()).clamp_length_max(r) / (r * r)
+                });
                 let b = self.mission.body(me);
                 b.frozen = false;
                 b.resting = false;
                 b.velocity += push;
-                b.spin += Vec3::new(-push.y, push.x, 0.0) * 0.006;
+                b.spin += arm.map_or(Vec3::ZERO, |a| a.cross(push) * 6.0);
+                b.spin = b.spin.clamp_length_max(6.0);
                 Value::Void
             }
             "SetPhysicsVelocity" => {
@@ -1705,9 +1747,14 @@ impl ScriptWorld<'_> {
             | "SetCollisionResponseByForces"
             | "ActivateOBBCollision"
             | "SetPhysicsStatic"
-            | "SetPhysicsFriction"
-            | "SetFloatage" => Value::Void,
-            "GetPhysicsMass" => Value::Float(1000.0),
+            | "SetPhysicsFriction" => Value::Void,
+            "SetFloatage" => {
+                let b = self.mission.body(me);
+                b.floatage = Some(float(args, 0));
+                b.resting = false;
+                Value::Void
+            }
+            "GetPhysicsMass" => Value::Float(self.mass_of(id) as f64),
             "RelativeToWorldPosition" => {
                 let m = self.things.get(id).map(|t| t.transform);
                 let p = args.first().and_then(vec3)?;
@@ -1717,6 +1764,23 @@ impl ScriptWorld<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// About how many kilograms something weighs, going by its size.
+    fn mass_of(&self, id: i64) -> f32 {
+        const CUBIC_METER: f32 = 300.0;
+        let size = match self.find(id) {
+            Ent::Person(_) => return 75.0,
+            Ent::Vehicle(i) => self.vehicles[i].asset.size,
+            _ => match self.things.get(id) {
+                Some(t) => {
+                    let b = t.bounds;
+                    Vec3::new(b[3] - b[0], b[4] - b[1], b[5] - b[2])
+                }
+                None => return 1000.0,
+            },
+        };
+        (size.x * size.y * size.z / 1e6 * CUBIC_METER).max(5.0)
     }
 
     fn move_thing(&mut self, id: i64, p: Vec3) {

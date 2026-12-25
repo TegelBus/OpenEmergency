@@ -707,14 +707,23 @@ impl Person {
             .transform_point3(Vec3::Z * self.asset.height * 0.5)
     }
 
-    pub fn draw(&self, scene: &mut FrameScene, selected: bool) {
+    /// Where something is that this person holds.
+    pub fn grip(&self) -> Option<glam::Mat4> {
+        Some(self.transform * self.asset.hand(&self.pose())?)
+    }
+
+    fn pose(&self) -> oe_assets::person::Pose {
         let anim = self.asset.animation(self.anim).or_else(|| {
             self.asset
                 .animation(if self.moving { "walk" } else { "idle" })
         });
         let posed = self.posed == Some(self.anim) || self.stance == Some(self.anim);
         let once = posed && self.asset.plays_once(self.anim);
-        let pose = self.asset.pose(anim, self.anim_time, !once);
+        self.asset.pose(anim, self.anim_time, !once)
+    }
+
+    pub fn draw(&self, scene: &mut FrameScene, selected: bool) {
+        let pose = self.pose();
         scene.skinned.push(SkinnedModel {
             model: self.asset.model.clone(),
             surfaces: self.asset.skin(&pose),

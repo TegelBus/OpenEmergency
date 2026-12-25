@@ -98,6 +98,8 @@ pub struct WorldAsset {
     pub scenery: Vec<Scenery>,
     /// Houses: index into `map.objects`, and their models in `instances`.
     pub buildings: Vec<(usize, std::ops::Range<usize>)>,
+    /// Parts of houses with a name, which scripts can move.
+    pub pieces: Vec<Piece>,
     /// Map objects that are actors in the game (named vehicles, persons):
     /// indices into `map.objects`. They are not part of `instances`.
     pub actors: Vec<usize>,
@@ -304,6 +306,7 @@ struct ProtoInfo {
 }
 
 struct PartInfo {
+    name: String,
     prototype: String,
     local: Mat4,
     group: String,
@@ -311,7 +314,18 @@ struct PartInfo {
     id: i32,
 }
 
+/// A part of a house that has a name of its own.
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub name: String,
+    pub prototype: String,
+    pub transform: Mat4,
+    /// Its models in `WorldAsset::instances`.
+    pub instances: std::ops::Range<usize>,
+}
+
 struct Loader<'a> {
+    pieces: Vec<Piece>,
     vfs: &'a Vfs,
     textures: TextureCache,
     protos: HashMap<String, Option<Arc<ProtoInfo>>>,
@@ -398,6 +412,7 @@ impl Loader<'_> {
                         let m =
                             Mat4::from_translation(Vec3::from(p.position)) * Mat4::from_mat3(rot);
                         PartInfo {
+                            name: p.name,
                             prototype: p.prototype,
                             local: m,
                             group: p.group,
@@ -543,6 +558,14 @@ impl Loader<'_> {
             let from = out.len();
             let t = transform * part.local;
             self.place(&part.prototype, t, 1, out, &mut blockers);
+            if !part.name.is_empty() && part.door.is_none() {
+                self.pieces.push(Piece {
+                    name: part.name.clone(),
+                    prototype: part.prototype.clone(),
+                    transform: t,
+                    instances: from..out.len(),
+                });
+            }
             match part.group.as_str() {
                 "Walls" => walls.extend(from..out.len()),
                 "Ceiling" => out[from..]
@@ -643,6 +666,7 @@ pub fn load_world(
     // A whole map can use hundreds of textures; keep memory in check.
     textures.max_size = 1024;
     let mut loader = Loader {
+        pieces: Vec::new(),
         vfs,
         textures,
         protos: HashMap::new(),
@@ -859,6 +883,7 @@ pub fn load_world(
         instances,
         scenery,
         buildings,
+        pieces: loader.pieces,
         actors,
         houses,
         lamps: loader.lamps,
@@ -1216,16 +1241,82 @@ pub fn triangulate(points: &[[f32; 3]]) -> Vec<u32> {
     out
 }
 
+/// Corners and triangles of what an outline encloses, also when it crosses
+/// itself.
+pub fn cover(points: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let n = points.len();
+    let edges: Vec<([f32; 3], [f32; 3])> = (0..n)
+        .map(|i| (points[i], points[(i + 1) % n]))
+        .map(|(a, b)| if a[1] <= b[1] { (a, b) } else { (b, a) })
+        .collect();
+    // bands in which no edge begins, ends or crosses another
+    let mut levels: Vec<f32> = points.iter().map(|p| p[1]).collect();
+    for (i, (a, b)) in edges.iter().enumerate() {
+        for (c, d) in &edges[i + 1..] {
+            let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+            let k = r[0] * s[1] - r[1] * s[0];
+            if k.abs() < 1e-3 {
+                continue;
+            }
+            let q = [c[0] - a[0], c[1] - a[1]];
+            let t = (q[0] * s[1] - q[1] * s[0]) / k;
+            let u = (q[0] * r[1] - q[1] * r[0]) / k;
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                levels.push(a[1] + r[1] * t);
+            }
+        }
+    }
+    levels.sort_by(f32::total_cmp);
+    levels.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    let at = |(a, b): &([f32; 3], [f32; 3]), y: f32| {
+        let t = ((y - a[1]) / (b[1] - a[1]).max(1e-6)).clamp(0.0, 1.0);
+        [a[0] + (b[0] - a[0]) * t, y, a[2] + (b[2] - a[2]) * t]
+    };
+    let mut bands: Vec<[[f32; 3]; 4]> = Vec::new();
+    let mut size = 0.0;
+    for l in levels.windows(2) {
+        let (low, high) = (l[0], l[1]);
+        let mid = (low + high) * 0.5;
+        let mut across: Vec<_> = edges
+            .iter()
+            .filter(|(a, b)| a[1] <= mid && b[1] > mid)
+            .collect();
+        across.sort_by(|a, b| at(a, mid)[0].total_cmp(&at(b, mid)[0]));
+        for pair in across.chunks(2) {
+            let [l, r] = pair else { continue };
+            size += (at(r, mid)[0] - at(l, mid)[0]) * (high - low);
+            bands.push([at(l, low), at(r, low), at(r, high), at(l, high)]);
+        }
+    }
+    // fewer and larger triangles do as well for most outlines
+    let simple = triangulate(points);
+    let covered: f32 = simple
+        .chunks(3)
+        .map(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| points[i as usize]);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5
+        })
+        .sum();
+    if (covered - size).abs() <= size * 0.001 {
+        return (points.to_vec(), simple);
+    }
+    let corners = bands.iter().flatten().copied().collect();
+    let quads = (0..bands.len() as u32).map(|i| i * 4);
+    let triangles = quads.flat_map(|i| [i, i + 1, i + 2, i, i + 2, i + 3]);
+    (corners, triangles.collect())
+}
+
 fn water_mesh(map: &Map) -> (Vec<[f32; 8]>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     for area in map.areas.iter().filter(|a| a.is_water()) {
         let base = vertices.len() as u32;
-        for p in &area.points {
+        let (corners, triangles) = cover(&area.points);
+        for p in &corners {
             let z = p[2] + area.height;
             vertices.push([p[0], p[1], z, 0.0, 0.0, 1.0, p[0] / 1000.0, p[1] / 1000.0]);
         }
-        indices.extend(triangulate(&area.points).into_iter().map(|i| i + base));
+        indices.extend(triangles.into_iter().map(|i| i + base));
     }
     (vertices, indices)
 }
@@ -1262,6 +1353,26 @@ mod tests {
             })
             .sum();
         assert!((area - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn an_outline_that_crosses_itself_is_covered_once() {
+        // an hourglass: two triangles of 1 each
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+        ];
+        let (corners, tris) = cover(&pts);
+        let area: f32 = tris
+            .chunks(3)
+            .map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| corners[i as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum();
+        assert!((area - 2.0).abs() < 1e-3, "{area}");
     }
 
     #[test]

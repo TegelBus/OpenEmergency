@@ -15,6 +15,7 @@
 //!   the other, and sends whoever came back to the station;
 //! - `nav <what>` draws where vehicles (`#`: not) and persons (`+`: only
 //!   they) can go there;
+//! - `timer <name>` lets a timer of the mission go off, or lists them
 //! - `event <tag>` lets something happen (free play), `burn <what>` sets
 //!   something on fire, `hurt <what>` injures somebody, `time <hh:mm>`.
 //!
@@ -573,6 +574,16 @@ impl App {
                 }
                 all.dedup();
                 all.join(", ")
+            }
+            // the timers of the mission; one of them goes off now
+            "timer" => {
+                let all = &mut self.state.timers;
+                if let Some(t) = all.iter_mut().find(|t| t.name.eq_ignore_ascii_case(rest)) {
+                    t.left = 0.0;
+                    return format!("{} goes off", t.name);
+                }
+                let all: Vec<_> = all.iter().map(|t| (&t.name, t.left as i32)).collect();
+                format!("{all:?}")
             }
             // an event of free play, by its tag
             "event" => {

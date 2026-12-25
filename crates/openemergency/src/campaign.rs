@@ -1,10 +1,10 @@
 //! The campaign: which missions there are, their texts, and how a mission's
 //! script is run. (Part of `App`.)
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use super::*;
-use crate::mission::{fall, Event, MissionState, View};
+use crate::mission::{fall, Event, MissionState, Mover, View};
 use crate::persons::MAX_LIFE;
 use oe_formats::e4m::Trigger;
 use oe_formats::modinfo::decode_text;
@@ -122,14 +122,6 @@ pub(super) struct Outcome {
     pub money: i64,
 }
 
-/// Something without wheels or legs of its own that follows a path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Mover {
-    points: Vec<Vec3>,
-    next: usize,
-    speed: f32,
-}
-
 /// The mission being played.
 pub struct MissionRun {
     program: Program,
@@ -137,7 +129,6 @@ pub struct MissionRun {
     pub info: CampaignMission,
     trigger_wait: f32,
     state_wait: f32,
-    movers: BTreeMap<u32, Mover>,
     /// What the script was told already.
     pub(super) known: Option<super::news::Known>,
     /// Problems already reported.
@@ -152,7 +143,6 @@ pub struct MissionRun {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedRun {
     memory: Memory,
-    movers: BTreeMap<u32, Mover>,
 }
 
 /// One unit of a script's speed, in the map's units per second.
@@ -249,7 +239,6 @@ impl App {
             info,
             trigger_wait: 0.0,
             state_wait: 2.0,
-            movers: BTreeMap::new(),
             known: None,
             errors: BTreeSet::new(),
             outcome: None,
@@ -263,7 +252,6 @@ impl App {
     pub(super) fn save_run(&self) -> Option<SavedRun> {
         self.run.as_ref().map(|r| SavedRun {
             memory: Memory::of(&r.program, &r.instance),
-            movers: r.movers.clone(),
         })
     }
 
@@ -271,7 +259,6 @@ impl App {
     pub(super) fn resume_run(&mut self, saved: SavedRun) {
         if let Some(r) = &mut self.run {
             saved.memory.recall(&r.program, &mut r.instance);
-            r.movers = saved.movers;
             r.briefing = false;
         }
         // those of before the game was saved first
@@ -378,7 +365,21 @@ impl App {
             self.judge();
         }
         self.take_away();
-        if let (Some(v), Some(w)) = (self.state.view, &self.world) {
+        let mut state = std::mem::take(&mut self.state);
+        state.pursue(dt, self.view(), |id| {
+            let at = self.place_of(u32::try_from(id).ok()?)?;
+            Some(at.w_axis.truncate())
+        });
+        let shift = state.shaken(dt);
+        self.state = state;
+        if shift != Vec3::ZERO && self.state.view.is_none() {
+            self.camera.target += shift * 0.2;
+        }
+        let view = self.state.view.map(|mut v| {
+            v.eye += shift;
+            v
+        });
+        if let (Some(v), Some(w)) = (view, &self.world) {
             self.camera = v.camera(&w.map);
         }
     }
@@ -491,6 +492,18 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
+        // something fast may be past a trigger already
+        let mut ways = Vec::new();
+        for d in &self.dummies {
+            let from = self.state.places.insert(d.id, d.position);
+            let step = from.map_or(Vec3::ZERO, |f| d.position - f);
+            let n = match step.length() {
+                far if far > 5000.0 => 1,
+                far => 1 + (far / 60.0) as usize,
+            };
+            let at = |k: usize| d.position - step * (k as f32 / n as f32);
+            ways.push((d, (0..n).map(at).collect::<Vec<_>>()));
+        }
         let mut hits = Vec::new();
         for (i, t) in world.map.triggers.iter().enumerate() {
             if t.kind == 0 || self.state.quiet.contains(&t.name.to_lowercase()) {
@@ -517,8 +530,8 @@ impl App {
                 }
             }
             if kinds == 0 || on(Trigger::OBJECTS) {
-                for d in &self.dummies {
-                    if named(&d.name) && inside(d.position) {
+                for (d, way) in &ways {
+                    if named(&d.name) && way.iter().any(|p| inside(*p)) {
                         hits.push((i, d.id));
                     }
                 }
@@ -547,16 +560,17 @@ impl App {
                 continue;
             }
             let id = b.id;
-            let Some((at, foot, center)) = self
-                .things
-                .get(id as i64)
-                .map(|t| (t.transform, t.foot(&t.transform), t.center()))
-            else {
+            let Some((at, foot, center, tall)) = self.things.get(id as i64).map(|t| {
+                let (low, high) = t.extent(&t.transform);
+                let foot = t.foot(&t.transform);
+                (t.transform, foot, t.center(), high.z - low.z)
+            }) else {
                 b.resting = true;
                 continue;
             };
             let ground = world.map.height_at(center.x, center.y);
-            let new = fall(b, at, foot, ground, dt);
+            let water = world.map.water_at(center.x, center.y).map(|w| (w, tall));
+            let new = fall(b, at, foot, ground, water, dt);
             if b.resting {
                 self.things.put(id as i64, new);
             } else {
@@ -568,17 +582,21 @@ impl App {
             };
             let (low, high) = t.extent(&new);
             let touches = |a: Vec3, z: Vec3| low.cmple(z).all() && high.cmpge(a).all();
-            for d in &mut self.dummies {
-                if d.id == id {
-                    d.position = new.w_axis.truncate();
+            if let Some(d) = self.dummies.iter_mut().find(|d| d.id == id) {
+                d.position = new.w_axis.truncate();
+            }
+            // everything with a name of its own
+            for other in self.dummies.iter().map(|d| d.id) {
+                if other == id || b.hit.contains(&other) {
                     continue;
                 }
-                let Some(o) = self.things.get(d.id as i64).filter(|o| !o.hidden) else {
+                let house = self.things.house(other, &world);
+                let there = self.things.get(other as i64).or(house.as_ref());
+                let Some(o) = there.filter(|o| !o.hidden && !o.gone) else {
                     continue;
                 };
-                let (a, z) = o.extent(&o.transform);
-                if touches(a, z) && b.hit.insert(d.id) {
-                    events.push(Event::Collision(id, d.id));
+                if t.touches(&new, o) && b.hit.insert(other) {
+                    events.push(Event::Collision(id, other));
                 }
             }
             for p in self.persons.iter().filter(|p| p.on_foot() && !p.hidden) {
@@ -660,30 +678,30 @@ impl App {
             p.running = speed.map_or(self.state.fleeing.contains(&id), |s| s >= 2.0);
             return;
         }
-        if let Some(run) = &mut self.run {
-            let mover = Mover {
-                points,
-                next: 0,
-                speed: speed.unwrap_or(6.0).max(1.0) * SPEED,
-            };
-            run.movers.insert(id, mover);
-        }
+        let mover = Mover {
+            points,
+            next: 0,
+            speed: speed.unwrap_or(6.0).max(1.0) * SPEED,
+        };
+        self.state.movers.insert(id, mover);
     }
 
     /// Move what follows a path without wheels of its own, and hear what is
     /// to happen with those at the end of theirs.
     fn move_along(&mut self, dt: f32) {
         let mut done = Vec::new();
-        let mut movers = match &mut self.run {
-            Some(r) => std::mem::take(&mut r.movers),
-            None => return,
-        };
+        let mut movers = std::mem::take(&mut self.state.movers);
         movers.retain(|id, m| {
             if !self.state.followers.contains_key(id) {
                 return false;
             }
             if self.state.paused.contains(id) {
                 return true;
+            }
+            // nothing but gravity and pushes moves it now
+            if self.state.bodies.iter().any(|b| b.id == *id) {
+                self.state.followers.remove(id);
+                return false;
             }
             let Some(at) = self.place_of(*id) else {
                 return false;
@@ -725,9 +743,7 @@ impl App {
                 done.push(*id);
             }
         }
-        if let Some(run) = &mut self.run {
-            run.movers.extend(movers);
-        }
+        self.state.movers.extend(movers);
         done.sort_unstable();
         done.dedup();
         for id in done {
@@ -737,8 +753,7 @@ impl App {
 
     /// Whoever moves along a path without legs or wheels.
     pub(super) fn moved_things(&self) -> Vec<u32> {
-        let run = self.run.iter();
-        run.flat_map(|r| r.movers.keys().copied()).collect()
+        self.state.movers.keys().copied().collect()
     }
 
     /// `SetPausePath`: they wait on their way.
@@ -1118,6 +1133,7 @@ impl App {
             (efficiency * 100.0) as i32
         );
         self.state.view = None;
+        self.state.pursuit = Default::default();
         let Some(run) = &mut self.run else { return };
         run.outcome = Some(Outcome {
             won,

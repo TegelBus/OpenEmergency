@@ -75,6 +75,27 @@ impl Thing {
         (low, high)
     }
 
+    /// Would it touch `other` if it were placed with `m`?
+    pub fn touches(&self, m: &Mat4, other: &Thing) -> bool {
+        let (a, b) = (self.corners(m), other.corners(&other.transform));
+        let sides = [
+            m.x_axis,
+            m.y_axis,
+            other.transform.x_axis,
+            other.transform.y_axis,
+        ];
+        let sides = sides.map(|s| Vec3::new(s.x, s.y, 0.0));
+        // two boxes are apart if there is a direction in which they are
+        std::iter::once(Vec3::Z).chain(sides).all(|d| {
+            let reach = |c: &[Vec3; 8]| {
+                let all = c.iter().map(|p| p.dot(d));
+                all.fold((f32::MAX, f32::MIN), |r, x| (r.0.min(x), r.1.max(x)))
+            };
+            let (a, b) = (reach(&a), reach(&b));
+            a.0 <= b.1 && b.0 <= a.1
+        })
+    }
+
     /// Height of its lowest point when placed with `m`.
     pub fn foot(&self, m: &Mat4) -> f32 {
         let points = self.models.iter().flat_map(|(model, local)| {
@@ -167,6 +188,60 @@ impl Thing {
     }
 }
 
+/// The parts of houses with a name get ids from here on.
+pub const PIECE_ID_BASE: u32 = 1_800_000;
+
+type Models = Vec<(Arc<ModelAsset>, Mat4)>;
+
+/// These instances of the map, as seen from something with `back` as the
+/// way back to its origin.
+fn models_of(world: &WorldAsset, which: impl Iterator<Item = usize>, back: Mat4) -> Models {
+    which
+        .map(|n| {
+            let i = &world.instances[n];
+            let m = Mat4::from_cols_array(&i.transform);
+            (world.models[i.model].clone(), back * m)
+        })
+        .collect()
+}
+
+/// Something of the map that stands where it was built.
+fn solid(id: u32, prototype: &str, at: Mat4, instances: Range<usize>, models: Models) -> Thing {
+    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    for (m, local) in &models {
+        let b = m.bounds;
+        for i in 0..8 {
+            let pick = |bit: usize| b[bit + 3 * (i >> bit & 1)];
+            let p = local.transform_point3(Vec3::new(pick(0), pick(1), pick(2)));
+            low = low.min(p);
+            high = high.max(p);
+        }
+    }
+    if models.is_empty() {
+        (low, high) = (Vec3::ZERO, Vec3::ZERO);
+    }
+    Thing {
+        id,
+        prototype: prototype.to_string(),
+        flags: 0,
+        bounds: [low.x, low.y, low.z, high.x, high.y, high.z],
+        transform: at,
+        on: None,
+        turned: Mat4::IDENTITY,
+        gone: false,
+        hidden: false,
+        moved: false,
+        changed: false,
+        blown: 1.0,
+        pose: None,
+        playing: false,
+        models,
+        instances,
+        blocks: Vec::new(),
+        script: Default::default(),
+    }
+}
+
 #[derive(Default)]
 pub struct Things {
     /// Objects whose special lights a script switched on.
@@ -226,7 +301,45 @@ impl Things {
                 script: Default::default(),
             });
         }
+        for (n, p) in world.pieces.iter().enumerate() {
+            let back = p.transform.inverse();
+            things.push(solid(
+                PIECE_ID_BASE + n as u32,
+                &p.prototype,
+                p.transform,
+                p.instances.clone(),
+                models_of(world, p.instances.clone(), back),
+            ));
+        }
         things
+    }
+
+    /// A house of the map as if it were a thing that can move.
+    pub fn house(&self, id: u32, world: &WorldAsset) -> Option<Thing> {
+        let instances = self
+            .houses
+            .get(&id)
+            .filter(|_| self.index(id as i64).is_none())?;
+        let o = world
+            .map
+            .objects
+            .get(id.checked_sub(OBJECT_ID_BASE)? as usize)?;
+        let at = Mat4::from_translation(Vec3::from(o.position))
+            * Mat4::from_mat3(oe_assets::world::rotation_from_rows(&o.rotation));
+        let back = at.inverse();
+        // parts that went their own way stay out of it
+        let ours = instances.clone().filter(|n| !self.hidden.contains(n));
+        let models = models_of(world, ours, back);
+        let mut t = solid(id, &o.prototype, at, instances.clone(), models);
+        t.hidden = self.unseen.contains(&id);
+        Some(t)
+    }
+
+    /// A house comes loose from the ground.
+    pub fn free_house(&mut self, id: u32, world: &WorldAsset) {
+        if let Some(t) = self.house(id, world) {
+            self.push(t);
+        }
     }
 
     fn push(&mut self, t: Thing) {
@@ -324,6 +437,14 @@ impl Things {
 
     /// Out of sight and out of the way, or back again (`Hide`, `Show`).
     pub fn show(&mut self, id: i64, on: bool) {
+        // with the parts that came loose
+        let house = u32::try_from(id).ok().and_then(|i| self.houses.get(&i));
+        if let Some(all) = house.cloned() {
+            let parts = self.list.iter_mut().filter(|t| t.id >= PIECE_ID_BASE);
+            for t in parts.filter(|t| t.moved && all.contains(&t.instances.start)) {
+                t.hidden = !on;
+            }
+        }
         if let Some(i) = self.index(id) {
             let t = &mut self.list[i];
             if t.hidden != on {

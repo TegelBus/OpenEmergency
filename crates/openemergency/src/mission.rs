@@ -95,6 +95,12 @@ impl View {
     }
 }
 
+impl Flight {
+    pub fn goal(&self) -> View {
+        self.to
+    }
+}
+
 /// The camera on its way.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flight {
@@ -102,6 +108,38 @@ pub struct Flight {
     to: View,
     time: f32,
     takes: f32,
+}
+
+/// Something without wheels or legs of its own that follows a path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mover {
+    pub points: Vec<Vec3>,
+    pub next: usize,
+    pub speed: f32,
+}
+
+/// The camera goes along with something, or keeps looking at it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pursuit {
+    pub follow: Option<i64>,
+    pub look: Option<i64>,
+    /// From what it follows to the camera, once that is known.
+    pub offset: Option<Vec3>,
+    /// The view it was on its way to; it ends up seeing the target like
+    /// that.
+    pub goal: Option<View>,
+    /// Degrees still to turn around it, and how many per second.
+    pub turn: f32,
+    pub speed: f32,
+}
+
+/// The camera shakes: seconds left, of how many, and how far.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Shake {
+    pub left: f32,
+    pub takes: f32,
+    pub strength: f32,
 }
 
 /// An object that falls, or would if it were let go.
@@ -114,6 +152,13 @@ pub struct Body {
     pub spin: Vec3,
     pub resting: bool,
     pub hit: BTreeSet<u32>,
+    /// How deep it lies in the water, from 0 to 1; more than that and it
+    /// sinks.
+    #[serde(default)]
+    pub floatage: Option<f32>,
+    /// It is in the water.
+    #[serde(default)]
+    pub wet: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -303,6 +348,8 @@ pub struct MissionState {
     pub points: BTreeMap<String, bool>,
     pub view: Option<View>,
     pub flight: Option<Flight>,
+    pub pursuit: Pursuit,
+    pub shake: Option<Shake>,
     /// Where the camera was before the cut scene.
     pub before: Option<View>,
     /// Comments for when an objective is reached.
@@ -325,6 +372,11 @@ pub struct MissionState {
     pub keep_at_end: BTreeSet<usize>,
     /// Who follows which path.
     pub followers: BTreeMap<u32, usize>,
+    /// Where things were when the triggers were last looked at.
+    #[serde(skip)]
+    pub places: BTreeMap<u32, Vec3>,
+    /// How far those without wheels or legs are.
+    pub movers: BTreeMap<u32, Mover>,
     /// Those told to wait on it.
     #[serde(default)]
     pub paused: BTreeSet<u32>,
@@ -385,13 +437,73 @@ impl MissionState {
                 spin: Vec3::ZERO,
                 resting: false,
                 hit: BTreeSet::new(),
+                floatage: None,
+                wet: false,
             });
             self.bodies.len() - 1
         });
         &mut self.bodies[i]
     }
 
+    /// Go along with what the camera follows; `at` tells where that is.
+    pub fn pursue(&mut self, dt: f32, now: View, at: impl Fn(i64) -> Option<Vec3>) {
+        if self.flight.is_some() {
+            return;
+        }
+        let p = &mut self.pursuit;
+        let (follow, look) = (p.follow.and_then(&at), p.look.and_then(&at));
+        if follow.is_none() && look.is_none() && p.turn == 0.0 {
+            return;
+        }
+        let mut v = self.view.unwrap_or(now);
+        let step = (p.speed.abs() * dt).min(p.turn.abs()) * p.turn.signum();
+        p.turn -= step;
+        v.yaw += step;
+        if let Some(f) = follow {
+            let turn = glam::Quat::from_rotation_z(step.to_radians());
+            let first = p.offset.is_none();
+            let mut offset = turn * p.offset.unwrap_or(v.eye - f);
+            if let Some(g) = &mut p.goal {
+                if first {
+                    g.eye -= f;
+                }
+                g.eye = turn * g.eye;
+                g.yaw += step;
+                let near = View { eye: offset, ..v };
+                let near = near.between(g, (dt * 2.0).min(1.0));
+                offset = near.eye;
+                (v.yaw, v.pitch) = (near.yaw, near.pitch);
+            }
+            p.offset = Some(offset);
+            v.eye = f + offset;
+        }
+        if let Some(d) = look.map(|l| l - v.eye).filter(|d| d.length() > 1.0) {
+            let to = View {
+                eye: v.eye,
+                yaw: d.y.atan2(d.x).to_degrees(),
+                pitch: (-d.z).atan2(d.truncate().length()).to_degrees(),
+            };
+            v = v.between(&to, (dt * 3.0).min(1.0));
+        }
+        self.view = Some(v);
+    }
+
+    /// How far the camera is from its place because it shakes.
+    pub fn shaken(&mut self, dt: f32) -> Vec3 {
+        let Some(s) = &mut self.shake else {
+            return Vec3::ZERO;
+        };
+        s.left -= dt;
+        let k = (s.left / s.takes).clamp(0.0, 1.0) * s.strength;
+        let t = s.left * 40.0;
+        if s.left <= 0.0 {
+            self.shake = None;
+        }
+        Vec3::new(t.sin(), (t * 1.3).cos(), (t * 0.7).sin()) * k
+    }
+
     pub fn fly(&mut self, from: View, to: View, takes: f32) {
+        self.pursuit = Pursuit::default();
         self.view = Some(from);
         self.flight = Some(Flight {
             from,
@@ -538,9 +650,45 @@ pub fn count_persons(name: &str, persons: &[Person]) -> Option<i64> {
 
 /// One step of falling: the new place, and whether it lies on the ground.
 /// `low` is how far below its origin the object reaches.
-pub fn fall(body: &mut Body, at: Mat4, foot: f32, ground: f32, dt: f32) -> Mat4 {
+///
+/// `water` is how high that stands there, and how tall the body is.
+pub fn fall(
+    body: &mut Body,
+    at: Mat4,
+    foot: f32,
+    ground: f32,
+    water: Option<(f32, f32)>,
+    dt: f32,
+) -> Mat4 {
     const GRAVITY: f32 = 981.0;
-    body.velocity.z -= GRAVITY * dt;
+    /// Things float quite deep, unless a script knows better.
+    const DEEP: f32 = 0.7;
+    body.wet = water.is_some_and(|w| foot < w.0 && w.0 > ground);
+    match water.filter(|_| body.wet) {
+        Some((level, tall)) => {
+            let f = body.floatage.unwrap_or(DEEP);
+            let slower = (-2.0 * dt).exp();
+            body.velocity.x *= slower;
+            body.velocity.y *= slower;
+            body.spin *= slower;
+            let up = level - tall * f - foot;
+            if f >= 1.0 {
+                let sinks = -20.0 - 100.0 * (f - 1.0).min(2.0);
+                body.velocity.z += (sinks - body.velocity.z) * (4.0 * dt).min(1.0);
+            } else if up >= 0.0 {
+                body.velocity.z += (up * 4.0 - body.velocity.z * 3.0) * dt;
+            } else {
+                body.velocity.z -= (GRAVITY * 0.3 + body.velocity.z * 3.0) * dt;
+            }
+            if f < 1.0 && up.abs() < 6.0 && body.velocity.length() < 12.0 {
+                body.resting = true;
+                body.velocity = Vec3::ZERO;
+                body.spin = Vec3::ZERO;
+                return at;
+            }
+        }
+        None => body.velocity.z -= GRAVITY * dt,
+    }
     let step = body.velocity * dt;
     let turn = body.spin * dt;
     let (_, rotation, place) = at.to_scale_rotation_translation();
@@ -638,10 +786,31 @@ mod tests {
                 break;
             }
             let foot = at.w_axis.z - 20.0;
-            at = fall(b, at, foot, 0.0, 1.0 / 30.0);
+            at = fall(b, at, foot, 0.0, None, 1.0 / 30.0);
         }
         assert!(b.resting);
         assert!((at.w_axis.z - 20.0).abs() < 0.5);
         assert!(at.w_axis.x > 50.0);
+    }
+
+    #[test]
+    fn things_float_unless_they_are_too_heavy() {
+        let mut m = MissionState::new(true);
+        let mut end = |floatage: Option<f32>| {
+            let b = m.body(floatage.is_some() as u32);
+            b.floatage = floatage;
+            // a box of a meter that falls into water of ten meters deep
+            let mut at = Mat4::from_translation(Vec3::new(0.0, 0.0, 1100.0));
+            for _ in 0..3000 {
+                if !b.resting {
+                    let foot = at.w_axis.z;
+                    at = fall(b, at, foot, 0.0, Some((1000.0, 100.0)), 1.0 / 30.0);
+                }
+            }
+            at.w_axis.z
+        };
+        let z = end(None);
+        assert!((900.0..990.0).contains(&z), "{z}");
+        assert!(end(Some(1.1)) < 10.0);
     }
 }

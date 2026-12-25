@@ -3286,6 +3286,15 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
+            "SetObjectToEquipmentLocation" => {
+                let what = args.first().map_or(-1, |a| a.handle_id());
+                let grip = self.persons[i].grip();
+                let put = self.things.get(what).is_some();
+                if let (Some(at), true) = (grip, put) {
+                    self.things.put(what, at);
+                }
+                Value::Bool(put && grip.is_some())
+            }
             "SetEquipment" => {
                 self.persons[i].equipment = args.first().map_or(0, |v| v.as_int());
                 Value::Void

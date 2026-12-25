@@ -1610,6 +1610,18 @@ impl App {
                 lamp: None,
             });
         }
+        for (i, p) in world.pieces.iter().enumerate() {
+            self.dummies.push(script_host::Dummy {
+                id: crate::things::PIECE_ID_BASE + i as u32,
+                name: p.name.clone(),
+                position: p.transform.w_axis.truncate(),
+                script: Default::default(),
+                actions: Default::default(),
+                commands: Vec::new(),
+                barrier: None,
+                lamp: None,
+            });
+        }
         println!("{} named map objects", self.dummies.len());
     }
 
@@ -3577,7 +3589,8 @@ impl App {
                         Some(Action::Wait(t) | Action::Disappear(t)) => elapsed < *t,
                         Some(Action::UsePath(_)) => self.state.followers.contains_key(&id),
                         Some(Action::Glide { to, like, speed }) => {
-                            self.glide(id, *to, *like, *speed * step * 100.0)
+                            // 10 is 14.4 km/h, says a script of the game
+                            self.glide(id, *to, *like, *speed * step * 40.0)
                         }
                         _ => false,
                     };
