@@ -36,6 +36,7 @@ pub struct Sky {
     pub fog_color: Vec3,
     pub rain: f32,
     pub snow: f32,
+    pub hail: f32,
     pub storm: f32,
     pub flash: f32,
     /// Seconds, to move the rain with.
@@ -54,6 +55,7 @@ impl Default for Sky {
             fog_color: Vec3::ONE,
             rain: 0.0,
             snow: 0.0,
+            hail: 0.0,
             storm: 0.0,
             flash: 0.0,
             time: 0.0,

@@ -63,6 +63,8 @@ mod lessons;
 mod news;
 #[path = "play.rs"]
 mod play;
+#[path = "rarities.rs"]
+mod rarities;
 #[path = "rope.rs"]
 pub mod rope;
 #[path = "round.rs"]
@@ -207,6 +209,8 @@ pub struct App {
     /// How much more time there is between events than the game says:
     /// an index into `street::PACES`.
     pace: usize,
+    /// All events there are, also those a mod turned off.
+    everything: bool,
     difficulty: Difficulty,
     /// Free play until it gets too much.
     challenge: bool,
@@ -408,6 +412,7 @@ impl App {
             quiet: 0.0,
             since_incident: 0.0,
             pace: 0,
+            everything: false,
             difficulty: Default::default(),
             challenge: false,
             fleet: HashMap::new(),
@@ -521,6 +526,10 @@ impl App {
         if let Some(n) = pace.and_then(|n| n.parse::<usize>().ok()) {
             app.pace = n.min(street::PACES.len() - 1);
         }
+        let all = std::env::var("OE_ALL")
+            .ok()
+            .or_else(|| stored("all_events"));
+        app.everything = all.as_deref() == Some("true");
         app.fog = stored("fog").as_deref() != Some("false");
         app.shadows = stored("shadows").as_deref() != Some("false");
 
@@ -1208,6 +1217,21 @@ impl App {
                     ui.selectable_value(&mut self.pace, k, *name)
                         .on_hover_text(*what);
                 }
+            });
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("WHICH INCIDENTS (ENDLESS GAME)")
+                    .small()
+                    .strong()
+                    .color(Color32::GRAY),
+            );
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.everything, false, "As the game or mod chose")
+                    .on_hover_text("Many mods turn some kinds of incidents off.");
+                ui.selectable_value(&mut self.everything, true, "Everything")
+                    .on_hover_text(
+                        "Every kind there is, also those turned off, and zombies and fireworks on any day.",
+                    );
             });
             ui.add_space(16.0);
             ui.label(RichText::new("OTHER").small().strong().color(Color32::GRAY));
@@ -2115,10 +2139,9 @@ impl App {
         if let Some(v) = self.vehicles.iter().find(|v| v.id == id) {
             return v.commands.clone();
         }
-        if let Some(p) = self.persons.iter().find(|p| p.id == id) {
-            return p.commands.clone();
-        }
-        Vec::new()
+        // whoever lies there does nothing any more
+        let p = self.persons.iter().find(|p| p.id == id && !p.is_down());
+        p.map(|p| p.commands.clone()).unwrap_or_default()
     }
 
     /// Left-drag: a selection box like in the original. Returns true while
@@ -2432,11 +2455,8 @@ impl App {
             }
             let caller = id as i64;
             // who can put out the fire does that; the door is for going in
-            let mut names = names;
-            if self.fires.is_burning(target) && child == 0 {
-                if let (Some(c), Some(k)) = (&self.commands, &mut self.consts) {
-                    names.sort_by_key(|n| !c.get(n).is_some_and(|d| d.for_fires(k)));
-                }
+            let burns = self.fires.is_burning(target) && child == 0;
+            if burns {
                 // nobody walks into a burning house with a loose hose
                 if let Some(ok) = self.hose_first(id, target, command_pos) {
                     any |= ok;
@@ -2445,36 +2465,27 @@ impl App {
             }
             let found = self
                 .with_scripts(command_pos, |c, w| {
-                    let fits = |c: &mut Commands, w: &mut ScriptWorld, name: &String| {
-                        let self_exec = c.get(name).is_some_and(|d| d.self_execute(w.consts));
-                        if self_exec && target != caller {
-                            return false;
-                        }
-                        let engine = c.get(name).is_some_and(|d| {
-                            d.engine_allows(caller, w) && d.engine_target(target, w)
-                        });
-                        engine
-                            && c.check_possible(name, caller, w)
-                            && c.check_target(name, caller, target, child, w)
-                    };
-                    let first = names.iter().find(|n| fits(c, w, n))?;
+                    let mut fits = c.fitting(&names, caller, target, child, w);
+                    // less than nothing: only when it is asked for
+                    fits.retain(|f| f.0 >= 0);
+                    if burns {
+                        fits.sort_by_key(|f| !c.get(&f.1).is_some_and(|d| d.for_fires(w.consts)));
+                    }
+                    let (rank, first) = fits.first()?;
                     // with the shears in hand a wreck is for cutting open,
                     // not for the extinguisher it has on board
                     let held = w.equipment_of(caller);
-                    let def = c.get(first)?;
-                    if held == 0 || !def.takes_gear(w.consts) {
-                        return Some(first);
-                    }
-                    let rank = def.priority();
-                    let works = |c: &Commands, n: &String| {
-                        c.get(n)
-                            .is_some_and(|d| d.priority() == rank && d.works_with(held))
+                    let work = match held != 0 && c.get(first)?.takes_gear(w.consts) {
+                        true => fits.iter().find(|f| {
+                            f.0 == *rank && c.get(&f.1).is_some_and(|d| d.works_with(held))
+                        }),
+                        false => None,
                     };
-                    let work = names.iter().find(|n| works(c, n) && fits(c, w, n));
-                    work.or(Some(first))
+                    Some(work.map_or(first, |f| &f.1).clone())
                 })
                 .flatten();
             let Some(name) = found else { continue };
+            let name = &name;
             if self.may_command(name, caller, target, command_pos) {
                 self.with_scripts(command_pos, |c, w| {
                     c.push_actions(name, caller, target, child, w)
@@ -2761,6 +2772,13 @@ impl App {
         let mut exits: HashMap<u32, usize> = HashMap::new();
         let mut put_in = Vec::new();
         for pi in 0..self.persons.len() {
+            let p = &mut self.persons[pi];
+            if p.role == 2 && p.is_down() != p.was_down {
+                p.was_down = p.is_down();
+                if p.was_down {
+                    p.actions.clear();
+                }
+            }
             if std::mem::take(&mut self.persons[pi].actions.interrupted) {
                 self.persons[pi].busy_anim = None;
                 self.persons[pi].stop();
@@ -2951,6 +2969,7 @@ impl App {
                             self.use_door(vid, crate::vdoors::PERSON, spot);
                             let p = &mut self.persons[pi];
                             p.in_vehicle = None;
+                            p.patient = false;
                             p.in_water = wet;
                             p.outdoors();
                             p.position = spot;
@@ -3992,7 +4011,35 @@ impl App {
         });
     }
 
+    /// Whoever is in a decontamination vehicle that stands still gets
+    /// clean; those brought there come out again, for the ambulance.
+    fn wash(&mut self, dt: f32) {
+        const LONG: f32 = 8.0;
+        let kind = self.consts.as_mut();
+        let Some(kind) = kind.and_then(|c| c.get("VT_FIREFIGHTERS_DEKONP")) else {
+            return;
+        };
+        let showers = |v: &&Vehicle| v.asset.task_type as i64 == kind && !v.is_moving();
+        let there: Vec<u32> = self.vehicles.iter().filter(showers).map(|v| v.id).collect();
+        for p in &mut self.persons {
+            let inside = p.in_vehicle.is_some_and(|v| there.contains(&v));
+            if !inside || !p.health.contaminated {
+                p.washed = 0.0;
+                continue;
+            }
+            p.washed += dt;
+            if p.washed >= LONG {
+                p.health.contaminated = false;
+                if p.patient {
+                    p.actions.clear();
+                    p.actions.queue.push_back(Action::LeaveCar);
+                }
+            }
+        }
+    }
+
     fn update_health(&mut self, dt: f32) {
+        self.wash(dt);
         let mut died = None;
         for p in &mut self.persons {
             // in an ambulance the crew keeps the patient stable
@@ -5597,6 +5644,7 @@ impl eframe::App for App {
         storage.set_string("modern_hud", self.hud.modern.to_string());
         storage.set_string("quality", self.quality.to_string());
         storage.set_string("pace", self.pace.to_string());
+        storage.set_string("all_events", self.everything.to_string());
         storage.set_string("fog", self.fog.to_string());
         storage.set_string("shadows", self.shadows.to_string());
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();

@@ -32,9 +32,14 @@ impl RtsCamera {
         self.target + Vec3::new(cp * cy, cp * sy, sp) * self.distance
     }
 
-    pub fn proj(&self, aspect: f32) -> Mat4 {
+    /// The nearest and the farthest that can be seen.
+    fn reach(&self) -> (f32, f32) {
         let near = (self.distance * 0.05).max(20.0);
-        let far = self.distance * 4.0 + 30000.0;
+        (near, self.distance * 4.0 + 30000.0)
+    }
+
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        let (near, far) = self.reach();
         Mat4::perspective_rh_gl(45f32.to_radians(), aspect.max(0.01), near, far)
     }
 
@@ -337,6 +342,8 @@ uniform float u_curve;      // from screen values to light
 uniform float u_time;
 uniform float u_wet;        // how wet the streets are
 uniform float u_soft;       // soft shadows: what a cm is on the shadow map, or 0
+uniform sampler2D u_behind; // how far away what is behind the particles is
+uniform vec4 u_lens;        // near, far and the size of the picture; or 0
 uniform int u_coverage;     // 1: alpha says how much of the pixel is covered
 
 float hash(vec2 p) {
@@ -490,6 +497,15 @@ void main() {
     float k = floor(v_uv.x * 0.5);
     vec2 uv = vec2(v_uv.x - 2.0 * k, v_uv.y);
     float a = k / 255.0;
+    if (u_lens.x > 0.0) {
+      // thinner towards whatever they touch, instead of cut off by it
+      float n = u_lens.x;
+      float r = u_lens.y;
+      float there = texture2D(u_behind, gl_FragCoord.xy / u_lens.zw).r;
+      vec2 z = vec2(there, gl_FragCoord.z) * 2.0 - 1.0;
+      z = 2.0 * n * r / (vec2(r + n) - z * (r - n));
+      a *= clamp((z.x - z.y) / 60.0, 0.0, 1.0);
+    }
     vec4 t = texture2D(u_tex, uv);
     vec3 c = lin(v_normal) * lin(t.rgb);
     float d = distance(v_world, u_eye);
@@ -898,15 +914,28 @@ fn quad(
 /// real 2.2 makes the game's nights too dark to play in.
 const LIGHT_CURVE: f32 = 1.5;
 
-/// Streaks of rain or flakes of snow around the middle of the view.
+#[derive(Clone, Copy, PartialEq)]
+enum Fall {
+    Rain,
+    Hail,
+    Snow,
+}
+
+/// Streaks of rain, stones of hail or flakes of snow around the middle of
+/// the view.
 fn precipitation(
     out: &mut (Vec<[f32; 8]>, Vec<u32>),
     camera: &RtsCamera,
     sky: &Sky,
-    snow: bool,
+    fall: Fall,
     light: Vec3,
 ) {
-    let amount = if snow { sky.snow } else { sky.rain };
+    let snow = fall == Fall::Snow;
+    let amount = match fall {
+        Fall::Rain => sky.rain,
+        Fall::Hail => sky.hail,
+        Fall::Snow => sky.snow,
+    };
     if amount <= 0.0 {
         return;
     }
@@ -927,11 +956,19 @@ fn precipitation(
             continue;
         }
         // about as wide on the screen at any distance
-        let width = far * if snow { 0.0022 } else { 0.0009 } + 0.3;
+        let wide = match fall {
+            Fall::Rain => 0.0009,
+            Fall::Hail => 0.0017,
+            Fall::Snow => 0.0022,
+        };
+        let width = far * wide + 0.3;
         let along = if snow {
             let turn = sky.time * 1.3 + i as f32;
             p += Vec3::new(turn.sin(), turn.cos(), 0.0) * 25.0;
             camera.ground_axes().1.cross(to_eye).normalize_or_zero() * width
+        } else if fall == Fall::Hail {
+            // stones, a little drawn out by their speed
+            velocity.normalize() * width * 1.8
         } else {
             velocity * 0.012 * (far / 1500.0).max(0.6)
         };
@@ -1912,6 +1949,18 @@ impl WorldRenderer {
                 let mut order: Vec<&ParticleBatch> = scene.particles.iter().collect();
                 order.sort_by_key(|b| b.additive);
                 gl.uniform_1_i32(u_use_tex.as_ref(), 6);
+                let post = self.post.as_ref().filter(|_| enhanced);
+                let behind = post.and_then(|p| Some((p.depth_so_far(gl)?, p.size())));
+                gl.uniform_1_i32(loc("u_behind").as_ref(), 3);
+                if let Some((depth, (w, h))) = behind {
+                    let (near, far) = camera.reach();
+                    let lens = loc("u_lens");
+                    gl.uniform_4_f32(lens.as_ref(), near, far, w as f32, h as f32);
+                    gl.active_texture(glow::TEXTURE3);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(depth));
+                } else {
+                    gl.uniform_4_f32(loc("u_lens").as_ref(), 0.0, 0.0, 1.0, 1.0);
+                }
                 gl.active_texture(glow::TEXTURE0);
                 for batch in order {
                     let key = Arc::as_ptr(&batch.texture) as usize;
@@ -1995,16 +2044,17 @@ impl WorldRenderer {
             }
 
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            for snow in [false, true] {
+            for fall in [Fall::Rain, Fall::Hail, Fall::Snow] {
                 let mut q = (Vec::new(), Vec::new());
                 let light = lin(sky.level * 0.75 + 0.12) + lightning;
-                precipitation(&mut q, camera, sky, snow, light);
+                precipitation(&mut q, camera, sky, fall, light);
                 if q.1.is_empty() {
                     continue;
                 }
                 if let Some(count) = update_mesh(gl, &mut self.scratch, &q.0, &q.1) {
-                    let strong = if snow { 0.9 } else { 0.4 };
-                    let kind = snow as i32 as f32;
+                    let rain = fall == Fall::Rain;
+                    let strong = if rain { 0.4 } else { 0.9 };
+                    let kind = if rain { 0.0 } else { 1.0 };
                     gl.uniform_4_f32(loc("u_color").as_ref(), kind, 0.0, 0.0, strong);
                     gl.uniform_1_i32(u_use_tex.as_ref(), 10);
                     gl.bind_vertex_array(self.scratch.as_ref().map(|m| m.vao));
@@ -2015,7 +2065,7 @@ impl WorldRenderer {
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(None);
-            for unit in [glow::TEXTURE1, glow::TEXTURE2] {
+            for unit in [glow::TEXTURE1, glow::TEXTURE2, glow::TEXTURE3] {
                 gl.active_texture(unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }

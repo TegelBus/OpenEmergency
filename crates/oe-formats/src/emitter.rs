@@ -143,6 +143,8 @@ pub struct Layer {
     /// 0: added (flames, sparks), 1: blended (smoke).
     pub blending: u32,
     pub texture: String,
+    /// An effect that every particle takes along: sparks behind a rocket.
+    pub emitter: String,
     pub kind: u32,
     pub enabled: bool,
     /// Seconds before the layer starts.
@@ -236,6 +238,7 @@ impl Effect {
                 "maxparticles" => l.max_particles = t.f32_or("count", 0.0) as usize,
                 "blending" => l.blending = t.f32_or("mode", 0.0) as u32,
                 "texname" => l.texture = t.get("TexName").unwrap_or_default().to_string(),
+                "emitter" => l.emitter = t.get("name").unwrap_or_default().to_string(),
                 "type" => l.kind = t.f32_or("Type", 0.0) as u32,
                 "enabled" => l.enabled = t.f32_or("Enabled", 1.0) != 0.0,
                 "delay" => l.delay = t.f32_or("time", 0.0),

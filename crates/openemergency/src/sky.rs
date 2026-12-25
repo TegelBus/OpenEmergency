@@ -197,6 +197,7 @@ impl App {
             self.lightning.brightness(),
         );
         sky.time = self.sim_time;
+        sky.hail = (self.street.hail / 4.0).min(1.0);
         if let Some(world) = self.world.clone() {
             self.lamps.update(
                 &world,

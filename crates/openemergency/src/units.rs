@@ -413,6 +413,10 @@ impl Vehicle {
 
     /// Plan a route to `to`. Returns false if there is no way there.
     pub fn drive_to(&mut self, nav: &NavGrid, to: Vec2) -> bool {
+        // not on flat tyres
+        if self.wreck {
+            return false;
+        }
         // a spot off the road: drive to the nearest place a vehicle can be
         let to = if nav.is_free(to) {
             to

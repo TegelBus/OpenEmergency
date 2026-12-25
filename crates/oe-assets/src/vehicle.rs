@@ -409,7 +409,8 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         let (department, key_folder) = match comps.as_slice() {
-            [_, _, dept, unit, ..] => (dept.clone(), unit.clone()),
+            // a file that has strayed outside a unit's own folder is no unit
+            [_, _, dept, unit, _, ..] => (dept.clone(), unit.clone()),
             _ => continue,
         };
         let name = key_folder

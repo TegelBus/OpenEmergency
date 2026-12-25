@@ -477,6 +477,16 @@ impl App {
                 self.play_step(rest.parse().unwrap_or(1.0));
                 String::new()
             }
+            // until somebody does something, e.g. "until usehose"
+            "until" => {
+                for n in 0..120 {
+                    if self.persons.iter().any(|p| p.busy_anim == Some(rest)) {
+                        return format!("after {n} s");
+                    }
+                    self.play_step(1.0);
+                }
+                "never".into()
+            }
             "sel" | "add" => {
                 if rest == "none" {
                     self.selected = None;
@@ -895,6 +905,36 @@ impl App {
                     self.hud.menu = Some(rest.to_string());
                 }
                 String::new()
+            }
+            // what the map calls its objects, lines and people
+            "names" => {
+                let Some(w) = self.world.clone() else {
+                    return String::new();
+                };
+                let bare = |n: &str| {
+                    let n = n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+                    n.to_lowercase()
+                };
+                let mut all = std::collections::BTreeMap::new();
+                let objects = w.map.objects.iter().map(|o| ("object", bare(&o.name)));
+                let lines = w.map.paths.iter().map(|o| ("line", bare(&o.name)));
+                for n in objects.chain(lines).filter(|n| !n.1.is_empty()) {
+                    *all.entry(n).or_insert(0) += 1;
+                }
+                let doors = |ground: bool| {
+                    let has = |h: &&oe_assets::house::House| {
+                        h.entrance.is_some_and(|e| e.ground == ground)
+                    };
+                    w.houses.iter().filter(has).count()
+                };
+                let pads = w.houses.iter().filter(|h| h.jump.is_some()).count();
+                let list = all.iter().filter(|a| a.0 .1.contains(rest));
+                let list: Vec<_> = list.map(|(n, c)| format!("{} {}={c}", n.0, n.1)).collect();
+                let (low, high) = (doors(true), doors(false));
+                format!(
+                    "doors {low}, upstairs {high}, pads {pads}; {}",
+                    list.join(", ")
+                )
             }
             // who comes along with a unit: `seats 030RHF DOG_LEADER`
             "seats" => {

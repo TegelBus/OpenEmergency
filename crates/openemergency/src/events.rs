@@ -54,6 +54,59 @@ pub enum Kind {
     /// People who touched something dangerous.
     Contamination,
     Hydrant,
+    /// Somebody who wrecks the player's vehicles.
+    Saboteur,
+    /// Too many cars that stand still; not drawn by lot but noticed.
+    TrafficJam,
+    /// Only on their own day of the year.
+    Zombies,
+    Fireworks,
+}
+
+/// Month and day of the computer's clock.
+fn today() -> (u32, u32) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    month_and_day(now.map_or(0, |d| d.as_secs() / 86_400))
+}
+
+/// The date so many days after 1 January 1970.
+fn month_and_day(days: u64) -> (u32, u32) {
+    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let (mut left, mut year) = (days, 1970);
+    while left >= 365 + leap(year) as u64 {
+        left -= 365 + leap(year) as u64;
+        year += 1;
+    }
+    let long = [
+        31,
+        28 + leap(year) as u64,
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 0;
+    while left >= long[month] {
+        left -= long[month];
+        month += 1;
+    }
+    (month as u32 + 1, left as u32 + 1)
+}
+
+/// Is it the day for this event? The files can also ask for it all year.
+fn right_day(e: &EventDef) -> bool {
+    let day = match e.kind {
+        Kind::Zombies => [(10, 31), (11, 1)],
+        Kind::Fireworks => [(12, 31), (1, 1)],
+        _ => return true,
+    };
+    e.number("ignoredate", 0.0) != 0.0 || day.contains(&today())
 }
 
 /// What the game calls an event: tag, tag of its points, kind, its name in
@@ -61,7 +114,7 @@ pub enum Kind {
 type Known = (&'static str, &'static str, Kind, &'static str, &'static str);
 
 #[rustfmt::skip]
-const KNOWN: [Known; 43] = [
+const KNOWN: [Known; 47] = [
     ("EFPEventFall", "ScoreFall", Kind::Medical, "ID_FREEPLAY_EVENT_FALL", "02"),
     ("EFPEventShock", "ScoreShock", Kind::Medical, "ID_FREEPLAY_EVENT_SHOCK", "02"),
     ("EFPEventCirculatoryCollapse", "ScoreCirculatoryCollapse", Kind::Medical, "ID_FREEPLAY_EVENT_CIRCULATORY_COLLAPSE", "02"),
@@ -78,7 +131,7 @@ const KNOWN: [Known; 43] = [
     ("EFPCarAccidentNoWater", "ScoreCarAccidentNoWater", Kind::CarAccident, "ID_FREEPLAY_EVENT_CAR_ACCIDENT_NO_WATER", "02"),
     ("EFPEventCivilcarDefect", "ScoreCivilcarDefect", Kind::CarDefect, "ID_FREEPLAY_EVENT_CIVILCARDEFECT", "01"),
     ("EFPEventCarTheft", "ScoreCarTheft", Kind::CarTheft, "ID_FREEPLAY_EVENT_CARTHEFT", "16"),
-    ("EFPAmokDrive", "ScoreAmokDrive", Kind::CarTheft, "ID_FREEPLAY_EVENT_AMOKDRIVE", "16"),
+    ("EFPAmokDrive", "ScoreAmokDrive", Kind::CarTheft, "ID_FREEPLAYDELUXE_EVENT_AMOKDRIVER", "16"),
     ("EFPEventSuicideDrowning", "ScoreSuicideDrowning", Kind::Drowning, "ID_FREEPLAY_EVENT_SUICIDE", "13"),
     ("EFPEventSuicideTrack", "ScoreSuicideTrack", Kind::OnTheRails, "ID_FREEPLAY_EVENT_SUICIDE_TRACK", "13"),
     ("EFPEventSuicideWindow", "ScoreSuicideWindow", Kind::AtTheWindow, "ID_FREEPLAY_EVENT_SUICIDE_WINDOW", "13"),
@@ -92,23 +145,29 @@ const KNOWN: [Known; 43] = [
     ("EFPHostageTaking", "ScoreHostageTaking", Kind::HostageTaker, "ID_FREEPLAY_EVENT_HOSTAGETAKING", "07"),
     ("EFPDemonstration", "ScoreDemonstration", Kind::Demonstration, "ID_FREEPLAY_EVENT_DEMONSTRATION", "05"),
     ("EFPRunningAmok", "ScoreRunningAmok", Kind::Amok, "ID_FREEPLAY_EVENT_RUNNINGAMOK", "17"),
-    ("EFPSniper", "ScoreSniper", Kind::Amok, "ID_FREEPLAY_EVENT_SNIPER", "17"),
+    ("EFPSniper", "ScoreSniper", Kind::Amok, "ID_FREEPLAYDELUXE_EVENT_SNIPER", "17"),
     ("EFPBecomingMurderer", "ScoreBecomingMurderer", Kind::Murderer, "ID_FREEPLAY_EVENT_MURDER", "16"),
     ("EFPHomicide", "ScoreHomicide", Kind::Homicide, "ID_FREEPLAYDELUXE_EVENT_MURDER_VICTIM", "16"),
     ("EFPGasExplosion", "ScoreGasExplosion", Kind::GasExplosion, "ID_FREEPLAY_EVENT_EXPLOSION", "01"),
     ("EFPEarthquake", "ScoreEarthquake", Kind::Earthquake, "ID_FREEPLAY_EVENT_EARTHQUAKE", "02"),
-    ("EFPHail", "ScoreHail", Kind::Earthquake, "ID_FREEPLAY_EVENT_HAIL", "02"),
+    ("EFPHail", "ScoreHail", Kind::Earthquake, "ID_FREEPLAYDELUXE_EVENT_HAILSTORM", "02"),
     ("EFPEventTrafficLightFailure", "ScoreTrafficLightFailure", Kind::TrafficLights, "ID_FREEPLAY_EVENT_DEFECTIVETRAFFICLIGHT", "14"),
-    ("EFPElectricShock", "ScoreElectricShock", Kind::TrafficLights, "ID_FREEPLAY_EVENT_ELECTRICSHOCK", "14"),
+    ("EFPElectricShock", "ScoreElectricShock", Kind::TrafficLights, "ID_FREEPLAYDELUXE_EVENT_ELECTRICITY", "14"),
     ("EFPEventRailwayCrossingFailure", "ScoreRailwayCrossingFailure", Kind::LevelCrossing, "ID_FREEPLAY_EVENT_DEFECTIVERAILWAYGATE", "15"),
-    ("EFPHydrantDamaged", "ScoreHydrantDamaged", Kind::Hydrant, "ID_FREEPLAY_EVENT_HYDRANTDAMAGED", ""),
-    ("EFPMissingPerson", "ScoreMissingPerson", Kind::Missing, "ID_FREEPLAY_EVENT_MISSINGPERSON", "02"),
-    ("EFPBirdFlu", "ScoreBirdFlu", Kind::Contamination, "ID_FREEPLAY_EVENT_BIRDFLU", "02"),
-    ("EFPRadioactiveCloud", "ScoreRadioactiveCloud", Kind::Contamination, "ID_FREEPLAY_EVENT_RADIOACTIVECLOUD", "02"),
+    ("EFPHydrantDamaged", "ScoreHydrantDamaged", Kind::Hydrant, "ID_FREEPLAYDELUXE_EVENT_HYDRANT", ""),
+    ("EFPMissingPerson", "ScoreMissingPerson", Kind::Missing, "ID_FREEPLAYDELUXE_EVENT_MISSING_PERSON", "02"),
+    ("EFPBirdFlu", "ScoreBirdFlu", Kind::Contamination, "ID_FREEPLAYDELUXE_EVENT_BIRDS", "02"),
+    ("EFPRadioactiveCloud", "ScoreRadioactiveCloud", Kind::Contamination, "ID_FREEPLAYDELUXE_EVENT_RADIOACTIVE_CLOUD", "02"),
+    ("EFPSaboteur", "ScoreSaboteur", Kind::Saboteur, "ID_FREEPLAYDELUXE_EVENT_SABOTEUR", ""),
+    ("EFPTrafficJam", "ScoreTrafficJam", Kind::TrafficJam, "ID_FREEPLAYDELUXE_EVENT_TRAFFICJAM", ""),
+    ("EFPZombie", "ScoreZombie", Kind::Zombies, "ID_FREEPLAYDELUXE_EVENT_HALLOWEEN", ""),
+    ("EFPSylvester", "ScoreSylvester", Kind::Fireworks, "ID_FREEPLAY_EVENT_SYLVESTER", ""),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventDef {
+    /// Does the game or mod want it to happen?
+    pub on: bool,
     /// What the game's files call it.
     pub tag: &'static str,
     pub kind: Kind,
@@ -132,6 +191,7 @@ pub struct EventDef {
 impl EventDef {
     fn new(k: &Known, score: i64) -> EventDef {
         EventDef {
+            on: true,
             tag: k.0,
             kind: k.2,
             title: k.3.to_string(),
@@ -163,7 +223,7 @@ impl EventDef {
     fn often(&self) -> f32 {
         match self.kind {
             Kind::CarTheft => self.frequency.min(1.5),
-            Kind::Lightning => 0.0,
+            Kind::Lightning | Kind::TrafficJam => 0.0,
             _ => self.frequency,
         }
     }
@@ -244,6 +304,8 @@ pub struct Params {
     /// At most so many events at the same time (0: the limit decides).
     pub together: usize,
     pub events: Vec<EventDef>,
+    /// The player wants everything there is, whatever the files say.
+    pub all: bool,
     pub climate: Vec<Climate>,
     pub first_weather: String,
 }
@@ -292,6 +354,7 @@ impl Default for Params {
                 })
             })
             .collect(),
+            all: false,
             climate: Vec::new(),
             first_weather: String::new(),
         }
@@ -366,8 +429,8 @@ impl Params {
             let name = t.name.to_lowercase();
             if name.starts_with("efp") {
                 if t.closing {
-                    if !enabled && inside == Some(true) {
-                        events.pop();
+                    if let Some(e) = events.last_mut().filter(|_| inside == Some(true)) {
+                        e.on = enabled;
                     }
                     inside = None;
                 } else if !t.empty {
@@ -500,7 +563,7 @@ impl Params {
 
     /// Seconds until the next event; `r` is random, 0..1.
     pub fn next_gap(&self, r: f32) -> f32 {
-        let sum: f32 = self.events.iter().map(|e| e.often()).sum();
+        let sum: f32 = self.possible().map(|e| e.often()).sum();
         let per_second = sum * self.often.max(0.1) / 600.0;
         let wait = -(1.0 - r.clamp(0.0, 0.98)).ln() / per_second.max(1e-4);
         wait.max(self.min_gap)
@@ -508,12 +571,43 @@ impl Params {
 
     /// An event by frequency; `r` is random, 0..1.
     pub fn choose(&self, r: f32) -> Option<&EventDef> {
-        let total: f32 = self.events.iter().map(|e| e.often()).sum();
+        let total: f32 = self.possible().map(|e| e.often()).sum();
         let mut left = r.clamp(0.0, 0.9999) * total;
-        self.events.iter().filter(|e| e.often() > 0.0).find(|e| {
+        self.possible().filter(|e| e.often() > 0.0).find(|e| {
             left -= e.often();
             left < 0.0
         })
+    }
+
+    /// Everything that may happen today.
+    fn possible(&self) -> impl Iterator<Item = &EventDef> {
+        let all = self.events.iter();
+        all.filter(|e| self.all || e.on && right_day(e))
+    }
+
+    /// May this happen, going by the files and the player?
+    pub fn wants(&self, kind: Kind) -> Option<&EventDef> {
+        self.possible().find(|e| e.kind == kind)
+    }
+
+    /// The player's wish for everything there is; what the files do not
+    /// even mention comes with ordinary numbers.
+    pub fn want_all(&mut self, all: bool) {
+        self.all = all;
+        if !all {
+            return;
+        }
+        for k in &KNOWN {
+            // the same again with a restriction
+            let again = ["NoHouses", "NoWater"].iter().any(|n| k.0.ends_with(n));
+            if !again && self.event(k.0).is_none() {
+                self.events.push(EventDef {
+                    on: false,
+                    frequency: 1.0,
+                    ..EventDef::new(k, 500)
+                });
+            }
+        }
     }
 
     pub fn event(&self, tag: &str) -> Option<&EventDef> {
@@ -553,13 +647,30 @@ mod tests {
         assert_eq!(p.start_time, 450.0);
         assert_eq!(p.gangster, 12.0);
         assert_eq!(p.limit(Difficulty::Hard), 75.0);
-        assert_eq!(p.events.len(), 1, "disabled and unknown events are out");
+        let on = p.events.iter().filter(|e| e.on).count();
+        assert_eq!((p.events.len(), on), (2, 1), "unknown events are out");
         let e = &p.events[0];
         assert_eq!((e.kind, e.score, e.worth), (Kind::Medical, 750, 4.0));
         assert_eq!(e.start, "ID_SUPERV_EVENT22");
         assert_eq!(e.distance("maxdistance", 1.0), 5000.0);
         assert_eq!(p.choose(0.5), Some(e));
         assert!(p.next_gap(0.0) >= p.min_gap);
+        assert!(p.wants(Kind::Rowdy).is_none(), "the mode turns it off");
+        let mut p = p;
+        p.want_all(true);
+        assert!(p.wants(Kind::Rowdy).is_some_and(|e| e.score == 2000));
+        assert!(p.wants(Kind::Zombies).is_some());
+        p.want_all(false);
+        assert!(p.wants(Kind::Rowdy).is_none());
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(month_and_day(0), (1, 1));
+        assert_eq!(month_and_day(59), (3, 1));
+        // 29 February and 31 December 2024
+        assert_eq!(month_and_day(19_782), (2, 29));
+        assert_eq!(month_and_day(20_088), (12, 31));
     }
 
     #[test]

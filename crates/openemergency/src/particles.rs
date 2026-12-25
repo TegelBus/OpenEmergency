@@ -42,7 +42,13 @@ impl Rng {
 /// A loaded effect: its layers with their textures.
 pub struct EffectDef {
     pub layers: Vec<(Layer, Option<Arc<Texture>>)>,
+    /// For each layer what its particles take along.
+    trails: Vec<Option<Arc<EffectDef>>>,
 }
+
+/// So many particles of one layer have an effect of their own; a jet of
+/// water has hundreds.
+const MOST_TRAILS: usize = 16;
 
 /// Loads effects once and shares them.
 #[derive(Default)]
@@ -64,7 +70,7 @@ impl Effects {
         };
         let def = vfs.read(&path).ok().map(|d| {
             let effect = Effect::parse(&d);
-            let layers = effect
+            let layers: Vec<_> = effect
                 .layers
                 .into_iter()
                 .filter(|l| l.enabled && l.birthrate > 0.0)
@@ -73,7 +79,14 @@ impl Effects {
                     (l, tex)
                 })
                 .collect();
-            Arc::new(EffectDef { layers })
+            // one that names itself goes no deeper
+            self.effects.insert(key.clone(), None);
+            let trails = layers.iter().map(|(l, _): &(Layer, _)| {
+                let name = l.emitter.trim();
+                (!name.is_empty()).then(|| self.get(vfs, name)).flatten()
+            });
+            let trails = trails.collect();
+            Arc::new(EffectDef { layers, trails })
         });
         if def.is_none() {
             eprintln!("effect {name} not found");
@@ -105,12 +118,15 @@ struct Particle {
     rot: f32,
     spin: f32,
     size: f32,
+    trail: Option<Box<Emitter>>,
 }
 
 #[derive(Default)]
 struct LayerState {
     carry: f32,
     particles: Vec<Particle>,
+    /// What is still to be seen of the trails of those that are gone.
+    faded: Vec<Emitter>,
 }
 
 /// A running effect somewhere in the world.
@@ -141,12 +157,14 @@ impl Emitter {
     }
 
     pub fn finished(&self) -> bool {
-        self.stopping && self.layers.iter().all(|l| l.particles.is_empty())
+        let gone = |l: &LayerState| l.particles.is_empty() && l.faded.is_empty();
+        self.stopping && self.layers.iter().all(gone)
     }
 
     pub fn update(&mut self, dt: f32, rng: &mut Rng) {
         self.age += dt;
-        for ((layer, _), state) in self.def.layers.iter().zip(&mut self.layers) {
+        let all = self.def.layers.iter().zip(&self.def.trails);
+        for (((layer, _), trail), state) in all.zip(&mut self.layers) {
             for p in &mut state.particles {
                 p.age += dt;
                 let t = (p.age / p.life).clamp(0.0, 1.0);
@@ -163,8 +181,22 @@ impl Emitter {
                 p.vel += g * dt;
                 p.pos += p.vel * k * dt;
                 p.rot += p.spin * dt;
+                if let Some(e) = &mut p.trail {
+                    e.position = p.pos;
+                    e.update(dt, rng);
+                }
+            }
+            for p in state.particles.iter_mut().filter(|p| p.age >= p.life) {
+                if let Some(mut e) = p.trail.take() {
+                    e.stopping = true;
+                    state.faded.push(*e);
+                }
             }
             state.particles.retain(|p| p.age < p.life);
+            for e in &mut state.faded {
+                e.update(dt, rng);
+            }
+            state.faded.retain(|e| !e.finished());
 
             if self.stopping || self.age < layer.delay {
                 continue;
@@ -205,7 +237,13 @@ impl Emitter {
                         self.rotation * (dir.normalize() * speed),
                     )
                 };
+                let trails = state.particles.iter().filter(|p| p.trail.is_some());
+                let trail = trail
+                    .clone()
+                    .filter(|_| trails.count() + state.faded.len() < MOST_TRAILS)
+                    .map(|def| Box::new(Emitter::new(def, pos, self.rotation)));
                 state.particles.push(Particle {
+                    trail,
                     pos,
                     vel,
                     age: 0.0,
@@ -220,6 +258,12 @@ impl Emitter {
 
     /// Add this emitter's particles to the frame.
     pub fn draw(&self, out: &mut Vec<ParticleBatch>) {
+        for state in &self.layers {
+            let trails = state.particles.iter().filter_map(|p| p.trail.as_deref());
+            for e in trails.chain(&state.faded) {
+                e.draw(out);
+            }
+        }
         for ((layer, tex), state) in self.def.layers.iter().zip(&self.layers) {
             let Some(tex) = tex else { continue };
             if state.particles.is_empty() {

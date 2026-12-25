@@ -200,6 +200,7 @@ impl App {
                 .filter(|q| q.role == 2 || danger.everybody && q.role == 1)
                 .filter(|q| q.on_foot() && !q.is_down() && !q.hidden && !q.in_water)
                 .filter(|q| q.house.map(|h| h.0) == house && q.basket.is_none())
+                .filter(|q| !self.persons[i].beyond.contains(&q.id))
                 .map(|q| (q.id, q.position, q.position.distance(me)))
                 .filter(|q| q.2 < sight)
                 .min_by(|a, b| a.2.total_cmp(&b.2));
@@ -215,8 +216,19 @@ impl App {
                 p.reload = 0.4;
                 if p.actions.is_idle() && p.path.last().is_none_or(|e| e.distance(at) > range * 0.5)
                 {
-                    p.walk_to(&world, at);
+                    let found = p.walk_to(&world, at);
                     p.running = true;
+                    // behind a fence or in the water
+                    let end = p.path.last().filter(|_| found);
+                    if end.is_none_or(|e| e.distance(at) > range) {
+                        p.stop();
+                        p.running = false;
+                        p.aim.target = None;
+                        if p.beyond.len() >= 8 {
+                            p.beyond.clear();
+                        }
+                        p.beyond.push(target);
+                    }
                 }
                 continue;
             }
@@ -375,18 +387,19 @@ impl App {
         self.mission_call(at, "OnHit", args);
     }
 
-    /// Flames where a bottle of petrol breaks.
-    pub(super) fn throw_molotov(&mut self, at: V2) {
+    /// Flames where a bottle of petrol breaks; what caught fire, if anything.
+    pub(super) fn throw_molotov(&mut self, at: V2) -> Option<u32> {
         let (Some(world), Some(vfs)) = (self.world.clone(), self.vfs.clone()) else {
-            return;
+            return None;
         };
         let spot = at.extend(world.map.height_at(at.x, at.y) + 10.0);
         self.fires.effect(&vfs, "molotov01", spot);
+        let far = |o: &crate::fire::FireObject| o.center.truncate().distance(at);
         let near = self.fires.objects.iter();
-        let near = near.filter(|o| o.center.truncate().distance(at) < o.radius + 150.0);
-        if let Some(id) = near.map(|o| o.id() as i64).next() {
-            self.fires.ignite(id, false);
-        }
+        let near = near.filter(|o| far(o) < o.radius + 150.0);
+        let id = near.min_by(|a, b| far(a).total_cmp(&far(b)))?.id();
+        self.fires.ignite(id as i64, false);
+        self.fires.is_burning(id as i64).then_some(id)
     }
 
     /// Officers with a weapon in their hands shoot at whoever is a danger to

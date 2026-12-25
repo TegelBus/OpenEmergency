@@ -35,6 +35,10 @@ pub struct Incident {
     pub wait: f32,
     /// The path of the map somebody follows.
     pub line: Option<usize>,
+    /// Goes on even with nobody and nothing left to look after: a bomb that
+    /// ticks, fireworks.
+    #[serde(default)]
+    pub going: bool,
     /// Somebody died or got away.
     pub lost: bool,
 }
@@ -54,6 +58,7 @@ impl Incident {
             step: 0,
             wait: 0.0,
             line: None,
+            going: false,
             lost: false,
         }
     }
@@ -63,10 +68,11 @@ impl Incident {
     }
 
     fn open(&self) -> bool {
-        !(self.patients.is_empty()
-            && self.culprits.is_empty()
-            && self.fires.is_empty()
-            && self.repairs.is_empty())
+        self.going
+            || !(self.patients.is_empty()
+                && self.culprits.is_empty()
+                && self.fires.is_empty()
+                && self.repairs.is_empty())
     }
 }
 
@@ -92,7 +98,7 @@ fn rest_of_line(line: &[[f32; 3]], at: V2) -> Vec<V2> {
 
 impl App {
     /// Map objects by the names the game's events look for.
-    fn marked(&self, kind: &str) -> Vec<(u32, V2)> {
+    pub(super) fn marked(&self, kind: &str) -> Vec<(u32, V2)> {
         let Some(world) = &self.world else {
             return Vec::new();
         };
@@ -106,7 +112,7 @@ impl App {
             .collect()
     }
 
-    fn any_of<T: Clone>(&mut self, all: &[T]) -> Option<T> {
+    pub(super) fn any_of<T: Clone>(&mut self, all: &[T]) -> Option<T> {
         let r = self.random();
         all.get((r * all.len() as f32) as usize).cloned()
     }
@@ -152,7 +158,7 @@ impl App {
     }
 
     /// Somebody with a weapon or without, whom the police wants.
-    fn culprit(&mut self, id: u32, danger: Option<Danger>, pace: f32) {
+    pub(super) fn culprit(&mut self, id: u32, danger: Option<Danger>, pace: f32) {
         let armed = danger.is_some_and(|d| d.weapon == Weapon::Gun);
         let pistol = self.consts.as_mut().and_then(|c| c.get("EQUIP_PISTOL"));
         if let Some(p) = self.person_mut(id) {
@@ -181,7 +187,7 @@ impl App {
             .filter(|k| k.contains("/gangster"))
             .map(str::to_string)
             .collect();
-        let id = self.new_civilian(at)?;
+        let id = self.new_adult(at)?;
         if let Some(asset) = self.any_of(&all).and_then(|p| self.person_asset(&p)) {
             if let Some(p) = self.person_mut(id) {
                 p.asset = asset;
@@ -224,7 +230,7 @@ impl App {
     }
 
     /// An explosion: people around are hurt, things catch fire.
-    fn blast(&mut self, incident: &mut Incident, at: V2, radius: f32, most: usize) {
+    pub(super) fn blast(&mut self, incident: &mut Incident, at: V2, radius: f32, most: usize) {
         let (Some(world), Some(vfs)) = (self.world.clone(), self.vfs.clone()) else {
             return;
         };
@@ -356,7 +362,7 @@ impl App {
                 let at = self.vehicles.iter().find(|v| v.id == car)?.position;
                 i.line = Some(self.nearest_line("carthief", at)?);
                 let near = self.walkable_near(at, 900.0)?;
-                let id = self.new_civilian(near)?;
+                let id = self.new_adult(near)?;
                 self.culprit(id, None, 0.8);
                 i.culprits.push(id);
                 i.car = Some(car);
@@ -372,7 +378,10 @@ impl App {
             }
             Kind::OnTheRails => {
                 i.wait = 100.0;
-                self.walk_a_line("path_suicide_track", i)
+                match self.walk_a_line("path_suicide_track", i) {
+                    Some(at) => Some(at),
+                    None => self.onto_the_road(i),
+                }
             }
             Kind::AtTheWindow => {
                 let all: Vec<u32> = self
@@ -381,10 +390,13 @@ impl App {
                     .filter(|p| p.hidden && named(&p.name, "person_suicide_window"))
                     .map(|p| p.id)
                     .collect();
-                let id = self.any_of(&all)?;
+                let id = match self.any_of(&all) {
+                    Some(id) => id,
+                    None => self.someone_upstairs()?,
+                };
                 self.despair(id);
                 i.patients.push(id);
-                i.wait = 200.0;
+                i.wait = e.number("waitingtime", 200.0);
                 let p = self.person_mut(id)?;
                 p.hidden = false;
                 // on the sill, as the window does not open
@@ -397,7 +409,7 @@ impl App {
             Kind::Shoplifter | Kind::BankRobber => {
                 let shops = match e.kind {
                     Kind::Shoplifter => self.marked("shop"),
-                    _ => self.marked("bank"),
+                    _ => self.somewhere_like("bank"),
                 };
                 let (shop, at) = self.any_of(&shops)?;
                 let world = self.world.clone()?;
@@ -416,7 +428,7 @@ impl App {
                     let spot = self.walkable_near(at, 60.0 + 120.0 * n as f32)?;
                     let id = match bank {
                         true => self.new_gangster(spot)?,
-                        false => self.new_civilian(spot)?,
+                        false => self.new_adult(spot)?,
                     };
                     let armed = bank || self.random() * 100.0 < e.number("isarmed", 0.0);
                     let gun = Danger::new(Weapon::Gun, false, 0.0);
@@ -436,7 +448,7 @@ impl App {
                 Some(at)
             }
             Kind::Pickpocket => {
-                let id = self.somebody()?;
+                let id = self.some_adult()?;
                 let at = place(self, id)?;
                 let armed = self.random() * 100.0 < e.number("armed", 0.0);
                 let gun = Danger::new(Weapon::Gun, false, 0.0);
@@ -446,7 +458,7 @@ impl App {
                 Some(at)
             }
             Kind::Rowdy => {
-                let id = self.somebody()?;
+                let id = self.some_adult()?;
                 let reach = e.distance("maxdistance", 25.0);
                 self.culprit(id, Some(Danger::new(Weapon::Fists, true, reach)), 0.8);
                 i.culprits.push(id);
@@ -480,7 +492,7 @@ impl App {
                 place(self, id)
             }
             Kind::Arsonist => {
-                let id = self.somebody()?;
+                let id = self.some_adult()?;
                 self.culprit(id, None, 0.8);
                 i.culprits.push(id);
                 i.wait = 5.0;
@@ -505,14 +517,18 @@ impl App {
                     .filter(|h| self.enterable(h.0))
                     .collect();
                 let (house, at) = self.any_of(&houses)?;
-                for n in 0..4 {
+                for _ in 0..12 {
+                    if !i.culprits.is_empty() && i.patients.len() >= 3 {
+                        break;
+                    }
                     let Some(id) = self.trapped_inside(house) else {
                         continue;
                     };
                     let p = self.person_mut(id)?;
                     p.health = Default::default();
                     p.busy_anim = Some("hostage_kneel");
-                    if n > 0 {
+                    // the first grown-up has the gun
+                    if !i.culprits.is_empty() || street::is_child(&p.asset.prototype) {
                         i.patients.push(id);
                         continue;
                     }
@@ -524,14 +540,14 @@ impl App {
                 (!i.culprits.is_empty()).then_some(at)
             }
             Kind::Demonstration => {
-                let targets = self.marked("demotarget");
+                let targets = self.somewhere_like("demotarget");
                 let (target, at) = self.any_of(&targets)?;
                 let at = self.walkable_near(at, 2500.0)?;
                 for _ in 0..e.number("maxdemonstrants", 10.0) as usize {
                     let Some(spot) = self.walkable_near(at, 450.0) else {
                         continue;
                     };
-                    let id = self.new_civilian(spot)?;
+                    let id = self.new_adult(spot)?;
                     self.culprit(id, None, 0.8);
                     self.person_mut(id)?.busy_anim = Some("demonstrate");
                     i.culprits.push(id);
@@ -591,6 +607,9 @@ impl App {
                 if let Some(vfs) = self.vfs.clone() {
                     self.audio.play(&vfs, sound, 0.9);
                 }
+                if !quake {
+                    self.street.hail = 25.0;
+                }
                 if quake {
                     self.street.quake = 6.0;
                     for _ in 0..2 {
@@ -638,6 +657,10 @@ impl App {
                 }
                 Some(at)
             }
+            Kind::Saboteur => self.send_saboteur(i),
+            Kind::TrafficJam => self.notice_jam(e, i),
+            Kind::Zombies => self.raise_zombies(i),
+            Kind::Fireworks => self.light_fireworks(e, i),
             Kind::Missing => {
                 let at = self.random_place()?;
                 let id = self.new_civilian(at)?;
@@ -697,7 +720,7 @@ impl App {
     }
 
     /// Somebody a psychologist has to talk to.
-    fn despair(&mut self, id: u32) {
+    pub(super) fn despair(&mut self, id: u32) {
         let panic = 6;
         if let Some(p) = self.person_mut(id) {
             p.name = "DESPERATE".into();
@@ -739,6 +762,7 @@ impl App {
     /// Everything that is going on, one step further.
     pub(super) fn run_incidents(&mut self, dt: f32) {
         self.street.quake = (self.street.quake - dt).max(0.0);
+        self.street.hail = (self.street.hail - dt).max(0.0);
         self.locks.listening.clear();
         if self.street.incidents.is_empty() {
             return;
@@ -752,7 +776,7 @@ impl App {
                 continue;
             };
             self.act(&e, &mut i);
-            self.look_after(&mut i);
+            self.look_after(&mut i, e.kind == Kind::Zombies);
             if i.open() {
                 still.push(i);
             } else {
@@ -765,7 +789,7 @@ impl App {
     }
 
     /// Who and what needs no more help?
-    fn look_after(&mut self, i: &mut Incident) {
+    fn look_after(&mut self, i: &mut Incident, undead: bool) {
         let mut lost = false;
         let persons = &self.persons;
         i.patients.retain(|id| {
@@ -789,8 +813,8 @@ impl App {
             let Some(p) = persons.iter().find(|p| p.id == *id) else {
                 return false;
             };
-            // an animal only has to be stopped
-            !(p.health.dead() || p.role == 5 && p.is_down())
+            // an animal only has to be stopped, and so has a zombie
+            !(p.health.dead() || (undead || p.role == 5) && p.is_down())
         });
         let fires = &self.fires;
         i.fires.retain(|id| {
@@ -916,6 +940,11 @@ impl App {
                 }
             }
             Kind::Homicide => self.murderers(i),
+            Kind::Hydrant => self.gush(i),
+            Kind::Saboteur => self.sabotage(e, i),
+            Kind::TrafficJam => self.traffic_jam(e, i),
+            Kind::Zombies => self.zombies(i),
+            Kind::Fireworks => self.fireworks(i),
             Kind::CarTheft => self.car_thief(e, i),
             Kind::Rowdy | Kind::RabidDog | Kind::Amok => {
                 for id in i.culprits.clone() {
@@ -964,7 +993,7 @@ impl App {
     }
 
     /// Somebody restless walks up and down.
-    fn stroll(&mut self, id: u32) {
+    pub(super) fn stroll(&mut self, id: u32) {
         let Some(world) = self.world.clone() else {
             return;
         };
@@ -990,7 +1019,7 @@ impl App {
     }
 
     /// Whoever got hurt by them is part of the event.
-    fn victims_of(&mut self, id: u32, i: &mut Incident) {
+    pub(super) fn victims_of(&mut self, id: u32, i: &mut Incident) {
         let Some(at) = self.persons.iter().find(|p| p.id == id).map(|p| p.position) else {
             return;
         };
@@ -1167,6 +1196,7 @@ impl App {
         if i.step == 0 {
             // caught before anything happened
             let Some((id, me, moving)) = free else {
+                i.going = false;
                 i.object = None;
                 return;
             };
@@ -1179,6 +1209,7 @@ impl App {
                 i.wait = a + (b - a) * self.random();
                 i.line = self.nearest_line("escapepath", at);
                 i.step = 1;
+                i.going = true;
             } else if !moving {
                 if let (Some(world), Some(p)) = (self.world.clone(), self.person_mut(id)) {
                     p.walk_to(&world, at);
@@ -1186,15 +1217,17 @@ impl App {
             }
             return;
         }
-        if free.is_none() {
+        if free.is_none() && !i.lost {
             // the police has the bomber, who tells how to stop it
             self.things.show(bomb as i64, false);
             i.object = None;
+            i.going = false;
             return;
         }
         if i.wait <= 0.0 {
             self.things.show(bomb as i64, false);
             i.object = None;
+            i.going = false;
             self.blast(i, at, 1100.0, 3);
             self.toast("ID_FREEPLAY_EVENT_BOMB_EXPLOSION");
             return;
@@ -1245,7 +1278,7 @@ impl App {
             };
             if p.held > 1.5 && p.arrested_by.is_none() && !p.is_down() {
                 home.push(*id);
-            } else if !p.is_moving() && p.arrested_by.is_none() && !p.is_down() {
+            } else if !p.is_moving() && p.reload <= 0.0 && p.arrested_by.is_none() && !p.is_down() {
                 p.busy_anim = Some("demonstrate");
                 if let Some(t) = target {
                     let d = t - p.position;
@@ -1288,7 +1321,8 @@ impl App {
             .iter_mut()
             .find(|p| p.id == id && p.arrested_by.is_none() && !p.is_down())
             .map(|p| {
-                p.busy_anim = Some("throwgrenade01");
+                p.busy_anim = Some(Weapon::Molotov.animation());
+                p.reload = 1.5;
                 p.position
             })
         else {
@@ -1297,9 +1331,9 @@ impl App {
         // at whatever burns well close by
         if let Some(o) = self.burnable(Some(at.extend(0.0)), 1300.0) {
             let to = self.fires.object(o as i64).map(|o| o.center.truncate());
-            self.throw_molotov(to.unwrap_or(at));
-            if self.fires.is_burning(o as i64) {
-                i.fires.push(o);
+            let lit = self.throw_molotov(to.unwrap_or(at));
+            if let Some(id) = lit.filter(|id| !i.fires.contains(id)) {
+                i.fires.push(id);
             }
         }
     }
@@ -1421,6 +1455,21 @@ impl App {
         }
     }
 
+    /// Water comes out of a broken hydrant until it is mended.
+    fn gush(&mut self, i: &Incident) {
+        let Some(vfs) = self.vfs.clone() else {
+            return;
+        };
+        for id in &i.repairs {
+            let Some(at) = self.street.hydrants.iter().find(|h| h.0 == *id) else {
+                continue;
+            };
+            let from = at.1 + Vec3::Z * 40.0;
+            self.fires
+                .spray(&vfs, *id, from, from + Vec3::Z, "fountain01");
+        }
+    }
+
     /// An engineer is done with `object`.
     pub(super) fn used(&mut self, object: i64) {
         let mut done = false;
@@ -1430,6 +1479,7 @@ impl App {
             done |= i.repairs.len() < before;
         }
         if done {
+            self.fires.stop_spray(object as u32);
             if let Some(t) = self.things.get_mut(object) {
                 t.flags &= !USABLE;
             }

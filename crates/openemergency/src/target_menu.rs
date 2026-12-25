@@ -35,22 +35,11 @@ impl App {
             let caller = id as i64;
             let found = self
                 .with_scripts(ground, |c, w| {
-                    let mut found = Vec::new();
-                    for name in &names {
-                        let Some(d) = c.get(name) else { continue };
-                        if d.self_execute(w.consts) && target != caller {
-                            continue;
-                        }
-                        let icon = d.icon.clone();
-                        if d.engine_allows(caller, w)
-                            && d.engine_target(target, w)
-                            && c.check_possible(name, caller, w)
-                            && c.check_target(name, caller, target, 0, w)
-                        {
-                            found.push((name.clone(), icon));
-                        }
-                    }
-                    found
+                    let fits = c.fitting(&names, caller, target, 0, w);
+                    fits.into_iter()
+                        .map(|(_, n)| (c.get(&n).and_then(|d| d.icon.clone()), n))
+                        .map(|(icon, n)| (n, icon))
+                        .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
             for f in found {

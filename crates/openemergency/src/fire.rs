@@ -896,7 +896,7 @@ impl Fires {
         &mut self,
         near: Option<Vec3>,
         max_dist: f32,
-        hidden: impl Fn(u32, glam::Vec2) -> bool,
+        hidden: impl Fn(u32, Vec3) -> bool,
     ) -> Option<u32> {
         let candidates: Vec<(u32, glam::Vec2)> = self
             .objects
@@ -908,7 +908,7 @@ impl Fires {
                 })
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
-            .filter(|o| !hidden(o.id(), o.center.truncate()))
+            .filter(|o| !hidden(o.id(), o.center))
             .map(|o| (o.id(), o.center.truncate()))
             .collect();
         let some = pick_spread(&candidates, near.is_none(), || self.rng.next_u32());
@@ -960,8 +960,14 @@ impl Fires {
     /// Show water/foam coming from a unit at `from` towards `to`.
     pub fn spray(&mut self, vfs: &Vfs, unit: u32, from: Vec3, to: Vec3, effect: &str) {
         let dir = (to - from).normalize_or_zero();
-        // effects point along +Z
-        let rot = Mat3::from_quat(glam::Quat::from_rotation_arc(Vec3::Z, dir));
+        let Some(def) = self.effects.get(vfs, effect) else {
+            return;
+        };
+        // which way it goes by itself: the game's jets along +X
+        let mut own = def.layers.iter().map(|l| Vec3::from(l.0.direction));
+        let own = own.find(|d| d.length() > 0.5);
+        let own = own.unwrap_or(Vec3::X).normalize_or(Vec3::X);
+        let rot = Mat3::from_quat(glam::Quat::from_rotation_arc(own, dir));
         match self.sprays.get_mut(&unit) {
             Some(e) => {
                 e.position = from;
@@ -969,9 +975,7 @@ impl Fires {
                 e.stopping = false;
             }
             None => {
-                if let Some(def) = self.effects.get(vfs, effect) {
-                    self.sprays.insert(unit, Emitter::new(def, from, rot));
-                }
+                self.sprays.insert(unit, Emitter::new(def, from, rot));
             }
         }
     }

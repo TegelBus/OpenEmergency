@@ -57,6 +57,12 @@ pub struct Person {
     pub doors: Vec<(usize, Option<(usize, f32)>)>,
     /// Inside a house nobody has looked into yet.
     pub unseen: bool,
+    /// Whom they cannot get to, so that they look for somebody else.
+    pub beyond: Vec<u32>,
+    /// Seconds in the showers of a decontamination vehicle.
+    pub washed: f32,
+    /// Lay down the last time their orders were looked at.
+    pub was_down: bool,
     /// The vehicle the person is sitting in.
     pub in_vehicle: Option<u32>,
     pub actions: crate::actions::ActionList,
@@ -314,6 +320,9 @@ impl Person {
             house: None,
             doors: Vec::new(),
             unseen: false,
+            beyond: Vec::new(),
+            washed: 0.0,
+            was_down: false,
             in_vehicle: None,
             actions: Default::default(),
             commands: Vec::new(),

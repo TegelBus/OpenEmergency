@@ -126,16 +126,17 @@ pub struct CommandDef {
     pub name: String,
     program: usize,
     pub instance: Instance,
+    /// The priority of its constructor; `CheckTarget` may set another one
+    /// for the target at hand.
+    usual: i64,
     /// `SetIcon` name, e.g. "emptycar".
     pub icon: Option<String>,
 }
 
 impl CommandDef {
+    /// How important it is for the target it was last checked for.
     pub fn priority(&self) -> i64 {
-        self.instance
-            .setting("SetPriority")
-            .and_then(|a| a.first())
-            .map_or(DEFAULT_PRIORITY, |v| v.as_int())
+        self.setting_int("SetPriority").unwrap_or(DEFAULT_PRIORITY)
     }
 
     /// Can it be given on the bare ground, like `MoveTo`?
@@ -321,8 +322,11 @@ impl Commands {
                             });
                         // later files (the mod's) win
                         c.by_name.insert(name.to_lowercase(), c.defs.len());
+                        let usual = instance.setting("SetPriority");
+                        let usual = usual.and_then(|a| a.first());
                         c.defs.push(CommandDef {
                             name,
+                            usual: usual.map_or(DEFAULT_PRIORITY, |v| v.as_int()),
                             program: index,
                             instance,
                             icon,
@@ -419,6 +423,40 @@ impl Commands {
             Some(v) => v.truthy(),
             None => false,
         }
+    }
+
+    /// What of `names` can be done with `target`, most important first: a
+    /// script may think less of it for this very target.
+    pub fn fitting(
+        &mut self,
+        names: &[String],
+        caller: i64,
+        target: i64,
+        child: i64,
+        w: &mut ScriptWorld,
+    ) -> Vec<(i64, String)> {
+        let mut found: Vec<(i64, String)> = Vec::new();
+        for name in names {
+            let Some(&i) = self.by_name.get(&name.to_lowercase()) else {
+                continue;
+            };
+            let def = &mut self.defs[i];
+            let usual = vec![Value::Int(def.usual)];
+            def.instance.settings.insert("SetPriority".into(), usual);
+            if def.self_execute(w.consts) && target != caller
+                || !def.engine_allows(caller, w)
+                || !def.engine_target(target, w)
+            {
+                continue;
+            }
+            if self.check_possible(name, caller, w)
+                && self.check_target(name, caller, target, child, w)
+            {
+                found.push((self.defs[i].priority(), name.clone()));
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found
     }
 
     pub fn push_actions(
@@ -2263,8 +2301,14 @@ impl Host for ScriptWorld<'_> {
             | "PlaceObjectInRightHand"
             | "RemoveObjectInRightHand"
             | "SetUpgradeLevel" => return Ok(Value::Void),
-            "IsDoor" | "IsDoorLocked" | "IsBridge" | "IsWoundedSquad" | "IsDecontaminating" => {
+            "IsDoor" | "IsDoorLocked" | "IsBridge" | "IsWoundedSquad" => {
                 return Ok(Value::Bool(false))
+            }
+            "IsDecontaminating" => {
+                let mut all = self.persons.iter().filter(|p| p.washed > 0.0);
+                return Ok(Value::Bool(all.any(|p| {
+                    p.id as i64 == id || p.in_vehicle.map(i64::from) == Some(id)
+                })));
             }
             "IsInsideWater" => {
                 let deep = |at: Vec3| {
@@ -3468,7 +3512,7 @@ pub fn by_priority(commands: &Commands, names: &[String]) -> Vec<String> {
     let mut v: Vec<((i64, bool), String)> = names
         .iter()
         .filter_map(|n| commands.get(n))
-        .map(|d| ((d.priority(), !d.for_the_floor()), d.name.clone()))
+        .map(|d| ((d.usual, !d.for_the_floor()), d.name.clone()))
         .collect();
     v.sort_by_key(|b| std::cmp::Reverse(b.0));
     v.into_iter().map(|(_, n)| n).collect()

@@ -528,6 +528,34 @@ impl PostFx {
         self.fine.is_some()
     }
 
+    /// What has been drawn up to now as a picture of how far away it is.
+    /// Only when the scene goes somewhere else first.
+    pub unsafe fn depth_so_far(&self, gl: &glow::Context) -> Option<glow::Texture> {
+        let fine = self.fine.as_ref()?;
+        let to = &self.targets[T_SCENE];
+        let (w, h) = (to.width, to.height);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fine.fbo));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.fbo));
+        gl.blit_framebuffer(
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            glow::DEPTH_BUFFER_BIT,
+            glow::NEAREST,
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fine.fbo));
+        to.depth
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        self.size
+    }
+
     unsafe fn pass(
         &self,
         gl: &glow::Context,

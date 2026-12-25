@@ -65,6 +65,8 @@ pub struct Street {
     /// Civilian car prototypes, once looked up.
     cars: Vec<String>,
     next_car: f32,
+    /// Until somebody looks whether there is a traffic jam.
+    next_look: f32,
     next_walker: f32,
     /// Id and position of every hydrant of the map.
     pub hydrants: Vec<(u32, Vec3)>,
@@ -80,6 +82,8 @@ pub struct Street {
     pub solved: usize,
     /// Seconds the earth goes on shaking.
     pub quake: f32,
+    /// Seconds hail goes on falling.
+    pub hail: f32,
 }
 
 /// Ways to have more time between incidents: name, what it does, and how
@@ -262,7 +266,7 @@ fn ring(first: &HashMap<u32, u32>, id: u32) -> Option<u32> {
 }
 
 /// The road cell closest to `at`, within 25 m.
-fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
+pub(super) fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
     let nav = &world.nav;
     let (cx, cy) = nav.cell_of(at)?;
     let reach = 16;
@@ -329,6 +333,13 @@ pub fn set_strolling(p: &mut Person, route: Option<&str>, world: &WorldAsset) {
         heights: Vec::new(),
     });
     stroll_on(p, world);
+}
+
+/// Boys and girls, by the name of their prototype.
+pub(super) fn is_child(prototype: &str) -> bool {
+    let file = prototype.rsplit('/').next().unwrap_or(prototype);
+    let file = file.to_lowercase();
+    ["boy", "girl", "child"].iter().any(|n| file.contains(n))
 }
 
 /// The next round of somebody on a path: on along it, from the beginning, or
@@ -468,6 +479,28 @@ impl App {
 
     /// A new civilian from the game's (or mod's) files, standing at `at`.
     pub(super) fn new_civilian(&mut self, at: V2) -> Option<u32> {
+        self.new_walker(at, false)
+    }
+
+    /// Children do no harm: who does is a grown-up.
+    pub(super) fn new_adult(&mut self, at: V2) -> Option<u32> {
+        self.new_walker(at, true)
+    }
+
+    /// A walker on the map who could be up to no good.
+    pub(super) fn some_adult(&mut self) -> Option<u32> {
+        for _ in 0..12 {
+            let id = self.somebody()?;
+            let p = self.persons.iter().find(|p| p.id == id)?;
+            if !is_child(&p.asset.prototype) {
+                return Some(id);
+            }
+        }
+        let at = self.random_place()?;
+        self.new_adult(at)
+    }
+
+    fn new_walker(&mut self, at: V2, adult: bool) -> Option<u32> {
         let world = self.world.clone()?;
         if self.civilians.is_none() {
             // the people of this map, if it says who they are
@@ -489,10 +522,13 @@ impl App {
             self.civilians = Some(all);
         }
         // some prototypes may not load: try a few
-        let asset = (0..5).find_map(|_| {
+        let asset = (0..12).find_map(|_| {
             let r = self.incident_rng.next_u32() as usize;
             let list = self.civilians.as_ref()?;
             let proto = list.get(r % list.len().max(1))?.clone();
+            if adult && is_child(&proto) {
+                return None;
+            }
             self.person_asset(&proto).filter(|a| a.role == 1)
         })?;
         let title = asset.name.clone();
@@ -514,7 +550,12 @@ impl App {
     pub(super) fn burnable(&mut self, near: Option<Vec3>, reach: f32) -> Option<u32> {
         let world = self.world.clone()?;
         let (things, round) = (&self.things, &self.round);
-        self.fires.random_object(near, reach, |id, at| {
+        self.fires.random_object(near, reach, |id, center| {
+            let at = center.truncate();
+            // some maps keep things under the ground
+            if center.z + 150.0 < world.map.terrain_at(at.x, at.y) {
+                return true;
+            }
             let there = || super::round::covers(round, at) && in_play(&world, at);
             things.is_hidden(id as i64) || (near.is_none() && !there())
         })
@@ -604,6 +645,10 @@ impl App {
         } else {
             0.0
         };
+        self.watch_traffic(dt);
+        self.street
+            .params
+            .want_all(self.everything && self.round.is_none());
         let p = &self.street.params;
         // with nothing to do the next one comes earlier, but never too soon
         let bored = self.quiet > p.max_idle && self.since_incident > p.min_gap;
@@ -630,6 +675,23 @@ impl App {
                 self.since_incident = 0.0;
                 return;
             }
+        }
+    }
+
+    /// A jam is an event of its own accord.
+    fn watch_traffic(&mut self, dt: f32) {
+        self.street.next_look -= dt;
+        if self.street.next_look > 0.0 {
+            return;
+        }
+        self.street.next_look = 5.0;
+        let Some(e) = self.street.params.wants(crate::events::Kind::TrafficJam) else {
+            return;
+        };
+        let known = self.street.incidents.iter().any(|i| i.tag == e.tag);
+        let e = e.clone();
+        if !known && self.since_incident > self.street.params.min_gap {
+            self.announce(&e);
         }
     }
 
@@ -1668,6 +1730,8 @@ impl App {
                 v.energy < units::MAX_ENERGY && v.position.distance(me) < v.half_length() + 250.0;
             if ok {
                 v.energy = (v.energy + 6.0 * dt).min(units::MAX_ENERGY);
+                // as good as new, and new tyres too
+                v.wreck &= v.energy < units::MAX_ENERGY;
             }
             ok
         });
