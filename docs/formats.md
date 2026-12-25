@@ -202,6 +202,8 @@ object records …
   the count matches `object_count` on every map tested. Behind the flags of a
   vehicle stand twice `f32 5000`, `u8 0, u8 1` and a `wstr0` with the name of
   the route it drives along (empty for parked ones).
+  Six bytes behind that name stands another `wstr0`: the name of the person who
+  is stuck in the vehicle (mostly empty).
 * **Areas** (virtual objects): `…, f32 height, astr class, u8 0, polygon`.
   Classes include `Deep Water`, `Shallow Water`, `Road`, `Rails`,
   `Barricade`, `Freely accessible`, `No vehicles`, `CameraFloor`, … For
