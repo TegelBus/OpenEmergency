@@ -9,7 +9,6 @@
 ## Algemeen
 - [ ] Oude saves kunnen een geparkeerd blusvliegtuig bevatten.
 - [ ] Missie 13: tillen van `acs_waterwreck2`; missie 1: puin bij de kerk.
-- [ ] Ontploffende auto's steken de omgeving niet aan.
 - [ ] Script: `IsDefaultLogicNegative` en `IsWoundedSquad` zijn altijd false.
 - [ ] Missies 11-14 niet opnieuw gespeeld; 16-20 en d01-d03 nog nooit.
 

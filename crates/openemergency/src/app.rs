@@ -2250,13 +2250,7 @@ impl App {
         let made_of = made_of.map(|v| (v.center(), v.asset.material.clone()));
         if let Some((at, material)) = made_of {
             let radius = self.fires.explode_at(vfs, at, &material);
-            // whoever stands right next to it
-            for p in self.persons.iter_mut().filter(|p| p.on_foot()) {
-                let near = 1.0 - p.position.distance(at.truncate()) / radius;
-                if near > 0.0 && (p.transform.w_axis.z - at.z).abs() < 400.0 {
-                    p.health.hurt(crate::persons::MAX_LIFE * near);
-                }
-            }
+            self.hurt_beside(at, radius);
         }
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id as i64 == id) {
             v.energy = 0.0;
@@ -2266,6 +2260,16 @@ impl App {
         }
         if at.is_some() {
             self.fires.smoke(id, None);
+        }
+    }
+
+    /// Something exploded there: that hurts whoever stands right next to it.
+    fn hurt_beside(&mut self, at: Vec3, radius: f32) {
+        for p in self.persons.iter_mut().filter(|p| p.on_foot()) {
+            let near = 1.0 - p.position.distance(at.truncate()) / radius;
+            if near > 0.0 && (p.transform.w_axis.z - at.z).abs() < 400.0 {
+                p.health.hurt(crate::persons::MAX_LIFE * near);
+            }
         }
     }
 
@@ -3571,6 +3575,7 @@ impl App {
         self.sky_step(dt);
         if let Some(vfs) = self.vfs.clone() {
             self.fires.update(&vfs, dt);
+            self.bangs();
             self.fires.update_map_effects(&vfs, dt, self.camera.target);
         }
         self.incidents(dt);

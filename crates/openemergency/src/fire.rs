@@ -164,6 +164,8 @@ pub struct Fires {
     /// explode (point numbers) is in `ready`.
     pub ask: bool,
     pub ready: Vec<usize>,
+    /// What went up by itself: where, and how far that reaches.
+    pub bangs: Vec<(Vec3, f32)>,
 }
 
 fn fire_children(node: &Node, out: &mut Vec<Node>) {
@@ -275,6 +277,7 @@ impl Fires {
             started: Vec::new(),
             ask: false,
             ready: Vec::new(),
+            bangs: Vec::new(),
         }
     }
 
@@ -301,6 +304,7 @@ impl Fires {
             started: Vec::new(),
             ask: false,
             ready: Vec::new(),
+            bangs: Vec::new(),
         };
         if fires.materials.is_empty() {
             return fires;
@@ -1226,6 +1230,9 @@ impl Fires {
         self.update_visuals(vfs, dt);
         for i in explosions {
             self.explode(vfs, i);
+            let p = &self.points[i];
+            self.bangs
+                .push((p.world, p.material.force_radius.max(100.0)));
         }
         self.note_new_fires();
     }

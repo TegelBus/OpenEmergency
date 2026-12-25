@@ -1783,6 +1783,26 @@ impl App {
         }
     }
 
+    /// Burning things that went up by themselves: people and vehicles beside
+    /// them suffer. In missions the scripts say what happens.
+    pub(super) fn bangs(&mut self) {
+        for (at, radius) in std::mem::take(&mut self.fires.bangs) {
+            if !self.freeplay {
+                continue;
+            }
+            println!("explosion at ({:.0}, {:.0})", at.x, at.y);
+            self.sound_at("mod:Audio/FX/destruction/Explosion01.wav", at);
+            self.hurt_beside(at, radius);
+            for v in self.vehicles.iter_mut().filter(|v| !v.ambient && !v.wreck) {
+                let gap = (v.center().distance(at) - v.half_length()).max(0.0);
+                let near = 1.0 - gap / radius;
+                if near > 0.0 {
+                    v.energy = (v.energy - 60.0 * near / v.toughness).max(BROKEN + 1.0);
+                }
+            }
+        }
+    }
+
     /// Vehicles that smoke get worse, unless somebody does something about it
     /// or they are taken away; in the end they explode.
     pub(super) fn smoulder(&mut self, dt: f32) {
