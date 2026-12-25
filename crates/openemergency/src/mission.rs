@@ -330,6 +330,9 @@ impl Lesson {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MissionState {
+    /// Until the fire plane has water again, seconds.
+    #[serde(default)]
+    pub plane_wait: f32,
     /// A mission of the campaign, not free play.
     pub running: bool,
     pub timers: Vec<Timer>,

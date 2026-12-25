@@ -32,6 +32,8 @@ pub struct UnitParams {
     pub missions: Vec<i32>,
     /// Not in the menu; something else brings it (a boat on its trailer).
     pub hidden: bool,
+    /// `sendmode` 2: it is sent to a target, flies over it and is gone.
+    pub flies_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -108,6 +110,7 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
             })
             .unwrap_or_default(),
         hidden: attr_in(block, "hidden", "value").is_some_and(|v| v.trim() == "1"),
+        flies_over: attr_in(block, "sendmode", "value").is_some_and(|v| v.trim() == "2"),
     })
 }
 

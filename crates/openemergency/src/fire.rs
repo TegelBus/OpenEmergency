@@ -704,6 +704,18 @@ impl Fires {
         self.points.iter().any(|p| p.active())
     }
 
+    /// What burns nearest to `from`, no further than `reach`.
+    pub fn burning_near(&self, from: Vec3, reach: f32) -> Option<i64> {
+        let all = self.objects.iter().filter_map(|o| {
+            let far = |p: &&FirePoint| p.world.distance(from);
+            let near = o.points.iter().map(|&p| &self.points[p]);
+            let near = near.filter(|p| p.active()).map(|p| far(&p));
+            Some((near.min_by(f32::total_cmp)?, o.id() as i64))
+        });
+        let near = all.min_by(|a, b| a.0.total_cmp(&b.0));
+        near.filter(|n| n.0 < reach).map(|n| n.1)
+    }
+
     /// The burning point of `id` nearest to `from`.
     pub fn nearest_fire(&self, id: i64, from: Vec3) -> Option<Vec3> {
         let o = self.object(id)?;
@@ -1058,6 +1070,23 @@ impl Fires {
             }
         }
         true
+    }
+
+    /// A load of water comes down on every place `wet` holds for.
+    pub fn drench(&mut self, wet: impl Fn(glam::Vec2) -> bool) {
+        for p in &mut self.points {
+            if p.burned_out || !wet(p.world.truncate()) {
+                continue;
+            }
+            if p.active() {
+                p.smoke_left = SMOKE_TIME;
+            }
+            p.temp = 0.0;
+            p.burning = false;
+            p.heat = 0.0;
+            p.wet = WET_TIME;
+            p.emitters.iter_mut().for_each(|e| e.stopping = true);
+        }
     }
 
     /// Show water/foam coming from a unit at `from` towards `to`.

@@ -45,6 +45,8 @@ mod dozer;
 pub mod fear;
 #[path = "film.rs"]
 mod film;
+#[path = "fire_plane.rs"]
+pub mod fire_plane;
 #[path = "fleet.rs"]
 mod fleet;
 #[path = "foes.rs"]
@@ -1641,6 +1643,10 @@ impl App {
                 return;
             }
         };
+        if unit.flies_over {
+            self.order_plane(&unit, asset, dest);
+            return;
+        }
         let price = if self.has_base() {
             0
         } else {
@@ -2600,7 +2606,9 @@ impl App {
                     continue;
                 }
                 self.fires.stop_spray(vid);
-                self.vehicles[vi].actions.on_to_the_next(&self.fires);
+                let v = &mut self.vehicles[vi];
+                v.actions
+                    .on_to_the_next(&self.fires, from, script_host::CANNON_RANGE);
             }
             let v = &mut self.vehicles[vi];
             let finished = match &v.actions.current {
@@ -2885,7 +2893,9 @@ impl App {
                 }
                 self.fires.stop_spray(pid);
                 self.persons[pi].busy_anim = None;
-                self.persons[pi].actions.on_to_the_next(&self.fires);
+                self.persons[pi]
+                    .actions
+                    .on_to_the_next(&self.fires, hands, reach);
             }
             let working = match self.persons[pi].actions.current.clone() {
                 Some(Action::Heal(t)) => self.treat(pi, t),
@@ -3526,6 +3536,7 @@ impl App {
             v.update(dt, &world.map, gap);
         }
         self.fly(dt);
+        self.fly_planes(dt);
         self.ropes(dt);
         self.vehicles.iter_mut().for_each(|v| v.animate(dt));
         let shut: Vec<Vec3> = self

@@ -198,12 +198,20 @@ pub struct ActionList {
 
 impl ActionList {
     /// The flames in reach are out: closer to the ones left on the same
-    /// thing, and on. Not when there was nothing in reach to begin with.
-    pub fn on_to_the_next(&mut self, fires: &crate::fire::Fires) {
+    /// thing, and on. Then to what else burns less than `reach` from `at`,
+    /// when there is nothing else to do. Not when there was nothing in reach
+    /// to begin with.
+    pub fn on_to_the_next(&mut self, fires: &crate::fire::Fires, at: glam::Vec3, reach: f32) {
         let Some(Action::Extinguish(target, energy)) = self.current else {
             return;
         };
-        if self.elapsed > 0.3 && fires.is_burning(target) {
+        let next = match fires.is_burning(target) {
+            true if self.elapsed <= 0.3 => None,
+            true => Some(target),
+            false if self.queue.is_empty() => fires.burning_near(at, reach),
+            false => None,
+        };
+        if let Some(target) = next {
             self.current = None;
             self.queue.push_front(Action::Extinguish(target, energy));
             self.queue.push_front(Action::MoveToObject(target as u32));

@@ -236,6 +236,7 @@ mod tests {
             personnel: vec![("Policeman".into(), 2), ("Shooter".into(), 0)],
             count: None,
             hidden: false,
+            flies_over: false,
         };
         assert_eq!(usual_crew(&unit), ["POLICEMAN", "POLICEMAN"]);
         assert_eq!(seats(&unit), 4);

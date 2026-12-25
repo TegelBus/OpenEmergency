@@ -159,6 +159,8 @@ pub struct Vehicle {
     pub below: bool,
     /// Flying to this point; land there?
     pub flight: Option<(Vec2, bool)>,
+    /// A fire plane on its way over.
+    pub raid: Option<crate::app::fire_plane::Raid>,
     pub follow: Option<u32>,
     /// On the back of this truck.
     pub loaded_on: Option<u32>,
@@ -346,6 +348,7 @@ impl Vehicle {
             altitude: 0.0,
             below: false,
             flight: None,
+            raid: None,
             follow: None,
             loaded_on: None,
             hangs: None,
@@ -415,6 +418,16 @@ impl Vehicle {
             [to] => (to, (to - self.position).to_angle()),
             [.., before, to] => (to, (to - before).to_angle()),
         };
+        self.reaches(at, heading, p, margin)
+    }
+
+    /// The same for where it is right now.
+    pub fn covers(&self, p: Vec2, margin: f32) -> bool {
+        let there = !self.hidden && self.loaded_on.is_none() && self.altitude < 1.0;
+        there && self.reaches(self.position, self.heading, p, margin)
+    }
+
+    fn reaches(&self, at: Vec2, heading: f32, p: Vec2, margin: f32) -> bool {
         let q = Vec2::from_angle(-heading).rotate(p - at) - self.asset.center.truncate();
         let gap = q.abs() - self.asset.size.truncate() * 0.5;
         gap.max(Vec2::ZERO).length() <= margin
@@ -759,16 +772,19 @@ impl Vehicle {
         });
     }
 
+    /// Is this part of it there now?
+    pub fn shows(&self, part: &oe_assets::VehiclePart) -> bool {
+        // scripts switch named children on and off
+        let off = self.script.children.get(&part.name) == Some(&false);
+        let boat = is_boat_part(part) || self.bridge_layer() && part.name == "boat";
+        let dozer = is_dozer_part(part) && (self.boat_gone || part.name != "rl");
+        !(off || self.boat_gone && boat || dozer)
+    }
+
     /// Add the vehicle's models, lights and rings to the frame.
     pub fn draw(&self, scene: &mut FrameScene, time: f32, selected: bool) {
         for part in &self.asset.parts {
-            // scripts switch named children on and off
-            if self.script.children.get(&part.name) == Some(&false) {
-                continue;
-            }
-            if self.boat_gone && (is_boat_part(part) || self.bridge_layer() && part.name == "boat")
-                || is_dozer_part(part) && (self.boat_gone || part.name != "rl")
-            {
+            if !self.shows(part) {
                 continue;
             }
             let local = match part.kind {

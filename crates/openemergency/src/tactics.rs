@@ -36,7 +36,7 @@ impl App {
             })
             .collect();
         for i in 0..self.vehicles.len() {
-            if !self.vehicles[i].flies {
+            if !self.vehicles[i].flies || self.vehicles[i].raid.is_some() {
                 continue;
             }
             // somebody hangs on the rope: keep still

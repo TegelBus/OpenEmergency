@@ -539,6 +539,16 @@ impl App {
                         .get(&format!("{}/{}", u.department, u.key))
                         .cloned()
                 });
+            // none in the game's files: one of its model
+            if picture.is_none() {
+                let key = format!("likeness/{}", v.asset.prototype.to_lowercase());
+                let made = self.unit_icons.entry(key.clone()).or_insert_with(|| {
+                    let image = crate::likeness::of(v);
+                    let smooth = egui::TextureOptions::LINEAR;
+                    self.ctx.load_texture(&key, image, smooth)
+                });
+                picture = Some(made.clone());
+            }
             for p in self.persons.iter().filter(|p| p.rides_in(v.id)) {
                 seats.push((p.id, self.portrait_of(p)));
             }

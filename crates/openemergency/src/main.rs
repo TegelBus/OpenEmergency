@@ -11,6 +11,7 @@ mod events;
 mod fire;
 mod hud;
 mod ladder;
+mod likeness;
 mod mission;
 mod names;
 mod particles;

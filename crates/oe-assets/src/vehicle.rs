@@ -337,6 +337,8 @@ pub struct UnitEntry {
     pub count: Option<u32>,
     /// Not in the menu; something else brings it.
     pub hidden: bool,
+    /// It only flies over the spot it is sent to.
+    pub flies_over: bool,
 }
 
 impl UnitEntry {
@@ -355,7 +357,7 @@ pub fn unit_catalog(vfs: &Vfs, mission: Option<i32>) -> Vec<UnitEntry> {
         scan_units(
             vfs,
             "units/vehicles/",
-            &["big.dds", "icon_on.dds", "icon.dds"],
+            &["big.dds", "browser_on.dds", "icon_on.dds", "icon.dds"],
             mission,
         )
     };
@@ -425,13 +427,18 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
             .trim()
             .to_string();
         let folder = key.trim_end_matches("unit.xml");
-        let icon = icons.iter().find_map(|f| {
+        let mut pictures = icons.iter().filter_map(|f| {
             let p = format!("{folder}{f}");
-            vfs.read(&p)
-                .ok()
-                .and_then(|d| decode_texture(&d, &p).ok())
-                .map(Arc::new)
+            let data = vfs.read(&p).ok()?;
+            decode_texture(&data, &p).ok().map(Arc::new)
         });
+        // a mod may have left one of them white
+        let first = pictures.next();
+        let blank = |t: &Texture| t.rgba.windows(5).all(|w| w[0] == w[4]);
+        let icon = match first {
+            Some(t) if blank(&t) => pictures.find(|p| !blank(p)).or(Some(t)),
+            t => t,
+        };
         out.push(UnitEntry {
             department,
             key: key_folder,
@@ -451,6 +458,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
             personnel: params.personnel,
             count: params.count.map(|c| c.max(0) as u32),
             hidden: params.hidden,
+            flies_over: params.flies_over,
         });
     }
     out.sort_by(|a, b| a.department.cmp(&b.department).then(a.key.cmp(&b.key)));

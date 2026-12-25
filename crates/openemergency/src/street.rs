@@ -1368,15 +1368,23 @@ impl App {
         }
     }
 
-    /// Wrecks are towed once nobody is left in them.
+    /// A wreck is for the tow truck. One that nobody comes for goes by
+    /// itself: when all is over there, and not before the player's eyes.
     fn clear_wrecks(&mut self, dt: f32) {
         let mut gone = Vec::new();
+        let (eye, sight) = (self.camera.target.truncate(), self.camera.distance + 1500.0);
         for v in self.vehicles.iter_mut().filter(|v| v.wreck) {
             if self.persons.iter().any(|p| p.trapped_in == Some(v.id)) {
                 continue;
             }
+            let near = |i: &incidents::Incident| V2::from_array(i.at).distance(v.position) < 2000.0;
+            if self.street.incidents.iter().any(near) || v.loaded_on.is_some() {
+                v.waiting = 0.0;
+                continue;
+            }
             v.waiting += dt;
-            if v.waiting > 90.0 {
+            let seen = v.position.distance(eye) < sight;
+            if v.waiting > if seen { 600.0 } else { 90.0 } {
                 gone.push(v.id);
                 // the base has one less
                 if let Some(n) = v.from_base.take().and_then(|k| self.fleet.get_mut(&k)) {
@@ -1525,7 +1533,25 @@ impl App {
             return;
         };
         let spots: Vec<(V2, f32)> = match self.vehicles.iter().find(|v| v.id == vehicle) {
-            Some(v) => (0..4).map(|n| self.exit_spot(v, n, &world)).collect(),
+            Some(v) => {
+                let beside: Vec<_> = (0..4).map(|n| self.exit_spot(v, n, &world)).collect();
+                let c = v.center().truncate();
+                let round = (0..24).map(|n| {
+                    let far = v.half_length() + 50.0 + (n / 12) as f32 * 120.0;
+                    let a = v.heading + n as f32 * std::f32::consts::TAU / 12.0;
+                    (c + V2::from_angle(a) * far, a)
+                });
+                // not under this car, or one that waits next to it
+                let clear = |s: &(V2, f32)| {
+                    let free = world.nav_person.is_free(s.0);
+                    free && !self.vehicles.iter().any(|o| o.covers(s.0, 30.0))
+                };
+                let open: Vec<_> = beside.iter().copied().chain(round).filter(clear).collect();
+                match open.is_empty() {
+                    true => beside,
+                    false => open,
+                }
+            }
             None => {
                 // a wreck that belongs to the map
                 let Some(t) = self.things.get(vehicle.into()) else {

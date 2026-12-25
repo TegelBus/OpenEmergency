@@ -124,6 +124,8 @@ struct SavedVehicle {
     #[serde(default)]
     below: bool,
     flight: Option<([f32; 2], bool)>,
+    #[serde(default)]
+    raid: Option<fire_plane::Raid>,
     loaded_on: Option<u32>,
     #[serde(default)]
     hangs: Option<f32>,
@@ -370,6 +372,7 @@ impl App {
             altitude: v.altitude,
             below: v.below,
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
+            raid: v.raid,
             loaded_on: v.loaded_on,
             hangs: v.hangs,
             rope: v.rope.clone(),
@@ -687,6 +690,7 @@ impl App {
             v.altitude = s.altitude;
             v.below = s.below;
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
+            v.raid = s.raid;
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
             v.from_base = s.from_base;
