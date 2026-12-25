@@ -619,6 +619,11 @@ impl App {
                 self.answer(rest == "yes");
                 String::new()
             }
+            // the end of the mission: `finish won`
+            "finish" => {
+                self.finish(rest == "won");
+                String::new()
+            }
             "goals" => {
                 let l = &mut self.state.lesson;
                 l.goals_hidden = !l.goals_hidden && !l.goals_locked;

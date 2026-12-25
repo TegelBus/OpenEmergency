@@ -592,6 +592,12 @@ impl MissionState {
                 3 => "gangster",
                 _ => "civil",
             };
+            if first && now.0 {
+                self.add("lying there", 1);
+            }
+            if first && now.1 {
+                self.add("dead there", 1);
+            }
             for (what, new) in [("injuries", now.0 && !old.0), ("deaths", now.1 && !old.1)] {
                 if new {
                     self.add(&format!("person {what}"), 1);

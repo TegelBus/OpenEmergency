@@ -111,15 +111,15 @@ pub fn load_texts(vfs: &Vfs) -> Texts {
 }
 
 /// How a mission ended.
+#[derive(Clone)]
 pub(super) struct Outcome {
     pub won: bool,
     pub reason: String,
     pub comment: String,
-    pub efficiency: f32,
-    pub persons: f32,
-    pub things: f32,
+    pub result: awards::Result,
     pub time: f32,
-    pub money: i64,
+    pub spent: i64,
+    pub awards: Vec<awards::Award>,
 }
 
 /// The mission being played.
@@ -1076,31 +1076,58 @@ impl App {
         }
     }
 
-    /// How well it went: our own estimate, the original's sum is not known.
-    fn score(&self) -> (f32, f32, f32) {
-        let died = self.state.counter("civil deaths") + self.state.counter("squad deaths");
-        let people = self.rescued as f32 + died as f32;
-        let persons = if people > 0.0 {
-            1.0 - died as f32 / people
-        } else {
-            1.0
+    /// How well it went, by what the map says counts.
+    fn score(&self) -> awards::Result {
+        let count = |name: &str| self.state.counter(name) as f32;
+        let burnt = |fits: &dyn Fn(&crate::fire::FireObject) -> bool| {
+            let all = self.fires.objects.iter().filter(|o| fits(o));
+            all.filter(|o| self.fires.destroyed(o.id() as i64)).count() as f32
         };
-        let burnt = self.fires.objects.iter();
-        let burnt = burnt.filter(|o| self.fires.destroyed(o.id() as i64));
-        let things = (1.0 - burnt.count() as f32 * 0.05).clamp(0.0, 1.0);
-        let squad = self.state.counter("squad injuries") as f32 * 0.05;
-        let total = 0.65 * persons + 0.35 * things - squad;
-        (total.clamp(0.0, 1.0), persons, things)
+        let costs = awards::Costs {
+            injured: count("person injuries") + count("lying there"),
+            dead: count("person deaths") + count("dead there"),
+            houses: burnt(&|o| o.house),
+            vehicles: burnt(&|o| o.vehicle),
+            objects: burnt(&|o| !o.house && !o.vehicle),
+            time: self.state.time / 60.0,
+            budget: self.spent() as f32,
+        };
+        if let Some(s) = self.world.as_ref().and_then(|w| w.map.scoring) {
+            println!("{costs:?}");
+            return awards::result(&s, &costs);
+        }
+        // the map doesn't say: people first
+        let died = costs.dead;
+        let people = (self.rescued as f32 + died).max(1.0);
+        let persons = 1.0 - (died / people).min(1.0);
+        let things = (1.0 - 0.05 * (costs.houses + costs.vehicles + costs.objects)).max(0.0);
+        awards::Result {
+            persons: Some(persons),
+            things: Some(things),
+            total: 0.65 * persons + 0.35 * things,
+            ..Default::default()
+        }
+    }
+
+    /// What the mission has cost so far.
+    fn spent(&self) -> i64 {
+        let budget = self.run.as_ref().map_or(0, |r| r.info.budget);
+        (budget - self.hud.money).max(0)
     }
 
     pub(super) fn finish(&mut self, won: bool) {
-        let (total, persons, things) = self.score();
+        let mut result = self.score();
         let rating = match self.hears("GetRating") {
             true => self.mission_call(Vec3::ZERO, "GetRating", Vec::new()),
             false => None,
         };
         let rating = rating.map_or(1.0, |v| v.as_float()) as f32;
-        let efficiency = if won { total * rating } else { 0.0 };
+        result.total = if won {
+            (result.total * rating).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let efficiency = result.total;
         self.supervisor.silence();
         let (mut reason, mut comment) = (String::new(), String::new());
         let say = |app: &mut App, method: &str, args| {
@@ -1113,12 +1140,13 @@ impl App {
             Some(text)
         };
         if won {
+            let part = |k: Option<f32>| Value::Float(k.unwrap_or(1.0) as f64);
             let scoring = Value::new_struct(
                 "MissionScoring",
                 vec![
                     ("Efficiency", Value::Float(efficiency as f64)),
-                    ("PersonResult", Value::Float(persons as f64)),
-                    ("ThingsResult", Value::Float(things as f64)),
+                    ("PersonResult", part(result.persons)),
+                    ("ThingsResult", part(result.things)),
                 ],
             );
             comment = say(self, "GetSuccessComment", vec![scoring]).unwrap_or_default();
@@ -1134,19 +1162,24 @@ impl App {
         );
         self.state.view = None;
         self.state.pursuit = Default::default();
+        let spent = self.spent();
         let Some(run) = &mut self.run else { return };
+        let mission = run.info.name.clone();
         run.outcome = Some(Outcome {
             won,
             reason,
             comment,
-            efficiency,
-            persons,
-            things,
+            result,
             time: self.state.time,
-            money: self.hud.money,
+            spent,
+            awards: Vec::new(),
         });
         if won {
-            self.missions_done.insert(run.info.name.clone());
+            self.missions_done.insert(mission.clone());
+            let new = self.keep_result(&mission, efficiency);
+            if let Some(o) = self.run.as_mut().and_then(|r| r.outcome.as_mut()) {
+                o.awards = new;
+            }
         }
         self.audio.music_level(if won { 0.7 } else { 0.6 });
     }
@@ -1205,15 +1238,16 @@ impl App {
             }
             return;
         }
-        let title = self.mission_title(&run.info);
-        let map = run.info.map.clone();
+        let (info, outcome) = (run.info.clone(), run.outcome.clone());
+        let title = self.mission_title(&info);
+        let map = info.map.clone();
         let next = self
             .campaign
             .iter()
-            .position(|m| m.name == run.info.name)
+            .position(|m| m.name == info.name)
             .and_then(|i| self.campaign.get(i + 1))
             .map(|m| m.index);
-        let order = self.text(&format!("ID_{:02}", run.info.index));
+        let order = self.text(&format!("ID_{:02}", info.index));
         ui.painter()
             .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
         let ctx = ui.ctx().clone();
@@ -1227,48 +1261,66 @@ impl App {
                     .inner_margin(24.0)
                     .show(ui, |ui| {
                         ui.set_width(560.0);
-                        let Some(o) = &run.outcome else {
+                        let Some(o) = &outcome else {
                             ui.label(RichText::new(&title).size(26.0).strong());
                             ui.add_space(10.0);
                             ui.label(RichText::new(&order).size(16.0));
                             ui.add_space(8.0);
-                            let money = hud_game::format_money(run.info.budget);
+                            let money = hud_game::format_money(info.budget);
                             ui.label(RichText::new(format!("Budget: {money}")).color(WARN));
                             ui.add_space(14.0);
                             begin = Self::big_button(ui, "Start", true).clicked();
                             return;
                         };
                         let (head, color) = if o.won {
-                            ("Mission accomplished", Color32::from_rgb(120, 220, 130))
+                            ("ID_MISSION_SUCCEEDED", Color32::from_rgb(120, 220, 130))
                         } else {
-                            ("Mission failed", Color32::from_rgb(255, 100, 80))
+                            ("ID_MISSION_FAILED", Color32::from_rgb(255, 100, 80))
                         };
+                        let head = self.text(head);
                         ui.label(RichText::new(head).size(28.0).strong().color(color));
                         ui.label(RichText::new(&title).size(16.0).color(Color32::GRAY));
                         ui.add_space(10.0);
                         if !o.reason.is_empty() {
                             ui.label(RichText::new(&o.reason).size(17.0).strong());
                         }
-                        if !o.comment.is_empty() {
+                        if !o.comment.is_empty() && o.comment != o.reason {
                             ui.label(RichText::new(&o.comment).size(15.0));
                         }
                         ui.add_space(10.0);
                         let (m, s) = (o.time as u32 / 60, o.time as u32 % 60);
-                        ui.label(format!("Time: {m}:{s:02}"));
-                        let money = hud_game::format_money(o.money);
-                        ui.label(format!("Money left: {money}"));
+                        let time = format!("{m}:{s:02}");
+                        let money = hud_game::format_money(o.spent);
                         if o.won {
-                            for (what, k) in [
-                                ("People", o.persons),
-                                ("Property", o.things),
-                                ("Total", o.efficiency),
+                            let percent = |k: f32| format!("{:.0}%", k * 100.0);
+                            let r = o.result;
+                            let id = "ID_MISSIONRESULT_";
+                            let person = r.persons.map(percent).unwrap_or_default();
+                            let thing = r.things.map(percent).unwrap_or_default();
+                            for (what, name, shown, k) in [
+                                ("TIME", "Time", time, r.time),
+                                ("BUDGET", "Budget", money, r.budget),
+                                ("PREVENTEDPERSONDAMAGE", "People", person, r.persons),
+                                ("PREVENTEDPROPERTYDAMAGE", "Property", thing, r.things),
+                                ("TOTALEFFICIENCY", "Total", percent(r.total), Some(r.total)),
                             ] {
+                                if let Some(k) = k {
+                                    let what = format!("{id}{what}");
+                                    self.result_row(ui, (&what, name), &shown, k);
+                                }
+                            }
+                            for a in &o.awards {
+                                ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    ui.add_sized([80.0, 18.0], egui::Label::new(what));
-                                    let bar = egui::ProgressBar::new(k).show_percentage();
-                                    ui.add(bar.desired_width(360.0).fill(ACCENT));
+                                    if let Some(t) = self.award_picture(ui.ctx(), a, 90.0) {
+                                        ui.add(t);
+                                    }
+                                    let text = RichText::new(self.text(&a.text)).size(18.0);
+                                    ui.label(text.strong().color(WARN));
                                 });
                             }
+                        } else {
+                            ui.label(format!("{time} · {money}"));
                         }
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
@@ -1291,7 +1343,7 @@ impl App {
         } else if let (true, Some(next)) = (onward, next) {
             self.start_round(&ctx, next);
         } else if menu {
-            if run.info.last && run.outcome.as_ref().is_some_and(|o| o.won) {
+            if info.last && outcome.is_some_and(|o| o.won) {
                 self.show_film("Video/outro.mpg");
             }
             self.run = None;
@@ -1316,11 +1368,34 @@ impl App {
                 let order = order.split('\n').next().unwrap_or_default().to_string();
                 let done = self.missions_done.contains(&m.name);
                 let round = rounds.contains(&m.index).then_some(m.index);
-                (self.mission_title(m), order, m.map.clone(), done, round)
+                let best = self.best.get(&m.name).copied();
+                (
+                    self.mission_title(m),
+                    order,
+                    m.map.clone(),
+                    (done, best),
+                    round,
+                )
             })
             .collect();
         let message = self.message.clone();
+        let have = self
+            .awards_earned()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let have: Vec<_> = have
+            .iter()
+            .filter_map(|a| Some((self.award_picture(&ctx, a, 60.0)?, self.text(&a.text))))
+            .collect();
         let (back, choice) = Self::page(ui, "Campaign", |ui| {
+            if !have.is_empty() {
+                ui.horizontal(|ui| {
+                    for (t, text) in &have {
+                        ui.add(t.clone()).on_hover_text(text);
+                    }
+                });
+            }
             if missions.is_empty() {
                 ui.label("This game or mod has no missions.");
             }
@@ -1341,9 +1416,13 @@ impl App {
                                 let nr = RichText::new(format!("{n:>2}")).size(18.0).color(ACCENT);
                                 ui.label(nr);
                                 ui.label(RichText::new(title).size(18.0).strong());
-                                if *done {
+                                if done.0 {
                                     let green = Color32::from_rgb(120, 220, 130);
-                                    ui.label(RichText::new("done").color(green));
+                                    let how = match done.1 {
+                                        Some(k) => format!("done · {:.0}%", k * 100.0),
+                                        None => "done".into(),
+                                    };
+                                    ui.label(RichText::new(how).color(green));
                                 }
                                 let right = egui::Layout::right_to_left(egui::Align::Center);
                                 ui.with_layout(right, |ui| {

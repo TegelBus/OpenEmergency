@@ -23,6 +23,8 @@ pub mod bridge;
 use aerial::window_in_reach;
 #[path = "audit.rs"]
 mod audit;
+#[path = "awards.rs"]
+mod awards;
 #[path = "boats.rs"]
 mod boats;
 #[path = "campaign.rs"]
@@ -130,6 +132,11 @@ pub struct App {
     /// The missions of the campaign, and those that went well before.
     campaign: Vec<campaign::CampaignMission>,
     missions_done: std::collections::BTreeSet<String>,
+    /// The best result of every mission, 0..1.
+    best: std::collections::BTreeMap<String, f32>,
+    awards: Vec<awards::Award>,
+    /// Seconds on this map.
+    played: f32,
     /// The mission being played, and what its script keeps.
     run: Option<campaign::MissionRun>,
     state: crate::mission::MissionState,
@@ -328,6 +335,9 @@ impl App {
             vfs: None,
             campaign: Vec::new(),
             missions_done: Default::default(),
+            best: Default::default(),
+            awards: Vec::new(),
+            played: 0.0,
             run: None,
             state: Default::default(),
             texts: Default::default(),
@@ -480,6 +490,15 @@ impl App {
         if let Some(done) = stored("missions_done") {
             app.missions_done = done.split_whitespace().map(str::to_string).collect();
         }
+        // `OE_RESULTS` for tests
+        let best = std::env::var("OE_RESULTS").ok();
+        if let Some(best) = best.or_else(|| stored("mission_results")) {
+            let one = |s: &str| {
+                let (name, k) = s.split_once('=')?;
+                Some((name.to_string(), k.parse().ok()?))
+            };
+            app.best = best.split_whitespace().filter_map(one).collect();
+        }
 
         let game_dir = args
             .game
@@ -579,8 +598,10 @@ impl App {
             .filter(|m| vfs.exists(&m.map) && vfs.exists(&m.script))
             .collect();
         self.texts = Arc::new(campaign::load_texts(&vfs));
+        self.load_awards(&vfs);
         self.vfs = Some(Arc::new(vfs));
         self.backdrop = None;
+        self.hud.textures.clear();
     }
 
     fn active_mod_label(&self) -> String {
@@ -1285,6 +1306,7 @@ impl App {
             None => Default::default(),
         };
         self.dummies.clear();
+        self.played = 0.0;
         self.objectives.clear();
         self.script_events.clear();
         self.audio.load(&vfs);
@@ -4138,7 +4160,12 @@ impl App {
             } else {
                 "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
             };
-            let hint = if self.state.lesson.on { "" } else { &hint };
+            self.played += dt;
+            // what the player knows by now need not be told for ever
+            let busy = self.placing.is_some() || self.targeting.is_some();
+            let known = self.run.is_some() || self.round.is_some() || self.played > 180.0;
+            let quiet = self.state.lesson.on || known && !busy;
+            let hint = if quiet { "" } else { &hint };
             painter.text(
                 rect.center_top() + Vec2::new(0.0, 18.0),
                 Align2::CENTER_TOP,
@@ -5276,6 +5303,8 @@ impl eframe::App for App {
         let level = Difficulty::ALL.iter().position(|l| l.0 == self.difficulty);
         storage.set_string("difficulty", level.unwrap_or(1).to_string());
         storage.set_string("missions_done", done.join(" "));
+        let best = self.best.iter().map(|(m, k)| format!("{m}={k:.4}"));
+        storage.set_string("mission_results", best.collect::<Vec<_>>().join(" "));
         storage.set_string("active_mod", self.active_mod.clone().unwrap_or_default());
     }
 

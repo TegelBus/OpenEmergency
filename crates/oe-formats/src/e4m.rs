@@ -111,6 +111,62 @@ pub struct MapObject {
     pub pose: Option<String>,
 }
 
+/// One part of the result of a mission: up to the least all is well, from
+/// the most on nothing is left; `share` is its percentage of the whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Range {
+    pub least: u32,
+    pub most: u32,
+    pub share: u32,
+}
+
+/// What the result of a mission is made of. The injured and the dead count
+/// from the start: those the map has lying there are in it too.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Scoring {
+    pub injured: Range,
+    pub dead: Range,
+    pub houses: Range,
+    pub vehicles: Range,
+    pub objects: Range,
+    /// Minutes.
+    pub time: Range,
+    pub budget: Range,
+}
+
+/// `7 x (u32 least, u32 most, u32 percent), u32 medal, u32 its percentage`,
+/// close to the end, before a table of 256 x 256 bytes.
+fn find_scoring(b: &[u8]) -> Option<Scoring> {
+    const SIZE: usize = 23 * 4;
+    let end = b.len().checked_sub(0x10000 + SIZE)?;
+    (end.saturating_sub(4096)..=end).rev().find_map(|o| {
+        let n = |i: usize| {
+            let at = o + 4 * i;
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        if n(21) > 6 || n(22) > 100 {
+            return None;
+        }
+        let part = |i: usize| Range {
+            least: n(3 * i),
+            most: n(3 * i + 1),
+            share: n(3 * i + 2),
+        };
+        let all: [Range; 7] = std::array::from_fn(part);
+        let fine = |r: &Range| r.least <= r.most && r.most < 10_000_000 && r.share <= 100;
+        let whole = all.iter().filter(|r| fine(r)).map(|r| r.share).sum::<u32>();
+        (all.iter().all(fine) && whole == 100).then(|| Scoring {
+            injured: all[0],
+            dead: all[1],
+            houses: all[2],
+            vehicles: all[3],
+            objects: all[4],
+            time: all[5],
+            budget: all[6],
+        })
+    })
+}
+
 /// How the editor left a person.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PersonStart {
@@ -291,6 +347,8 @@ pub struct Map {
     pub objects: Vec<MapObject>,
     pub areas: Vec<Area>,
     pub triggers: Vec<Trigger>,
+    /// For maps of missions: what the result is made of.
+    pub scoring: Option<Scoring>,
     /// Named routes (`traffic_car02`, `traffic_person01`, `train1`, …).
     pub paths: Vec<MapPath>,
     pub streets: Vec<Street>,
@@ -798,6 +856,7 @@ impl Map {
             objects,
             areas,
             triggers: find_triggers(data, r.o),
+            scoring: find_scoring(data),
             paths,
             streets,
             spawners: find_spawners(data, r.o),
@@ -1601,6 +1660,24 @@ mod tests {
         assert_eq!(a.gradient.as_bytes(), name);
         assert_eq!((a.rain, a.storm, a.flash), (1.0, 0.3, 0.38));
         assert_eq!(a.fog_color, [120, 170, 160]);
+    }
+
+    #[test]
+    fn finds_scoring() {
+        let mut b = vec![255u8; 500];
+        let parts = [
+            2, 6, 25, 0, 2, 35, 0, 0, 0, 0, 3, 10, 3, 40, 15, 5, 15, 10, 2950, 7500, 5,
+        ];
+        for n in parts.into_iter().chain([1u32, 90]) {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(vec![255; 0x10000 + 101]);
+        let s = find_scoring(&b).unwrap();
+        assert_eq!(
+            (s.injured.least, s.dead.share, s.budget.most),
+            (2, 35, 7500)
+        );
+        assert_eq!(find_scoring(&[0; 0x10000]), None);
     }
 
     #[test]
