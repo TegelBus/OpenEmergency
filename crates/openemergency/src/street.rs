@@ -33,6 +33,8 @@ struct Linger {
 /// A spawner of the map with its route.
 struct Source {
     cars: bool,
+    /// Just the spot itself for those who come out of a door and go where
+    /// they like.
     route: Vec<V2>,
     prototypes: Vec<(String, f32)>,
     interval: f32,
@@ -144,16 +146,24 @@ impl Street {
             .iter()
             .enumerate()
             .filter_map(|(n, s)| {
-                let path = s.path.as_ref()?;
-                let route = world
-                    .map
-                    .paths
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(path))?;
-                let cars = s.prototypes[0].0.to_lowercase().contains("/vehicles/");
+                let paths = &world.map.paths;
+                let named = |n: &String| paths.iter().find(|p| p.name.eq_ignore_ascii_case(n));
+                let cars = s
+                    .prototypes
+                    .first()?
+                    .0
+                    .to_lowercase()
+                    .contains("/vehicles/");
+                let route: Vec<V2> = match s.path.as_ref().and_then(named) {
+                    Some(r) => r.points.iter().map(|q| V2::new(q[0], q[1])).collect(),
+                    None if cars => return None,
+                    None => vec![world
+                        .nav_person
+                        .nearest_free(V2::new(s.position[0], s.position[1]))?],
+                };
                 Some(Source {
                     cars,
-                    route: route.points.iter().map(|q| V2::new(q[0], q[1])).collect(),
+                    route,
                     prototypes: match &test_car {
                         Some(c) if cars => vec![(c.clone(), 1.0)],
                         _ => s.prototypes.clone(),
@@ -893,7 +903,9 @@ impl App {
                 true => format!("flies {} at {:.0}", s.path, p.transform.w_axis.z),
                 false => format!("walks {}", s.path),
             });
-            let does = way.or(p.stance.map(str::to_owned))?;
+            let goal = p.path.last().filter(|_| p.on_route);
+            let goal = goal.map(|g| format!("goes to {:.0},{:.0}", g.x, g.y));
+            let does = way.or(p.stance.map(str::to_owned)).or(goal)?;
             let at = p.position.round();
             does.contains(what)
                 .then(|| format!("{} {does} [{}] @{},{}", p.id, p.anim, at.x, at.y))
@@ -1041,6 +1053,11 @@ impl App {
         self.street.busy = self.street.busy.max(cars).max(CARS);
         let mut walkers = self.persons.iter().filter(|p| p.ambient).count();
         let mut sources = std::mem::take(&mut self.street.sources);
+        let doors: Vec<V2> = sources
+            .iter()
+            .filter(|s| s.route.len() == 1)
+            .map(|s| s.route[0])
+            .collect();
         for s in &mut sources {
             let early = !s.cars && self.street.head_start > 0;
             s.wait -= dt;
@@ -1056,7 +1073,7 @@ impl App {
             if s.cars && cars < self.street.busy {
                 cars += self.route_car(world, s) as usize;
             } else if !s.cars && walkers < WALKERS {
-                walkers += self.route_walker(s, early) as usize;
+                walkers += self.route_walker(s, early, &doors) as usize;
             }
         }
         self.street.sources = sources;
@@ -1075,7 +1092,7 @@ impl App {
             .map(|p| p.0.clone())
     }
 
-    fn route_walker(&mut self, s: &Source, halfway: bool) -> bool {
+    fn route_walker(&mut self, s: &Source, halfway: bool, doors: &[V2]) -> bool {
         let Some(asset) =
             (0..4).find_map(|_| self.choose_prototype(s).and_then(|p| self.person_asset(&p)))
         else {
@@ -1084,6 +1101,9 @@ impl App {
         let Some(world) = self.world.clone() else {
             return false;
         };
+        if s.route.len() == 1 {
+            return self.door_walker(&world, asset, s.route[0], doors);
+        }
         let start = if halfway {
             self.incident_rng.next_u32() as usize % (s.route.len() - 1)
         } else {
@@ -1102,6 +1122,41 @@ impl App {
         p.path = s.route[start..].to_vec();
         p.next = 1;
         p.place(&world.map);
+        self.persons.push(p);
+        true
+    }
+
+    /// Somebody comes out of a door and goes in at another one.
+    fn door_walker(
+        &mut self,
+        world: &WorldAsset,
+        asset: std::sync::Arc<oe_assets::PersonAsset>,
+        at: V2,
+        doors: &[V2],
+    ) -> bool {
+        let others: Vec<V2> = doors
+            .iter()
+            .copied()
+            .filter(|d| d.distance(at) > 500.0)
+            .collect();
+        let to = match others.len() {
+            0 => self.walkable_near(at, 4000.0),
+            n => Some(others[self.incident_rng.next_u32() as usize % n]),
+        };
+        let Some(to) = to else { return false };
+        let title = asset.name.clone();
+        let mut p = Person::new(self.next_id, "CIVILIAN", &title, asset, at, 0.0);
+        p.selectable = false;
+        p.ambient = true;
+        p.role = if p.asset.role == 5 { 5 } else { 1 };
+        p.on_route = true;
+        if !p.walk_to(world, to) || p.path.len() < 2 {
+            return false;
+        }
+        let d = p.path[1] - p.path[0];
+        p.heading = d.y.atan2(d.x);
+        p.place(&world.map);
+        self.next_id += 1;
         self.persons.push(p);
         true
     }

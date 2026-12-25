@@ -176,6 +176,12 @@ const BOTTLE: i64 = 65536;
 /// `EQUIP_RIFLE`
 const RIFLE: i64 = 128;
 
+/// The services of `SquadType`.
+pub const FIRE_BRIGADE: i32 = 1;
+pub const POLICE: i32 = 2;
+pub const RESCUE: i32 = 3;
+pub const TECHNICAL: i32 = 4;
+
 /// Full health; scripts use the same scale (`GetLife() < 500`).
 pub const MAX_LIFE: f32 = 1000.0;
 
@@ -186,6 +192,9 @@ pub struct Health {
     pub injured: bool,
     /// Life lost per second while untreated.
     pub drain: f32,
+    /// The same with something dangerous on them.
+    #[serde(default)]
+    pub poison: f32,
     /// Life won per second under a doctor's hands.
     pub gain: f32,
     /// A doctor has looked at the patient, who may now be transported.
@@ -204,6 +213,7 @@ impl Default for Health {
             life: MAX_LIFE,
             injured: false,
             drain: 2.0,
+            poison: 2.0,
             gain: 10.0,
             classified: false,
             healing: false,
@@ -239,6 +249,10 @@ impl Health {
 
     /// One step; true when the person dies in it.
     pub fn update(&mut self, dt: f32) -> bool {
+        if self.contaminated && !self.injured && !self.dead() {
+            self.hurt(self.poison * dt);
+            return false;
+        }
         if !self.injured || self.dead() {
             return false;
         }
@@ -246,7 +260,11 @@ impl Health {
             self.life = (self.life + self.gain * dt).min(MAX_LIFE);
         } else if self.life < MAX_LIFE {
             // once brought back to full life a patient stays stable
-            self.life = (self.life - self.drain * dt).max(0.0);
+            let drain = match self.contaminated {
+                true => self.drain.max(self.poison),
+                false => self.drain,
+            };
+            self.life = (self.life - drain * dt).max(0.0);
         }
         self.dead()
     }
@@ -510,12 +528,49 @@ impl Person {
         self.health.injured || self.health.dead()
     }
 
-    pub fn is_engineer(&self) -> bool {
-        self.asset.prototype.to_lowercase().contains("/engineer")
+    /// The service they work for, as their own file says it: every mod names
+    /// its people in its own language.
+    pub fn serves(&self, service: i32) -> bool {
+        self.asset.role == 2 && self.asset.squad_type == service
     }
 
+    pub fn is_engineer(&self) -> bool {
+        self.serves(TECHNICAL)
+    }
+
+    /// Two people with a stretcher between them.
     pub fn is_paramedic_team(&self) -> bool {
-        self.asset.prototype.to_lowercase().contains("paramedic") && self.asset.bones.len() > 30
+        self.serves(RESCUE) && self.asset.bones.len() > 30
+    }
+
+    pub fn is_doctor(&self) -> bool {
+        let heals = |c: &String| c.eq_ignore_ascii_case("Heal");
+        let file = self.asset.prototype.to_lowercase();
+        self.serves(RESCUE)
+            && !self.is_paramedic_team()
+            && (self.asset.commands.iter().any(heals) || file.contains("doctor"))
+    }
+
+    /// The `PT_…` of the scripts for somebody whose file has a name of its
+    /// own.
+    pub fn trade(&self) -> &'static str {
+        let has = |c: &str| {
+            self.asset
+                .commands
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(c))
+        };
+        match self.asset.squad_type {
+            _ if self.asset.role != 2 => "PT_NOSQUAD",
+            FIRE_BRIGADE if self.sealed() => "PT_FIREFIGHTER_ABC",
+            FIRE_BRIGADE => "PT_FIREFIGHTER_NORMAL",
+            POLICE => "PT_POLICEMEN",
+            RESCUE if self.is_doctor() => "PT_DOCTOR",
+            RESCUE if self.is_paramedic_team() => "PT_PARAMEDIC",
+            RESCUE if has("SendDog") => "PT_LEADERRESCUEDOG",
+            TECHNICAL => "PT_ENGINEER",
+            _ => "PT_UNKNOWN",
+        }
     }
 
     /// Put the person somewhere outside.

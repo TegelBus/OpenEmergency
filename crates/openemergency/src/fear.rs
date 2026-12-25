@@ -13,6 +13,7 @@ const AWAY: f32 = 800.0;
 const FLEE_RANGE: f32 = 500.0;
 /// `INJUREREASON_…` that tell apart what somebody can stand.
 const FIRE: usize = 1;
+pub const SHOT: usize = 2;
 /// So much strength goes in a second for every degree that is too hot.
 const BURNS: f32 = 0.08;
 
@@ -32,11 +33,20 @@ pub struct Nerves {
 }
 
 impl Person {
+    /// What their clothes keep out, by `INJUREREASON_…`.
+    pub fn resists(&self, reason: usize) -> f32 {
+        let worn = self.asset.resistance.get(reason).copied().unwrap_or(0.0);
+        self.nerves.resists.get(&reason).copied().unwrap_or(worn)
+    }
+
+    /// Sealed off from chemicals, germs and radiation?
+    pub fn sealed(&self) -> bool {
+        (5..8).all(|n| self.resists(n) > 0.0)
+    }
+
     /// How much heat this person can stand.
     fn stands(&self, fires: &crate::fire::Fires) -> f32 {
-        let suit = self.nerves.resists.get(&FIRE);
-        let suit = suit.copied().unwrap_or(self.asset.resistance[FIRE]);
-        fires.heat_resistance(&self.asset.material) + suit
+        fires.heat_resistance(&self.asset.material) + self.resists(FIRE)
     }
 
     /// Away from `from`, to somewhere they can walk to.

@@ -332,7 +332,11 @@ impl App {
         }
         let me = self.persons[i].id;
         if let Some(t) = self.person_mut(target) {
-            if t.health.hurt(danger.power) {
+            let vest = match danger.weapon {
+                Weapon::Gun => t.resists(super::fear::SHOT),
+                _ => 0.0,
+            };
+            if t.health.hurt((danger.power - vest).max(0.0)) {
                 t.stop();
                 t.ambient = false;
                 t.busy_anim = None;

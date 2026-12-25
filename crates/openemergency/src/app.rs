@@ -137,6 +137,8 @@ pub struct App {
     awards: Vec<awards::Award>,
     /// Seconds on this map.
     played: f32,
+    /// Until one of the injured moans.
+    moan: f32,
     /// The mission being played, and what its script keeps.
     run: Option<campaign::MissionRun>,
     state: crate::mission::MissionState,
@@ -338,6 +340,7 @@ impl App {
             best: Default::default(),
             awards: Vec::new(),
             played: 0.0,
+            moan: 0.0,
             run: None,
             state: Default::default(),
             texts: Default::default(),
@@ -3433,6 +3436,7 @@ impl App {
         let me = self.persons[pi].position;
         let elapsed = self.persons[pi].actions.elapsed;
         let patient = self.persons.iter_mut().find(|p| p.id == target);
+        let mut first = false;
         let going = patient.is_some_and(|p| {
             let ok = p.on_foot()
                 && p.health.injured
@@ -3442,9 +3446,13 @@ impl App {
                 // a script may forbid any gain: then only a look at the patient
                 && (p.health.gain > 0.0 || elapsed < 4.0);
             p.health.healing |= ok;
+            first = ok && !p.health.classified;
             p.health.classified |= ok;
             ok
         });
+        if first {
+            self.scream(target, "Treated");
+        }
         let doctor = &mut self.persons[pi];
         doctor.busy_anim = going.then_some(if doctor.is_paramedic_team() {
             "paramedictreat"
@@ -3474,6 +3482,7 @@ impl App {
             p.carried_by = Some(pid);
             p.drowning = false;
         }
+        self.scream(target, "Carried");
         self.persons[pi].busy_anim = None;
         false
     }
@@ -3741,6 +3750,20 @@ impl App {
         if let Some(id) = died {
             self.scream(id, "Death");
             self.toast("A casualty has died");
+        }
+        // now and then one of the injured who are on screen moans
+        self.moan -= dt;
+        if self.moan <= 0.0 {
+            self.moan = 5.0 + 7.0 * self.random();
+            let at = self.camera.target.truncate();
+            let lies = |p: &&Person| p.on_foot() && p.health.injured && !p.health.dead();
+            let near = self.persons.iter().filter(lies);
+            let near = near.filter(|p| p.position.distance(at) < 2500.0 && p.role != 5);
+            let all: Vec<u32> = near.map(|p| p.id).collect();
+            let n = (self.random() * all.len() as f32) as usize;
+            if let Some(&id) = all.get(n) {
+                self.scream(id, "Injured");
+            }
         }
     }
 

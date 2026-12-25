@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::mission::{self, Level, View, FIRE_ID_BASE, PATH_ID_BASE, TRIGGER_ID_BASE};
+use crate::persons;
 
 fn text(args: &[Value], i: usize) -> String {
     args.get(i).map(|v| v.as_str()).unwrap_or_default()
@@ -977,8 +978,8 @@ impl ScriptWorld<'_> {
                 let hit = self.near(id, float(args, 0), |w, o| match w.find(o) {
                     Ent::Person(i) => {
                         let p = &w.persons[i];
-                        let kind = p.asset.prototype.to_lowercase();
-                        p.role == 2 && p.on_foot() && (!police || kind.contains("police"))
+                        let right = !police || p.serves(persons::POLICE);
+                        p.role == 2 && p.on_foot() && right
                     }
                     _ => false,
                 });
@@ -1348,18 +1349,17 @@ impl ScriptWorld<'_> {
                 let Ent::Person(i) = self.find(id) else {
                     return Some(Value::Bool(false));
                 };
-                let proto = self.persons[i].asset.prototype.to_lowercase();
-                let words: &[&str] = match name {
-                    "IsPolice" => &["police", "shooter", "scout", "profiler"],
-                    "IsAmbulance" => &["doctor", "paramedic"],
-                    "IsThw" => &["engineer", "rescuedog"],
-                    "IsEngineer" => &["engineer"],
-                    "IsDoctor" => &["doctor"],
-                    "IsParamedicTeam" => &["paramedic"],
-                    "IsFireFighterABC" => &["firefighterabc"],
-                    _ => &["firefighter", "diver"],
-                };
-                Value::Bool(words.iter().any(|w| proto.contains(w)))
+                let p = &self.persons[i];
+                Value::Bool(match name {
+                    "IsPolice" => p.serves(persons::POLICE),
+                    "IsAmbulance" => p.serves(persons::RESCUE),
+                    "IsThw" => p.serves(persons::TECHNICAL),
+                    "IsEngineer" => p.is_engineer(),
+                    "IsDoctor" => p.is_doctor(),
+                    "IsParamedicTeam" => p.is_paramedic_team(),
+                    "IsFireFighterABC" => p.serves(persons::FIRE_BRIGADE) && p.sealed(),
+                    _ => p.serves(persons::FIRE_BRIGADE),
+                })
             }
             _ => return self.hurt_method(id, name, args),
         })
@@ -1404,8 +1404,7 @@ impl ScriptWorld<'_> {
             }
             "GetResistance" => {
                 let n = int(args, 0).max(0) as usize;
-                let suit = p.asset.resistance.get(n).copied().unwrap_or(0.0);
-                Value::Float(p.nerves.resists.get(&n).copied().unwrap_or(suit) as f64)
+                Value::Float(p.resists(n) as f64)
             }
             "SetHealth" => {
                 p.health.energy = float(args, 0);
@@ -1473,9 +1472,7 @@ impl ScriptWorld<'_> {
                 match what {
                     "ContainsSquad" => ours,
                     "ContainsNonSquad" => !ours,
-                    "ContainsPoliceSquad" => {
-                        ours && p.asset.prototype.to_lowercase().contains("police")
-                    }
+                    "ContainsPoliceSquad" => ours && p.serves(persons::POLICE),
                     _ => false,
                 }
             }

@@ -182,6 +182,8 @@ pub struct PersonStart {
     pub equipment: u32,
     /// Life an injured person loses in a second.
     pub drain: f32,
+    /// The same while they have something dangerous on them.
+    pub poison: f32,
     /// Life they win in a second with a doctor.
     pub gain: f32,
 }
@@ -286,6 +288,7 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
         reason: b[q + 28],
         equipment: i32_at(q + 12).unwrap_or(0) as u32,
         drain: rates.map_or(2.0, |r| r[0]),
+        poison: rates.map_or(2.0, |r| r[1]),
         gain: rates.map_or(10.0, |r| r[2]),
     });
     let start = start

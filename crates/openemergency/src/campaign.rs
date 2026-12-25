@@ -385,9 +385,10 @@ impl App {
     }
 
     /// Whoever comes near something radioactive carries it along; only the
-    /// suits of the ABC firefighters keep it out.
+    /// right suit keeps it out.
     fn spread_poison(&mut self) {
         let sources = self.state.poison.clone();
+        let mut victim = None;
         for (id, r) in sources {
             let Ok(id) = u32::try_from(id) else { continue };
             let Some(at) = self.place_of(id) else {
@@ -395,11 +396,14 @@ impl App {
             };
             for p in &mut self.persons {
                 let near = p.on_foot() && p.position.distance(at.w_axis.truncate().truncate()) < r;
-                let suit = p.asset.prototype.to_lowercase().contains("abc");
-                if near && !suit && !p.health.dead() {
+                if near && !p.sealed() && !p.health.dead() && !p.health.contaminated {
+                    victim = Some(p.id);
                     p.health.contaminated = true;
                 }
             }
+        }
+        if let Some(id) = victim {
+            self.scream(id, "Contamination");
         }
     }
 
@@ -1197,6 +1201,7 @@ impl App {
         const INJUREREASON_DROWN: u8 = 4;
         p.health.drain = start.drain;
         p.health.gain = start.gain;
+        p.health.poison = start.poison;
         p.equipment = start.equipment as i64;
         match start.state {
             1 | 2 => p.health.injure(start.life.clamp(MAX_LIFE * 0.05, MAX_LIFE)),

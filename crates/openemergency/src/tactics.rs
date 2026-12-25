@@ -243,7 +243,8 @@ impl App {
         self.has_hit(id, target);
         let down = match self.persons.iter_mut().find(|p| p.id == target) {
             Some(t) => {
-                if t.health.hurt(power) {
+                let vest = t.resists(super::fear::SHOT);
+                if t.health.hurt((power - vest).max(0.0)) {
                     t.stop();
                     t.ambient = false;
                     t.busy_anim = None;

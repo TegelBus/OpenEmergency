@@ -1258,12 +1258,9 @@ impl ScriptWorld<'_> {
     fn person_type(&mut self, i: usize) -> i64 {
         let proto = self.persons[i].asset.prototype.to_lowercase();
         let file = proto.rsplit('/').next().unwrap_or(&proto).to_string();
-        for (prefix, name) in PERSON_TYPES {
-            if file.starts_with(prefix) {
-                return self.consts.get(name).unwrap_or(0);
-            }
-        }
-        0
+        let known = PERSON_TYPES.iter().find(|t| file.starts_with(t.0));
+        let name = known.map_or(self.persons[i].trade(), |t| t.1);
+        self.consts.get(name).unwrap_or(0)
     }
 
     fn warn(&mut self, what: String) {
@@ -3381,13 +3378,7 @@ impl ScriptWorld<'_> {
             "IsRescueDogLeader" => Value::Bool(self.persons[i].leads_dog()),
             "IsDrowning" => Value::Bool(self.persons[i].drowning),
             "IsParamedicTeam" => Value::Bool(self.persons[i].is_paramedic_team()),
-            "IsDoctor" => Value::Bool(
-                self.persons[i]
-                    .asset
-                    .prototype
-                    .to_lowercase()
-                    .contains("doctor"),
-            ),
+            "IsDoctor" => Value::Bool(self.persons[i].is_doctor()),
             "HasAnimation" => {
                 let a = args.first().map(|v| v.as_str()).unwrap_or_default();
                 Value::Bool(self.persons[i].asset.has_animation(&a))
