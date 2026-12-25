@@ -106,6 +106,8 @@ pub struct MapObject {
     pub talk: Option<String>,
     /// For vehicles and persons: the path of the map they go along.
     pub route: Option<String>,
+    /// For vehicles: the name of the person who is stuck in it.
+    pub trapped: Option<String>,
     /// For persons: what they do when nothing else is asked of them, as an
     /// animation (`talkto`, `sit`).
     pub pose: Option<String>,
@@ -334,9 +336,24 @@ fn pose_after(b: &[u8], pos: usize) -> Option<String> {
 /// twice `f32 5000`, `u8 0, u8 1`, and the name of the path (wstr0, may be
 /// empty).
 fn route_after(b: &[u8]) -> Option<String> {
+    wstr_at(b, route_at(b)?).map(|r| r.0)
+}
+
+fn route_at(b: &[u8]) -> Option<usize> {
     const BEFORE: [u8; 10] = [0x00, 0x40, 0x9c, 0x45, 0x00, 0x40, 0x9c, 0x45, 0, 1];
     let at = b.windows(BEFORE.len()).position(|w| w == BEFORE)?;
-    wstr_at(b, at + BEFORE.len()).map(|r| r.0)
+    Some(at + BEFORE.len())
+}
+
+/// Who is stuck in a vehicle: 6 bytes behind its route, a name (wstr0, may
+/// be empty).
+fn trapped_after(b: &[u8]) -> Option<String> {
+    let at = route_at(b)?;
+    let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+    if n > 400 {
+        return None;
+    }
+    wstr_at(b, at + 4 + 2 * n + 2 + 6).map(|r| r.0)
 }
 
 #[derive(Debug, Clone)]
@@ -1069,6 +1086,13 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                                 false => route_after(rest),
                             }
                         });
+                    let trapped = flags
+                        .filter(|_| name.to_lowercase().contains("/vehicles/"))
+                        .and_then(|f| {
+                            let rest = &b[f.1..b.len().min(f.1 + 420)];
+                            let next = rest.windows(needle.len()).position(|w| w == needle);
+                            trapped_after(&rest[..next.unwrap_or(rest.len())])
+                        });
                     let pose = flags
                         .filter(|_| person)
                         .and_then(|_| pose_after(b, end + 4 + 48));
@@ -1084,6 +1108,7 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         }),
                         person,
                         route,
+                        trapped,
                         pose,
                         name: label,
                         prototype: name,
@@ -1510,6 +1535,21 @@ mod tests {
         assert_eq!(route_after(&record("Ring 01")).as_deref(), Some("Ring 01"));
         assert_eq!(route_after(&record("")), None);
         assert_eq!(route_after(&[0; 40]), None);
+    }
+
+    #[test]
+    fn a_wreck_knows_who_is_in_it() {
+        for route in ["", "Ring 01"] {
+            let mut b = vec![0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0];
+            b.extend_from_slice(&5000f32.to_le_bytes());
+            b.extend_from_slice(&5000f32.to_le_bytes());
+            b.extend_from_slice(&[0, 1]);
+            wstr0(&mut b, route);
+            b.extend_from_slice(&[0; 6]);
+            assert_eq!(trapped_after(&b), None);
+            wstr0(&mut b, "personwreck3");
+            assert_eq!(trapped_after(&b).as_deref(), Some("personwreck3"));
+        }
     }
 
     #[test]

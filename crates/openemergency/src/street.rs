@@ -1291,7 +1291,8 @@ impl App {
         // nobody stays trapped in a car that is not there any more
         for p in &mut self.persons {
             if let Some(car) = p.trapped_in {
-                if !self.vehicles.iter().any(|v| v.id == car) {
+                let there = self.things.get(car.into()).is_some();
+                if !there && !self.vehicles.iter().any(|v| v.id == car) {
                     p.trapped_in = None;
                     p.hidden = false;
                 }
@@ -1425,16 +1426,31 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
-        let Some(v) = self.vehicles.iter().find(|v| v.id == vehicle) else {
-            return;
+        let spots: Vec<(V2, f32)> = match self.vehicles.iter().find(|v| v.id == vehicle) {
+            Some(v) => (0..4).map(|n| self.exit_spot(v, n, &world)).collect(),
+            None => {
+                // a wreck that belongs to the map
+                let Some(t) = self.things.get(vehicle.into()) else {
+                    return;
+                };
+                let (c, far) = (t.center().truncate(), t.radius() * 0.6 + 70.0);
+                let turns = (0..12).map(|n| n as f32 * std::f32::consts::TAU / 12.0);
+                let mut all: Vec<(V2, f32)> = turns
+                    .map(|a| (c + V2::from_angle(a) * far, a))
+                    .filter(|s| world.nav_person.is_free(s.0))
+                    .collect();
+                if all.is_empty() {
+                    all.push((c, 0.0));
+                }
+                all
+            }
         };
-        let spots: Vec<(V2, f32)> = (0..4).map(|n| self.exit_spot(v, n, &world)).collect();
         let mut n = 0;
         for p in &mut self.persons {
             if p.trapped_in == Some(vehicle) {
                 p.trapped_in = None;
                 p.hidden = false;
-                (p.position, p.heading) = spots[n % 4];
+                (p.position, p.heading) = spots[n % spots.len()];
                 p.place(&world.map);
                 n += 1;
             }

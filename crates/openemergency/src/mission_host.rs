@@ -1025,7 +1025,26 @@ impl ScriptWorld<'_> {
                     .filter(|p| h.is_some() && p.house.map(|x| x.0) == h && (p.role == 2) == squad);
                 Value::Int(hit.count() as i64)
             }
-            "HasBlockedPerson" => {
+            "RemoveEnclosedPerson" => {
+                let me = u32::try_from(id).ok();
+                for p in self.persons.iter_mut().filter(|p| p.trapped_in == me) {
+                    p.trapped_in = None;
+                    p.hidden = true;
+                }
+                Value::Void
+            }
+            "SetEnclosedPerson" => {
+                let who = text(args, 0);
+                let at = self.position_of(id)?;
+                let mut all = self.persons.iter_mut();
+                if let Some(p) = all.find(|p| p.name.eq_ignore_ascii_case(&who)) {
+                    p.trapped_in = u32::try_from(id).ok();
+                    p.position = at.truncate();
+                    p.hidden = true;
+                }
+                Value::Void
+            }
+            "HasBlockedPerson" | "HasEnclosedPerson" => {
                 let n = self.persons.iter();
                 let inside = n.clone().any(|p| p.trapped_in == Some(id.max(0) as u32));
                 Value::Bool(inside)

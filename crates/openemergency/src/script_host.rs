@@ -967,6 +967,10 @@ impl ScriptWorld<'_> {
         {
             return true;
         }
+        if self.consts.get("OF_PERSON_ENCLOSED") == Some(flag) {
+            let me = u32::try_from(id).ok();
+            return me.is_some() && self.persons.iter().any(|p| p.trapped_in == me);
+        }
         if let Some(n) = self.house_of(id) {
             if self.consts.get("OF_LOCKED") == Some(flag) {
                 return self.locks.houses.contains(&n);
@@ -1003,10 +1007,6 @@ impl ScriptWorld<'_> {
 
     /// Does vehicle `i` carry what flag `flag` stands for?
     fn vehicle_flag(&mut self, i: usize, flag: i64) -> bool {
-        if self.consts.get("OF_PERSON_ENCLOSED") == Some(flag) {
-            let id = self.vehicles[i].id;
-            return self.persons.iter().any(|p| p.trapped_in == Some(id));
-        }
         let bits = self.vehicles[i].asset.flags;
         // what it carries; the rest says what can be done with the vehicle
         flag >= 1 << 16 && bits as i64 & flag != 0
@@ -2266,9 +2266,16 @@ impl Host for ScriptWorld<'_> {
                 return Ok(Value::Bool(false))
             }
             "IsInsideWater" => {
-                return Ok(Value::Bool(
-                    matches!(ent, Ent::Person(i) if self.persons[i].in_water),
-                ))
+                let deep = |at: Vec3| {
+                    let top = self.world.map.water_at(at.x, at.y);
+                    top.is_some_and(|top| at.z < top - 20.0)
+                };
+                return Ok(Value::Bool(match ent {
+                    Ent::Person(i) => self.persons[i].in_water,
+                    // boats lie on it, a car that sank lies below
+                    Ent::Vehicle(i) => deep(self.vehicles[i].transform.w_axis.truncate()),
+                    _ => self.position_of(id).is_some_and(deep),
+                }));
             }
             "SetInsideWater" => {
                 if let Ent::Person(i) = ent {
@@ -3029,9 +3036,6 @@ impl ScriptWorld<'_> {
                 )
             }
             "GetUsedConnectorPosition" => Value::Bool(true),
-            "HasEnclosedPerson" => {
-                Value::Bool(self.persons.iter().any(|p| p.trapped_in == Some(vid)))
-            }
             "IsCivilCar" => {
                 // VT_NOSQUAD, VT_TAXI, VT_BUS, VT_DRIVERCAR
                 let v = &self.vehicles[i];
@@ -3140,25 +3144,6 @@ impl ScriptWorld<'_> {
             "GetFollowTarget" => {
                 let t = self.vehicles[i].follow.map_or(-1, i64::from);
                 Value::handle("GameObject", t)
-            }
-            "RemoveEnclosedPerson" => {
-                for p in self.persons.iter_mut() {
-                    if p.trapped_in == Some(vid) {
-                        p.trapped_in = None;
-                        p.hidden = true;
-                    }
-                }
-                Value::Void
-            }
-            "SetEnclosedPerson" => {
-                let who = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let at = self.vehicles[i].position;
-                let mut all = self.persons.iter_mut();
-                if let Some(p) = all.find(|p| p.name.eq_ignore_ascii_case(&who)) {
-                    p.trapped_in = Some(vid);
-                    p.position = at;
-                }
-                Value::Void
             }
             // how much more than an ordinary one it can take
             "SetMaxEnergy" => {

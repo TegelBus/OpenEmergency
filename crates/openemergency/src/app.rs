@@ -1744,6 +1744,7 @@ impl App {
             return;
         };
         let (mut vehicles, mut persons, mut failed) = (0, 0, 0);
+        let mut ids = HashMap::new();
         for &i in &world.actors {
             let obj = &world.map.objects[i];
             let rot = oe_assets::world::rotation_from_rows(&obj.rotation);
@@ -1815,8 +1816,21 @@ impl App {
                     street::put_on_route(&mut v, obj.route.as_deref(), &world);
                 }
                 v.update_transform(&world.map);
+                ids.insert(i, v.id);
                 self.vehicles.push(v);
                 vehicles += 1;
+            }
+        }
+        // some cars have somebody in them who can't get out
+        for (i, obj) in world.map.objects.iter().enumerate() {
+            let Some(who) = &obj.trapped else { continue };
+            let id = ids.get(&i).copied();
+            let id = id.unwrap_or(crate::fire::OBJECT_ID_BASE + i as u32);
+            let mut all = self.persons.iter_mut();
+            if let Some(p) = all.find(|p| p.name.eq_ignore_ascii_case(who)) {
+                p.trapped_in = Some(id);
+                p.position = V2::new(obj.position[0], obj.position[1]);
+                p.hidden = true;
             }
         }
         println!(
