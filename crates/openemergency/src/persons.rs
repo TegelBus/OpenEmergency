@@ -112,6 +112,10 @@ pub struct Person {
     pub held: f32,
     /// Follows one of the map's walking routes.
     pub on_route: bool,
+    /// Walks or flies along a path of the map, over and over.
+    pub stroll: Option<Stroll>,
+    /// What they do when there is nothing to do, if not the usual thing.
+    pub stance: Option<&'static str>,
     /// Seconds until a passer-by or suspect walks on.
     pub pause: f32,
     /// Seconds of work done on the current action.
@@ -147,6 +151,17 @@ pub struct ScriptState {
     pub behaviour: i64,
     /// Child objects switched on or off (`SetChildEnabled`), lower case.
     pub children: std::collections::HashMap<String, bool>,
+}
+
+/// Somebody on a path of the map.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Stroll {
+    /// Index into `Map::paths`.
+    pub path: usize,
+    /// On the way back.
+    pub back: bool,
+    /// For birds: how high they are at every point of their way.
+    pub heights: Vec<f32>,
 }
 
 /// `EQUIP_RIFLE`
@@ -237,6 +252,13 @@ fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
 }
 
+/// Animations of those who lie there.
+fn is_lying(name: &str) -> bool {
+    ["laying", "unconscious", "die", "dead"]
+        .iter()
+        .any(|w| name.starts_with(w))
+}
+
 impl Person {
     pub fn new(
         id: u32,
@@ -300,6 +322,8 @@ impl Person {
             ambient: false,
             held: 0.0,
             on_route: false,
+            stroll: None,
+            stance: None,
             pause: 0.0,
             work: 0.0,
             pace: 1.0,
@@ -575,6 +599,10 @@ impl Person {
             }
             _ if self.in_water && moving => "swim",
             _ if self.in_water => "swimidle",
+            _ if self.flies() => self.stance.unwrap_or("flying"),
+            _ if self.is_down() && self.stance.is_some_and(is_lying) => {
+                self.stance.unwrap_or_default()
+            }
             _ if self.is_down() => {
                 ["unconscious01", "unconscious02", "unconscious03"][self.id as usize % 3]
             }
@@ -582,6 +610,7 @@ impl Person {
             _ if self.pulls && self.busy_anim.is_none() => "idleheavyobj",
             (false, _, _) => match self.busy_anim {
                 Some(a) => a,
+                None if self.stance.is_some() => self.stance.unwrap_or_default(),
                 None if rifle && self.aiming => "targetrifle",
                 None if rifle => "idlerifle",
                 None if equipped => "idleequipped",
@@ -598,12 +627,20 @@ impl Person {
             self.anim = anim;
             self.anim_time = 0.0;
         }
+        if moving && !self.flies() && self.stance.is_some_and(|s| !s.starts_with("idle")) {
+            self.stance = None;
+        }
         self.moving = moving;
         self.anim_time += dt * 1000.0;
+        if self.stance == Some(anim) && self.asset.plays_once(anim) {
+            // they lay there already
+            self.anim_time = f32::MAX;
+        }
         let (x, y) = (self.position.x, self.position.y);
         let water = map.water_at(x, y).filter(|_| self.in_water);
         let z = match (self.house, water) {
             (Some(h), _) => h.1,
+            _ if self.flies() => self.altitude(),
             _ if self.ledge.is_some_and(|l| l.0 == self.position) => {
                 self.ledge.map_or(0.0, |l| l.1)
             }
@@ -616,6 +653,23 @@ impl Person {
                 _ => self.heading,
             });
         arrived
+    }
+
+    /// A bird on its way through the air.
+    pub fn flies(&self) -> bool {
+        self.stroll.as_ref().is_some_and(|s| !s.heights.is_empty())
+    }
+
+    fn altitude(&self) -> f32 {
+        let Some(s) = &self.stroll else { return 0.0 };
+        let at = |i: usize| s.heights.get(i).or(s.heights.last()).copied();
+        let (a, b) = (self.next.saturating_sub(1), self.next);
+        let (from, to) = (at(a).unwrap_or(0.0), at(b).unwrap_or(0.0));
+        let (Some(p), Some(q)) = (self.path.get(a), self.path.get(b)) else {
+            return to;
+        };
+        let k = self.position.distance(*p) / p.distance(*q).max(1.0);
+        from + (to - from) * k.clamp(0.0, 1.0)
     }
 
     /// Has the person got into the water, or out of it?
@@ -656,7 +710,8 @@ impl Person {
             self.asset
                 .animation(if self.moving { "walk" } else { "idle" })
         });
-        let once = self.posed == Some(self.anim) && self.asset.plays_once(self.anim);
+        let posed = self.posed == Some(self.anim) || self.stance == Some(self.anim);
+        let once = posed && self.asset.plays_once(self.anim);
         let pose = self.asset.pose(anim, self.anim_time, !once);
         scene.skinned.push(SkinnedModel {
             model: self.asset.model.clone(),

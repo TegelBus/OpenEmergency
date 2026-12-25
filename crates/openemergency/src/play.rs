@@ -705,6 +705,8 @@ impl App {
                     None => format!("no {rest}"),
                 }
             }
+            "idlers" => self.idlers(),
+            "folk" => self.folk(rest),
             "traffic" => {
                 let cars: Vec<_> = self.vehicles.iter().filter(|v| v.ambient).collect();
                 let mut slow: Vec<_> = cars.iter().filter(|v| v.waiting > 10.0).collect();
@@ -723,6 +725,8 @@ impl App {
             "look" => match self.play_find(rest) {
                 Some((_, at)) => {
                     self.test_look = Some(at.truncate());
+                    self.camera.target = at;
+                    self.camera.distance = 1100.0;
                     String::new()
                 }
                 None => "not found".into(),

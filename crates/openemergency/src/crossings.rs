@@ -666,7 +666,8 @@ impl App {
             return;
         };
         for p in &mut self.persons {
-            if !p.ambient || !p.is_moving() || p.in_vehicle.is_some() {
+            let walks = p.ambient || p.stroll.is_some();
+            if !walks || !p.is_moving() || p.in_vehicle.is_some() {
                 continue;
             }
             let (s, off) = beside_line(&t.line, p.position);

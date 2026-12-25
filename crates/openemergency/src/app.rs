@@ -1640,6 +1640,13 @@ impl App {
                 // civilians belong to nobody
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
                 p.talk = obj.talk.clone();
+                let pose = obj.pose.as_deref().map(str::to_lowercase);
+                let pose = pose.filter(|a| {
+                    !["none", "idle", "bindpose"].contains(&a.as_str())
+                        && *a != p.asset.idle
+                        && p.asset.has_animation(a)
+                });
+                p.stance = pose.map(|a| crate::names::intern(&a));
                 if let Some(start) = &obj.person {
                     Self::person_as_placed(&mut p, start);
                 }
@@ -1647,7 +1654,9 @@ impl App {
                 if z > world.map.height_at(pos.x, pos.y) + 120.0 {
                     p.ledge = Some((pos, z));
                 }
+                street::set_strolling(&mut p, obj.route.as_deref(), &world);
                 p.place(&world.map);
+                p.drowning &= p.in_water;
                 let id = p.id;
                 self.persons.push(p);
                 self.bring_dog(id);

@@ -298,6 +298,9 @@ pub struct MissionState {
     pub bars: bool,
     /// Triggers that were switched off.
     pub quiet: BTreeSet<String>,
+    /// Waiting points of the map that were switched on or off.
+    #[serde(default)]
+    pub points: BTreeMap<String, bool>,
     pub view: Option<View>,
     pub flight: Option<Flight>,
     /// Where the camera was before the cut scene.

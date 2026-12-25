@@ -104,8 +104,11 @@ pub struct MapObject {
     pub person: Option<PersonStart>,
     /// For persons: the group of texts they pick from when spoken to.
     pub talk: Option<String>,
-    /// For vehicles: the path of the map they drive along.
+    /// For vehicles and persons: the path of the map they go along.
     pub route: Option<String>,
+    /// For persons: what they do when nothing else is asked of them, as an
+    /// animation (`talkto`, `sit`).
+    pub pose: Option<String>,
 }
 
 /// How the editor left a person.
@@ -251,6 +254,20 @@ fn talk_after(b: &[u8]) -> Option<String> {
     })
 }
 
+/// The path a person walks along, in the same place.
+fn walk_after(b: &[u8]) -> Option<String> {
+    let ten = 10f32.to_le_bytes();
+    let at = b.windows(4).position(|w| w == ten)?;
+    wstr_at(b, at + 5).map(|r| r.0)
+}
+
+/// The name of the idle animation, see [`flags_after`].
+fn pose_after(b: &[u8], pos: usize) -> Option<String> {
+    let children = u32::from_le_bytes(b.get(pos + 8..pos + 12)?.try_into().ok()?);
+    let o = pos + 16 + 4 * children.min(1000) as usize;
+    ascii_at(b, o).map(|r| r.0)
+}
+
 /// The route of a vehicle, somewhere in `b`, what comes behind its flags:
 /// twice `f32 5000`, `u8 0, u8 1`, and the name of the path (wstr0, may be
 /// empty).
@@ -278,6 +295,8 @@ pub struct Map {
     pub paths: Vec<MapPath>,
     pub streets: Vec<Street>,
     pub spawners: Vec<Spawner>,
+    pub waiting: Vec<WaitingPoint>,
+    pub halts: Vec<Halt>,
     pub sounds: Vec<SoundZone>,
     pub decals: Vec<Decal>,
     /// Bridges one can cross: height by cell of [`DECK_CELL`] cm. Not in
@@ -355,6 +374,102 @@ fn find_bridge_sites(b: &[u8], start: usize) -> Vec<BridgeSite> {
         }
     }
     all
+}
+
+/// Where passers-by stop for a while: shop windows, kiosks, benches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingPoint {
+    pub name: String,
+    pub position: [f32; 3],
+    /// Where they look.
+    pub direction: [f32; 2],
+    pub radius: f32,
+    pub active: bool,
+    pub kind: u32,
+    /// How many of them stop, 0..1.
+    pub chance: f32,
+    /// Seconds, give or take `variation`.
+    pub duration: f32,
+    pub variation: f32,
+}
+
+impl WaitingPoint {
+    /// Kinds: everybody, and a bench to sit on.
+    pub const STAND: u32 = 0;
+    pub const BENCH: u32 = 8;
+}
+
+/// Where buses and taxis stop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halt {
+    pub name: String,
+    /// The kerb.
+    pub kerb: [f32; 3],
+    /// Where the vehicle stands, and which way.
+    pub position: [f32; 3],
+    pub direction: [f32; 2],
+}
+
+/// Virtual objects of one kind: name, and where the record goes on after it.
+fn virtual_objects(b: &[u8], start: usize, kind: u32) -> Vec<(String, usize)> {
+    let mut mark = vec![3, 1, 0, 0];
+    mark.extend(kind.to_le_bytes());
+    let last = b.len().saturating_sub(200);
+    (start..last)
+        .filter(|&i| b[i..i + 8] == mark[..])
+        .filter_map(|i| wstr_at(b, i + 12))
+        .filter(|(_, o)| *o < last)
+        .collect()
+}
+
+/// After name and box: `u32 0x104`, direction, position, radius, `u8 active`,
+/// `u32 kind`, chance, duration, variation and one more radius.
+fn find_waiting_points(b: &[u8], start: usize) -> Vec<WaitingPoint> {
+    let read = |(name, end): (String, usize)| {
+        let o = end + 24;
+        if b[o..o + 4] != [4, 1, 0, 0] {
+            return None;
+        }
+        let f = |k: usize| f32_at(b, o + 4 + 4 * k);
+        let g = |k: usize| f32_at(b, o + 37 + 4 * k);
+        let kind = u32::from_le_bytes(b[o + 33..o + 37].try_into().ok()?);
+        let good = [f(6), g(0), g(1), g(2)];
+        let good = good.iter().all(|v| (0.0..1.0e5).contains(v));
+        good.then_some(WaitingPoint {
+            name,
+            direction: [f(0), f(1)],
+            position: [f(3), f(4), f(5)],
+            radius: f(6),
+            active: b[o + 32] != 0,
+            kind,
+            chance: g(0),
+            duration: g(1),
+            variation: g(2),
+        })
+    };
+    let all = virtual_objects(b, start, 0x10000).into_iter();
+    all.filter_map(read).collect()
+}
+
+/// After name and an empty box: `u32 0x102`, the kerb, the middle of the
+/// bay, its rotation, and the bay as a polygon.
+fn find_halts(b: &[u8], start: usize) -> Vec<Halt> {
+    let read = |(name, end): (String, usize)| {
+        let o = end + 24;
+        if b[o..o + 4] != [2, 1, 0, 0] {
+            return None;
+        }
+        let f = |k: usize| f32_at(b, o + 4 + 4 * k);
+        let turn: [f32; 9] = std::array::from_fn(|k| f(6 + k));
+        is_rotation(&turn).then_some(Halt {
+            name,
+            kerb: [f(0), f(1), f(2)],
+            position: [f(3), f(4), f(5)],
+            direction: [turn[0], turn[1]],
+        })
+    };
+    let all = virtual_objects(b, start, 0x80000).into_iter();
+    all.filter_map(read).collect()
 }
 
 /// The light and the weather ("Map Properties" of the editor).
@@ -683,6 +798,8 @@ impl Map {
             paths,
             streets,
             spawners: find_spawners(data, r.o),
+            waiting: find_waiting_points(data, r.o),
+            halts: find_halts(data, r.o),
             sounds,
             decals: find_decals(data, r.o),
             decks: Default::default(),
@@ -865,13 +982,21 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                     let person = name.to_lowercase().contains("/persons/");
                     let flags = flags_after(b, end + 4 + 48);
                     let route = flags
-                        .filter(|_| name.to_lowercase().contains("/vehicles/"))
+                        .filter(|_| person || name.to_lowercase().contains("/vehicles/"))
                         .and_then(|f| {
-                            let rest = &b[f.1..b.len().min(f.1 + 300)];
+                            let far = if person { 420 } else { 300 };
+                            let rest = &b[f.1..b.len().min(f.1 + far)];
                             // not the one of the next object
                             let next = rest.windows(needle.len()).position(|w| w == needle);
-                            route_after(&rest[..next.unwrap_or(rest.len())])
+                            let rest = &rest[..next.unwrap_or(rest.len())];
+                            match person {
+                                true => walk_after(rest),
+                                false => route_after(rest),
+                            }
                         });
+                    let pose = flags
+                        .filter(|_| person)
+                        .and_then(|_| pose_after(b, end + 4 + 48));
                     let (burning, person) = flags
                         .and_then(|f| start_after(b, f.1, person))
                         .unwrap_or_default();
@@ -884,6 +1009,7 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         }),
                         person,
                         route,
+                        pose,
                         name: label,
                         prototype: name,
                         position: [f[0], f[1], f[2]],
@@ -1309,6 +1435,16 @@ mod tests {
         assert_eq!(route_after(&record("Ring 01")).as_deref(), Some("Ring 01"));
         assert_eq!(route_after(&record("")), None);
         assert_eq!(route_after(&[0; 40]), None);
+    }
+
+    #[test]
+    fn a_person_knows_its_way() {
+        let mut b = vec![0, 0, 3, 7];
+        b.extend_from_slice(&10f32.to_le_bytes());
+        b.push(1);
+        wstr0(&mut b, "Bird 01");
+        assert_eq!(walk_after(&b).as_deref(), Some("Bird 01"));
+        assert_eq!(walk_after(&[0; 40]), None);
     }
 
     fn wstr0(out: &mut Vec<u8>, s: &str) {

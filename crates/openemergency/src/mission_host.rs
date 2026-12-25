@@ -466,10 +466,13 @@ impl ScriptWorld<'_> {
                 "EnableUpdateMissionOnPause"
                 | "SetNavigatorCounter"
                 | "ActivateLiquid"
-                | "DeactivateLiquid"
-                | "ActivateWaitingPoint"
-                | "DeactivateWaitingPoint",
+                | "DeactivateLiquid",
             ) => Value::Void,
+            ("Game", "ActivateWaitingPoint" | "DeactivateWaitingPoint") => {
+                let point = text(args, 0).to_lowercase();
+                self.mission.points.insert(point, name.starts_with('A'));
+                Value::Void
+            }
             ("Game", "StopAmbientSound") => {
                 self.requests.quiet_zones.push((text(args, 0), 0.0));
                 Value::Void
@@ -1342,6 +1345,10 @@ impl ScriptWorld<'_> {
             }
             "SetMaxHealth" => Value::Void,
             "Injure" => {
+                const DROWN: i64 = 4;
+                let (x, y) = (p.position.x, p.position.y);
+                let wet = self.world.map.water_at(x, y).is_some();
+                p.drowning |= wet && int(args, 0) == DROWN;
                 let life = match args.get(1) {
                     Some(Value::Float(l)) => *l as f32,
                     _ => crate::persons::MAX_LIFE * 0.8,

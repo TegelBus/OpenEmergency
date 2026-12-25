@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::events::{EventDef, Mode};
+use crate::persons::Stroll;
 use incidents::Incident;
+use oe_formats::e4m::WaitingPoint;
 
 /// Passers-by and cars around at the same time.
 const WALKERS: usize = 30;
@@ -19,6 +21,14 @@ const DAMAGED: f32 = 40.0;
 const BROKEN: f32 = 10.0;
 /// How far a fire hose reaches.
 pub const HOSE_LENGTH: f32 = 4500.0;
+
+/// Somebody at a waiting point, or a bus at its stop.
+struct Linger {
+    point: usize,
+    /// Where one goes to stand, until one is there.
+    to: Option<V2>,
+    left: f32,
+}
 
 /// A spawner of the map with its route.
 struct Source {
@@ -41,6 +51,10 @@ pub struct Street {
     gates: Vec<V2>,
     /// The map's own traffic.
     sources: Vec<Source>,
+    /// As many cars as the map began with.
+    busy: usize,
+    /// Who last stopped at which one, and for how many seconds yet.
+    lingering: HashMap<u32, Linger>,
     /// Walkers to put halfway along their routes, so that the streets are
     /// not empty at the start.
     head_start: usize,
@@ -178,6 +192,8 @@ impl Street {
             gates,
             head_start: sources.iter().filter(|s| !s.cars).count().min(WALKERS / 2),
             sources,
+            busy: 0,
+            lingering: HashMap::new(),
             cars,
             hydrants,
             next_walker: 1.0,
@@ -257,6 +273,70 @@ pub fn put_on_route(v: &mut Vehicle, route: Option<&str>, world: &WorldAsset) {
     v.selectable = false;
     v.blue_lights = false;
     drive_route(v, world);
+}
+
+/// Somebody of the map who walks (or flies) along a path.
+pub fn set_strolling(p: &mut Person, route: Option<&str>, world: &WorldAsset) {
+    let mut all = world.map.paths.iter();
+    let path = route.and_then(|r| all.position(|q| q.name.eq_ignore_ascii_case(r)));
+    let Some(path) = path.filter(|_| !p.is_down()) else {
+        return;
+    };
+    p.stroll = Some(Stroll {
+        path,
+        back: false,
+        heights: Vec::new(),
+    });
+    stroll_on(p, world);
+}
+
+/// The next round of somebody on a path: on along it, from the beginning, or
+/// back again.
+fn stroll_on(p: &mut Person, world: &WorldAsset) {
+    let Some(s) = &mut p.stroll else { return };
+    let Some(path) = world.map.paths.get(s.path) else {
+        return;
+    };
+    let mut line = path.points.clone();
+    if line.len() < 2 {
+        p.stroll = None;
+        return;
+    }
+    if s.back {
+        line.reverse();
+    }
+    let flat = |l: &[[f32; 3]]| l.iter().map(|q| V2::new(q[0], q[1])).collect::<Vec<_>>();
+    let end = |q: [f32; 3]| V2::new(q[0], q[1]);
+    let (first, last) = (end(line[0]), end(line[line.len() - 1]));
+    let round = first.distance(last) < 1000.0;
+    if !round && last.distance(p.position) < 100.0 {
+        // out of sight they start again, elsewhere they turn round
+        let inner = world.map.borders.get(1).map(|b| b.bounds);
+        let out =
+            |q: V2| inner.is_some_and(|b| q.x < b[0] || q.x > b[3] || q.y < b[1] || q.y > b[4]);
+        if out(first) && out(last) {
+            p.position = first;
+        } else {
+            s.back = !s.back;
+            line.reverse();
+        }
+        let q = end(line[1]) - p.position;
+        p.heading = q.y.atan2(q.x);
+    }
+    let way = rest_of_route(&flat(&line), p.position, V2::from_angle(p.heading)).0;
+    let ground = |q: &[f32; 3]| world.map.height_at(q[0], q[1]);
+    let flies = line.iter().any(|q| q[2] > ground(q) + 300.0);
+    s.heights = Vec::new();
+    if flies {
+        let near = |w: &V2| {
+            let far = |q: &&[f32; 3]| end(**q).distance_squared(*w);
+            line.iter().min_by(|a, b| far(a).total_cmp(&far(b)))
+        };
+        s.heights = way.iter().map(|w| near(w).map_or(0.0, |q| q[2])).collect();
+        p.pace = 5.0;
+    }
+    p.path = way;
+    p.next = 1;
 }
 
 /// On along its route from where it is; one that goes round starts again,
@@ -647,8 +727,27 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
-        if self.freeplay {
+        if self.freeplay || !self.street.sources.is_empty() {
             self.keep_street_busy(dt, &world);
+        }
+        self.linger(dt, &world);
+        for p in self.persons.iter_mut().filter(|p| p.stroll.is_some()) {
+            let free = p.on_foot()
+                && !p.is_down()
+                && p.arrested_by.is_none()
+                && p.trapped_in.is_none()
+                && p.house.is_none()
+                && p.actions.is_idle()
+                && !p.ambient;
+            if !free {
+                // something came in between
+                if p.flies() {
+                    p.pace = 1.0;
+                }
+                p.stroll = None;
+            } else if !p.is_moving() {
+                stroll_on(p, &world);
+            }
         }
         self.lead_arrested(&world);
         let crews: Vec<V2> = self
@@ -772,10 +871,148 @@ impl App {
         self.vehicles.push(v);
     }
 
+    /// Who stands or stops where (for tests).
+    pub(super) fn idlers(&self) -> String {
+        let all = self.street.lingering.iter();
+        let now = all.filter(|(_, l)| l.left > 0.0).filter_map(|(id, l)| {
+            let car = self.vehicles.iter().any(|v| v.id == *id);
+            let map = &self.world.as_ref()?.map;
+            let name = match car {
+                true => &map.halts[l.point].name,
+                false => &map.waiting[l.point].name,
+            };
+            Some(format!("{id} at {name} {:.0}s", l.left))
+        });
+        now.collect::<Vec<_>>().join(", ")
+    }
+
+    /// Who has a way or a pose of their own, `what` in it (for tests).
+    pub(super) fn folk(&self, what: &str) -> String {
+        let all = self.persons.iter().filter_map(|p| {
+            let way = p.stroll.as_ref().map(|s| match p.flies() {
+                true => format!("flies {} at {:.0}", s.path, p.transform.w_axis.z),
+                false => format!("walks {}", s.path),
+            });
+            let does = way.or(p.stance.map(str::to_owned))?;
+            let at = p.position.round();
+            does.contains(what)
+                .then(|| format!("{} {does} [{}] @{},{}", p.id, p.anim, at.x, at.y))
+        });
+        let all: Vec<String> = all.collect();
+        format!("{}: {}", all.len(), all.join("; "))
+    }
+
+    /// Passers-by stop at shop windows and sit down on benches, buses and
+    /// taxis halt at their stops.
+    fn linger(&mut self, dt: f32, world: &WorldAsset) {
+        const BUS: i32 = 26;
+        const TAXI: i32 = 25;
+        let mut all = std::mem::take(&mut self.street.lingering);
+        all.retain(|id, _| {
+            self.persons.iter().any(|p| p.id == *id) || self.vehicles.iter().any(|v| v.id == *id)
+        });
+        for i in 0..self.persons.len() {
+            let p = &self.persons[i];
+            let (id, at) = (p.id, p.position);
+            let walks = p.ambient && p.on_route || p.stroll.is_some() && !p.flies();
+            let free = walks && !p.is_down() && !p.running;
+            if !free || !p.is_moving() {
+                continue;
+            }
+            if let Some(l) = all.get_mut(&id) {
+                let p = &mut self.persons[i];
+                let point = &world.map.waiting[l.point];
+                if let Some(to) = l.to {
+                    if to.distance(at) > 25.0 {
+                        continue;
+                    }
+                    l.to = None;
+                    p.held = l.left;
+                    let d = point.direction;
+                    p.heading = d[1].atan2(d[0]);
+                    let sits = point.kind == WaitingPoint::BENCH;
+                    p.busy_anim = sits.then_some("sit");
+                }
+                if l.left > 0.0 {
+                    l.left -= dt;
+                    if l.left <= 0.0 {
+                        p.busy_anim = None;
+                    }
+                    continue;
+                }
+                // the same one again only after having been somewhere else
+                let gone = V2::new(point.position[0], point.position[1]).distance(at);
+                if gone > point.radius + 300.0 {
+                    all.remove(&id);
+                }
+                continue;
+            }
+            let near = world.map.waiting.iter().position(|w| {
+                let on = self.state.points.get(&w.name.to_lowercase());
+                on.copied().unwrap_or(w.active)
+                    && [WaitingPoint::STAND, WaitingPoint::BENCH].contains(&w.kind)
+                    && V2::new(w.position[0], w.position[1]).distance(at) < w.radius
+            });
+            let Some(n) = near else { continue };
+            let w = &world.map.waiting[n];
+            let stays = self.random() < w.chance;
+            let left = w.duration + w.variation * (self.random() * 2.0 - 1.0);
+            // not all of them on the same spot
+            let spot = V2::new(w.position[0], w.position[1]);
+            let taken = self
+                .persons
+                .iter()
+                .any(|p| p.id != id && p.held > 0.0 && p.position.distance(spot) < 45.0);
+            let stays = stays && left > 0.5 && !taken;
+            if stays {
+                let p = &mut self.persons[i];
+                p.path.insert(p.next, spot);
+            }
+            let l = Linger {
+                point: n,
+                to: stays.then_some(spot),
+                left: if stays { left } else { 0.0 },
+            };
+            all.insert(id, l);
+        }
+        for v in self.vehicles.iter_mut().filter(|v| v.ambient) {
+            if ![BUS, TAXI].contains(&v.asset.task_type) || !v.is_moving() {
+                continue;
+            }
+            let ahead = V2::from_angle(v.heading);
+            let here = world.map.halts.iter().position(|h| {
+                let (at, way) = (V2::new(h.position[0], h.position[1]), V2::from(h.direction));
+                let d = v.position - at;
+                ahead.dot(way) > 0.8 && d.dot(way).abs() < 120.0 && d.perp_dot(way).abs() < 250.0
+            });
+            match (here, all.get_mut(&v.id)) {
+                (Some(n), None) => {
+                    let l = Linger {
+                        point: n,
+                        to: None,
+                        left: 8.0,
+                    };
+                    all.insert(v.id, l);
+                }
+                (_, Some(l)) if l.left > 0.0 => {
+                    l.left -= dt;
+                    v.held_up = 0.2;
+                    v.waiting = 0.0;
+                }
+                (None, Some(_)) => {
+                    all.remove(&v.id);
+                }
+                _ => {}
+            }
+        }
+        self.street.lingering = all;
+    }
+
     /// Traffic and pedestrians from the map's own spawners.
     fn map_traffic(&mut self, dt: f32, world: &WorldAsset) {
-        let sent = |v: &&Vehicle| v.ambient && v.route.is_none();
-        let mut cars = self.vehicles.iter().filter(sent).count();
+        // those the map begins with drive off it one by one; it stays as busy
+        let mut cars = self.vehicles.iter().filter(|v| v.ambient).count();
+        self.street.busy = self.street.busy.max(cars).max(CARS);
         let mut walkers = self.persons.iter().filter(|p| p.ambient).count();
         let mut sources = std::mem::take(&mut self.street.sources);
         for s in &mut sources {
@@ -790,7 +1027,7 @@ impl App {
                 let r = self.random() * 2.0 - 1.0;
                 s.wait = (s.interval + s.variation * r).max(2.0);
             }
-            if s.cars && cars < CARS {
+            if s.cars && cars < self.street.busy {
                 cars += self.route_car(world, s) as usize;
             } else if !s.cars && walkers < WALKERS {
                 walkers += self.route_walker(s, early) as usize;

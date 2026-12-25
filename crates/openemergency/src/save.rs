@@ -236,6 +236,10 @@ struct SavedPerson {
     ledge: Option<([f32; 2], f32)>,
     ambient: bool,
     on_route: bool,
+    #[serde(default)]
+    stroll: Option<crate::persons::Stroll>,
+    #[serde(default)]
+    stance: Option<String>,
     pace: f32,
     state: SavedState,
     #[serde(default)]
@@ -438,6 +442,8 @@ impl App {
             ledge: p.ledge.map(|l| (l.0.to_array(), l.1)),
             ambient: p.ambient,
             on_route: p.on_route,
+            stroll: p.stroll.clone(),
+            stance: p.stance.map(String::from),
             pace: p.pace,
             state: self.save_state(&p.script),
             more: Some(MorePerson {
@@ -765,6 +771,8 @@ impl App {
             p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
             p.ambient = s.ambient;
             p.on_route = s.on_route;
+            p.stroll = s.stroll.clone();
+            p.stance = s.stance.as_deref().map(crate::names::intern);
             p.pace = s.pace;
             p.script = self.load_state(s.state);
             if let Some(m) = s.more {

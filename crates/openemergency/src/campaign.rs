@@ -1123,8 +1123,9 @@ impl App {
         View::of(&self.camera)
     }
 
-    /// Injured persons, the dead and so on as the map has them.
+    /// Injured persons, those in the water, the dead and so on as the map has them.
     pub(super) fn person_as_placed(p: &mut Person, start: &oe_formats::e4m::PersonStart) {
+        const INJUREREASON_DROWN: u8 = 4;
         p.health.drain = start.drain;
         p.health.gain = start.gain;
         match start.state {
@@ -1136,6 +1137,7 @@ impl App {
             _ => {}
         }
         // INJUREREASON_CONTAM_…: hurt by something they still carry along
+        p.drowning = start.reason == INJUREREASON_DROWN;
         p.health.contaminated |= start.state != 0 && (5..=7).contains(&start.reason);
     }
 
