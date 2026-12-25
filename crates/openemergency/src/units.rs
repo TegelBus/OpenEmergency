@@ -92,6 +92,10 @@ pub struct Vehicle {
     pub script_speed: Option<f32>,
     /// Crashed: does not drive any more.
     pub wreck: bool,
+    /// Belongs to the base of the player: the key of its unit.
+    pub from_base: Option<String>,
+    /// A thief drives it.
+    pub stolen: bool,
     /// Seconds spent waiting (traffic) or cleared (wreck).
     pub waiting: f32,
     /// Seconds held up by a vehicle in front.
@@ -246,6 +250,8 @@ impl Vehicle {
             hidden: false,
             script_speed: None,
             wreck: false,
+            from_base: None,
+            stolen: false,
             waiting: 0.0,
             held: 0.0,
             held_up: 0.0,

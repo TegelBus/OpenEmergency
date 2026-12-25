@@ -27,6 +27,12 @@ pub struct Save {
     next_id: u32,
     next_incident: f32,
     money: i64,
+    #[serde(default)]
+    fleet: Option<HashMap<String, u32>>,
+    #[serde(default)]
+    difficulty: crate::events::Difficulty,
+    #[serde(default)]
+    challenge: bool,
     score: i64,
     arrests: usize,
     #[serde(default)]
@@ -41,7 +47,10 @@ pub struct Save {
     #[serde(default)]
     locks: Option<super::houses::Locks>,
     fires: Vec<crate::fire::SavedPoint>,
-    fire_events: Vec<(u32, i64)>,
+    #[serde(default)]
+    incidents: Vec<super::incidents::Incident>,
+    #[serde(default)]
+    solved: usize,
     objects: Vec<SavedObject>,
     /// Things on the map that were moved or taken away.
     #[serde(default)]
@@ -97,6 +106,8 @@ struct SavedVehicle {
     bucket_down: bool,
     #[serde(default)]
     boat_gone: bool,
+    #[serde(default)]
+    from_base: Option<String>,
     installed: bool,
     /// Map object of the house the ladder stands at.
     #[serde(default)]
@@ -151,10 +162,11 @@ struct SavedPerson {
     in_water: bool,
     #[serde(default)]
     swim_from: Option<usize>,
+    #[serde(default)]
+    ledge: Option<([f32; 2], f32)>,
     ambient: bool,
     on_route: bool,
     pace: f32,
-    score: i64,
     state: SavedState,
 }
 
@@ -257,6 +269,7 @@ impl App {
                 .map(|c| [c.now.yaw, c.now.pitch, c.now.out, c.now.drop]),
             bucket_down: v.bucket.as_ref().is_some_and(|b| b.down),
             boat_gone: v.boat_gone,
+            from_base: v.from_base.clone(),
             installed: v.installed,
             install_target: v.install_target.and_then(object_of),
             cannon: v.cannon,
@@ -310,10 +323,10 @@ impl App {
             drowning: p.drowning,
             in_water: p.in_water,
             swim_from: p.swim_from,
+            ledge: p.ledge.map(|l| (l.0.to_array(), l.1)),
             ambient: p.ambient,
             on_route: p.on_route,
             pace: p.pace,
-            score: p.score,
             state: self.save_state(&p.script),
         });
         // objects scripts made for a moment (sirens) come back by themselves
@@ -339,6 +352,9 @@ impl App {
             next_id: self.next_id,
             next_incident: self.next_incident,
             money: self.hud.money,
+            fleet: Some(self.fleet.clone()),
+            difficulty: self.difficulty,
+            challenge: self.challenge,
             score: self.street.score,
             arrests: self.street.arrests,
             crashes: self.street.crashes.clone(),
@@ -353,7 +369,8 @@ impl App {
                 .collect(),
             locks: Some(self.locks.clone()),
             fires: self.fires.save(),
-            fire_events: self.street.fires.clone(),
+            incidents: self.street.incidents.clone(),
+            solved: self.street.solved,
             objects: objects.collect(),
             things: self.things.save(),
             objectives: self.objectives.clone(),
@@ -438,6 +455,8 @@ impl App {
         match read() {
             Ok(save) => {
                 self.select_mod(save.active_mod.clone());
+                self.challenge = save.challenge;
+                self.difficulty = save.difficulty;
                 let (map, title) = (save.map.clone(), save.title.clone());
                 self.start_loading(ctx, &map, &title);
                 // continue once the map is there
@@ -490,6 +509,7 @@ impl App {
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
+            v.from_base = s.from_base;
             v.hangs = s.hangs;
             v.rope = s.rope;
             if let (Some(c), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
@@ -565,10 +585,10 @@ impl App {
             p.drowning = s.drowning;
             p.in_water = s.in_water;
             p.swim_from = s.swim_from;
+            p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
             p.ambient = s.ambient;
             p.on_route = s.on_route;
             p.pace = s.pace;
-            p.score = s.score;
             p.script = self.load_state(s.state);
             if let Some(v) = s.boarding {
                 p.actions
@@ -621,11 +641,16 @@ impl App {
         if let Some(vfs) = self.vfs.clone() {
             self.fires.restore(&vfs, &save.fires);
         }
-        self.street.fires = save.fire_events;
+        self.street.incidents = save.incidents;
+        self.street.solved = save.solved;
+        self.hide_props();
         self.street.score = save.score;
         self.street.arrests = save.arrests;
         self.rescued = save.rescued;
         self.hud.money = save.money;
+        if let Some(f) = save.fleet {
+            self.fleet = f;
+        }
         self.next_id = self.next_id.max(save.next_id);
         self.next_incident = save.next_incident;
         self.objectives = save.objectives;

@@ -155,6 +155,18 @@ impl App {
         self.texts.get(id).cloned().unwrap_or(id.to_string())
     }
 
+    /// The name of an event. Some mods leave out a few: `…_EVENT_BIRDFLU`.
+    pub(super) fn event_title(&self, id: &str) -> String {
+        if let Some(t) = self.texts.get(id) {
+            return t.trim_end_matches(['.', '!', ' ']).to_string();
+        }
+        let id = id.trim_start_matches("ID_FREEPLAY_EVENT_");
+        let id = id.replace('_', " ").to_lowercase();
+        let mut all = id.chars();
+        let first = all.next().map(|c| c.to_ascii_uppercase());
+        first.into_iter().chain(all).collect()
+    }
+
     pub(super) fn in_mission(&self) -> bool {
         self.run.is_some()
     }

@@ -320,6 +320,8 @@ pub struct UnitEntry {
     pub loadspace: Option<i32>,
     /// Crew types: (personnel id, how many come with the vehicle).
     pub personnel: Vec<(String, u32)>,
+    /// How many the base has at the start of free play.
+    pub count: Option<u32>,
     /// Not in the menu; something else brings it.
     pub hidden: bool,
 }
@@ -423,6 +425,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
             space: params.space,
             loadspace: params.loadspace,
             personnel: params.personnel,
+            count: params.count.map(|c| c.max(0) as u32),
             hidden: params.hidden,
         });
     }

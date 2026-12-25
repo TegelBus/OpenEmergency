@@ -397,7 +397,7 @@ pub fn count_persons(name: &str, persons: &[Person]) -> Option<i64> {
         return None;
     }
     let group = |p: &&Person| match role {
-        None => p.role != 4,
+        None => p.role != 5,
         Some(r) => p.role == r,
     };
     Some(persons.iter().filter(fits).filter(group).count() as i64)

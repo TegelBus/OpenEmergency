@@ -1,6 +1,7 @@
 //! The OpenEmergency game shell: main menu, mods, options, loading screen
 //! and the game view.
 
+use crate::events::Difficulty;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -28,14 +29,22 @@ mod boats;
 mod campaign;
 #[path = "crane.rs"]
 pub mod crane;
+#[path = "crew_panel.rs"]
+mod crew_panel;
 #[path = "dozer.rs"]
 mod dozer;
+#[path = "fleet.rs"]
+mod fleet;
+#[path = "foes.rs"]
+pub mod foes;
 #[path = "helpers.rs"]
 pub mod helpers;
 #[path = "houses.rs"]
 pub mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "incidents.rs"]
+mod incidents;
 #[path = "play.rs"]
 mod play;
 #[path = "rope.rs"]
@@ -66,6 +75,7 @@ const PANEL: Color32 = Color32::from_rgba_premultiplied(14, 18, 26, 225);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Menu,
+    Freeplay,
     Campaign,
     Saves,
     Mods,
@@ -146,7 +156,22 @@ pub struct App {
     consts: Option<Constants>,
     fires: crate::fire::Fires,
     /// Seconds until the next freeplay incident.
+    /// Who the player wants along in a kind of unit, by its key.
+    crews: HashMap<String, Vec<String>>,
+    /// How many of the chosen unit to send.
+    send_count: usize,
     next_incident: f32,
+    /// Seconds without any event.
+    quiet: f32,
+    difficulty: Difficulty,
+    /// Free play until it gets too much.
+    challenge: bool,
+    /// What the base of the player has, by unit key.
+    fleet: HashMap<String, u32>,
+    last_clock: f32,
+    /// Part of a point, in a challenge.
+    points: f32,
+    finish: Option<fleet::Finish>,
     test_ignite: bool,
     /// (test) run the rescue chain up to this stage.
     test_stage: u8,
@@ -299,7 +324,16 @@ impl App {
             commands: None,
             consts: None,
             fires: crate::fire::Fires::empty(),
+            crews: HashMap::new(),
+            send_count: 1,
             next_incident: 45.0,
+            quiet: 0.0,
+            difficulty: Default::default(),
+            challenge: false,
+            fleet: HashMap::new(),
+            last_clock: 0.0,
+            points: 0.0,
+            finish: None,
             test_ignite: args.ignite,
             test_stage: args.rescue,
             test_scenario: args.scenario.clone(),
@@ -382,6 +416,9 @@ impl App {
             app.hud.modern = false;
         }
 
+        if let Some(n) = stored("difficulty").and_then(|n| n.parse::<usize>().ok()) {
+            app.difficulty = Difficulty::ALL.get(n).map_or(app.difficulty, |l| l.0);
+        }
         if let Some(done) = stored("missions_done") {
             app.missions_done = done.split_whitespace().map(str::to_string).collect();
         }
@@ -421,6 +458,7 @@ impl App {
             app.start_loading(&cc.egui_ctx, &path, map);
         } else if let Some(screen) = &args.screen {
             app.screen = match screen.as_str() {
+                "freeplay" => Screen::Freeplay,
                 "campaign" => Screen::Campaign,
                 "saves" => Screen::Saves,
                 "mods" => Screen::Mods,
@@ -689,7 +727,7 @@ impl App {
                     ui.add_space(40.0);
 
                     if Self::big_button(ui, "Free Play", has_game).clicked() {
-                        self.start_loading(&ctx, "Maps/freeplay.e4m", "Free Play");
+                        self.screen = Screen::Freeplay;
                     }
                     ui.add_space(8.0);
                     if Self::big_button(ui, "Load game", has_game).clicked() {
@@ -1055,6 +1093,7 @@ impl App {
         self.selected_persons.clear();
         self.person_assets.clear();
         self.portraits.clear();
+        self.crews.clear();
         self.placing = None;
         self.order_marker = None;
         self.sim_time = 0.0;
@@ -1127,8 +1166,10 @@ impl App {
             Some(world) => crate::fire::Fires::new(&vfs, world),
             None => crate::fire::Fires::empty(),
         };
+        let mode = self.mode();
+        self.fill_base(&vfs);
         self.street = match &self.world {
-            Some(world) => street::Street::new(&vfs, world),
+            Some(world) => street::Street::new(&vfs, world, mode),
             None => Default::default(),
         };
         let mut state = crate::mission::MissionState::new(false);
@@ -1162,6 +1203,7 @@ impl App {
         self.name_map_objects();
         self.spawn_map_actors();
         self.stage_crashes();
+        self.hide_props();
         self.groups = Default::default();
         self.help_text = None;
         self.start_mission(&vfs);
@@ -1326,7 +1368,12 @@ impl App {
                 return;
             }
         };
-        if unit.price.unwrap_or(0) as i64 > self.hud.money {
+        let price = if self.has_base() {
+            0
+        } else {
+            unit.price.unwrap_or(0) as i64
+        };
+        if price > self.hud.money {
             self.toast(format!("Not enough money for the {}", unit.name));
             return;
         }
@@ -1355,7 +1402,7 @@ impl App {
         {
             start += back * (asset.size.x * 0.5 + 60.0);
         }
-        self.hud.money -= unit.price.unwrap_or(0) as i64;
+        self.hud.money -= price;
         self.radio_call("Spawn");
         let mut v = Vehicle::new(
             self.next_id,
@@ -1366,11 +1413,8 @@ impl App {
             heading,
         );
         self.next_id += 1;
-        for (id, count) in &unit.personnel {
-            for _ in 0..*count {
-                v.crew.push(id.to_uppercase());
-            }
-        }
+        v.crew = self.crew_of(&unit);
+        v.from_base = self.has_base().then(|| unit.key.clone());
         v.transports = unit.loadspace.map_or(0, |s| s.max(0) as usize);
         v.capacity = unit
             .space
@@ -1486,6 +1530,10 @@ impl App {
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
                 if let Some(start) = &obj.person {
                     Self::person_as_placed(&mut p, start);
+                }
+                let z = obj.position[2];
+                if z > world.map.height_at(pos.x, pos.y) + 120.0 {
+                    p.ledge = Some((pos, z));
                 }
                 p.place(&world.map);
                 let id = p.id;
@@ -2279,10 +2327,13 @@ impl App {
                 }
                 Some(Action::ScoutHouse(h)) => self.scout_house(pi, h),
                 Some(Action::ScoutArea) => self.scout_area(pi),
-                Some(Action::Use(_)) => {
+                Some(Action::Use(t)) => {
                     let p = &mut self.persons[pi];
                     let busy = p.actions.elapsed < 1.5;
                     p.busy_anim = busy.then_some("useobjmid");
+                    if !busy {
+                        self.used(t);
+                    }
                     busy
                 }
                 Some(Action::Pull(t)) => self.pull(pi, t),
@@ -2857,6 +2908,8 @@ impl App {
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world, dt);
         self.update_street(dt);
+        self.foes(dt);
+        self.cover();
         self.check_hoses();
         self.damage_vehicles(dt);
         self.turn_at_barriers();
@@ -3208,7 +3261,7 @@ impl App {
     /// What vehicles that left the map took along: patients to hospital,
     /// suspects to the police station.
     fn deliver(&mut self, gone: &[u32]) {
-        let (mut saved, mut arrested, mut points) = (0, 0, 0);
+        let (mut saved, mut arrested) = (0, 0);
         for p in &self.persons {
             if !p.patient || !p.in_vehicle.is_some_and(|v| gone.contains(&v)) {
                 continue;
@@ -3218,13 +3271,11 @@ impl App {
             } else if p.role == 3 {
                 arrested += 1;
             }
-            points += p.score;
         }
-        self.street.score += points;
         if saved > 0 {
             self.rescued += saved;
             if !self.in_mission() {
-                self.hud.money += saved as i64 * self.street.params.reward;
+                self.earn(saved as i64 * self.street.params.reward);
             }
             self.toast("The patient is on the way to hospital");
         }
@@ -3419,11 +3470,11 @@ impl App {
             return;
         };
         let (vid, at) = (v.id, v.position + V2::new(500.0, 100.0));
-        let Some(spot) = self.casualty(at) else {
+        let Some(patient) = self.casualty(at) else {
             println!("no casualty could be placed");
             return;
         };
-        let patient = self.persons.last().map_or(0, |p| p.id);
+        let spot = self.persons.last().map_or(at, |p| p.position);
         let state = |app: &App, what: &str| match app.persons.iter().find(|p| p.id == patient) {
             Some(p) => println!(
                 "{what}: life {}%, classified {}, carried {}, in ambulance {}",
@@ -3569,6 +3620,8 @@ impl App {
             return;
         }
         self.street_events(dt);
+        self.run_incidents(dt);
+        self.accounts(dt);
     }
 
     fn frame_scene(&mut self) -> FrameScene {
@@ -3767,6 +3820,8 @@ impl App {
                 self.command_bar(ui, rect);
                 self.group_bar(ui, rect);
             }
+            self.crew_panel(ui, rect);
+            self.finish_window(ui);
             self.draw_target_menu(ui, rect);
             self.help_window(ui, rect);
             self.objectives_list(ui, rect);
@@ -3826,7 +3881,7 @@ impl App {
         if !self.paused {
             self.mission_windows(ui, rect);
         }
-        if self.paused {
+        if self.paused && self.finish.is_none() {
             self.pause_menu(ui, rect);
         } else {
             ui.ctx().request_repaint();
@@ -3929,7 +3984,19 @@ impl App {
         if response.clicked() {
             if let Some(index) = self.placing.take() {
                 if let Some(p) = units::pick_ground(&world.map, origin, dir) {
-                    self.order_unit(index, p);
+                    let unit = self.catalog[index].clone();
+                    let n = match self.has_base() {
+                        true => self.send_count.min(self.at_base(&unit) as usize),
+                        false => self.send_count.max(1),
+                    };
+                    for _ in 0..n {
+                        self.order_unit(index, p);
+                    }
+                    if n == 0 {
+                        self.toast(format!("No {} at the base: buy one first", unit.name));
+                        self.placing = Some(index);
+                    }
+                    self.send_count = 1;
                 }
             } else {
                 let shift = ui.input(|i| i.modifiers.shift);
@@ -4820,6 +4887,7 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.screen {
                 Screen::Menu => self.menu_screen(ui),
+                Screen::Freeplay => self.freeplay_screen(ui),
                 Screen::Campaign => self.campaign_screen(ui),
                 Screen::Saves => self.saves_screen(ui),
                 Screen::Mods => self.mods_screen(ui),
@@ -4849,6 +4917,8 @@ impl eframe::App for App {
         storage.set_string("volume", self.audio.volume.to_string());
         storage.set_string("modern_hud", self.hud.modern.to_string());
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();
+        let level = Difficulty::ALL.iter().position(|l| l.0 == self.difficulty);
+        storage.set_string("difficulty", level.unwrap_or(1).to_string());
         storage.set_string("missions_done", done.join(" "));
         storage.set_string("active_mod", self.active_mod.clone().unwrap_or_default());
     }

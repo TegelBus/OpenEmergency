@@ -54,6 +54,13 @@ impl App {
             let id = *self.selected_ids().first()?;
             return Some((id as i64, self.place_of(id)?.w_axis.truncate()));
         }
+        // what the first event is about
+        if what == "event" {
+            let i = self.street.incidents.first()?;
+            let id = i.object.or(i.repairs.first().copied());
+            let [x, y] = i.at;
+            return Some((id.map_or(FLOOR_ID, i64::from), Vec3::new(x, y, 0.0)));
+        }
         let what = what.to_lowercase();
         let named = |n: &str| n.eq_ignore_ascii_case(&what);
         let is = |p: &str| p.to_lowercase().contains(&what);
@@ -493,6 +500,48 @@ impl App {
                 }
                 out
             }
+            // units whose crew knows a command
+            "who" => {
+                let catalog = self.catalog.clone();
+                let mut all = Vec::new();
+                for u in &catalog {
+                    for (c, _) in &u.personnel {
+                        let same = |p: &&UnitEntry| p.id.eq_ignore_ascii_case(c);
+                        let Some(p) = self.personnel.iter().find(same).cloned() else {
+                            continue;
+                        };
+                        let knows = |a: Arc<PersonAsset>| a.commands.iter().any(|c| c == rest);
+                        if self.person_asset(&p.prototype).is_some_and(knows) {
+                            all.push(format!("{}: {c}", u.key));
+                        }
+                    }
+                }
+                all.dedup();
+                all.join(", ")
+            }
+            // an event of free play, by its tag
+            "event" => {
+                let Some(e) = self.street.params.any_event(rest) else {
+                    return "no such event".into();
+                };
+                let at = self.announce(&e);
+                self.test_look = at.or(self.test_look);
+                match at {
+                    Some(at) => format!("at {}", at.round()),
+                    None => "not possible here".into(),
+                }
+            }
+            "events" => {
+                let all = self.street.incidents.iter();
+                let all = all.filter(|i| rest.is_empty() || i.tag == rest).map(|i| {
+                    let who = i.patients.iter().chain(&i.culprits);
+                    let who: Vec<String> = who.map(|id| self.play_state(*id as i64)).collect();
+                    let what = (&i.fires, &i.repairs, i.car, i.object);
+                    let how = (i.age.round(), i.step, i.wait.round(), i.lost);
+                    format!("{} {how:?} {what:?}\n      {}", i.tag, who.join("\n      "))
+                });
+                all.collect::<Vec<_>>().join("\n    ")
+            }
             "alarms" => {
                 let mut n = rest.split(' ').filter_map(|n| n.parse().ok());
                 let only = Some(rest).filter(|r| r.starts_with('a'));
@@ -546,6 +595,18 @@ impl App {
                     .collect();
                 all.join(", ")
             }
+            // the unit with this key gets somebody else on board
+            "along" => {
+                let (key, who) = rest.split_once(' ').unwrap_or((rest, ""));
+                let same = |u: &&UnitEntry| u.name.eq_ignore_ascii_case(key);
+                let unit = self.catalog.iter().find(same).cloned();
+                unit.is_some_and(|u| self.take_along(&u, who)).to_string()
+            }
+            "menu" => {
+                let named = |u: &UnitEntry| u.name.eq_ignore_ascii_case(rest);
+                self.placing = self.catalog.iter().position(named);
+                String::new()
+            }
             "order" => {
                 let key = |u: &UnitEntry| {
                     u.key.eq_ignore_ascii_case(rest) || u.name.eq_ignore_ascii_case(rest)
@@ -562,8 +623,11 @@ impl App {
                 }
             }
             "place" => {
-                // right to where the camera looks
-                let at = self.camera.target.truncate();
+                // right there, or to where the camera looks
+                let at = match self.play_find(rest) {
+                    Some((_, at)) if !rest.is_empty() => at.truncate(),
+                    _ => self.camera.target.truncate(),
+                };
                 let world = self.world.clone();
                 let taken: Vec<V2> = self.vehicles.iter().map(|v| v.position).collect();
                 if let (Some(w), Some(id)) = (world, me) {

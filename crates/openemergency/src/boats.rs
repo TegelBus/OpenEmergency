@@ -185,7 +185,7 @@ impl App {
     }
 
     /// Somebody in the water who can't get out any more.
-    pub(super) fn drowning_person(&mut self, score: i64) -> Option<V2> {
+    pub(super) fn drowning_person(&mut self) -> Option<u32> {
         let world = self.world.clone()?;
         let mut spots = world.dive_spots();
         // one at a time in the same place
@@ -198,19 +198,18 @@ impl App {
             spots.retain(|p| world.map.deck_at(p.x, p.y).is_none());
         }
         let at = *spots.get(self.incident_rng.next_u32() as usize % spots.len().max(1))?;
-        self.drowning_at(at, score)
+        self.drowning_at(at)
     }
 
-    fn drowning_at(&mut self, at: V2, score: i64) -> Option<V2> {
+    fn drowning_at(&mut self, at: V2) -> Option<u32> {
         let world = self.world.clone()?;
         let id = self.new_civilian(at)?;
         let life = 600.0 + 300.0 * self.random();
         let p = self.person_mut(id)?;
         p.drowning = true;
         p.health.injure(life);
-        p.score = score;
         p.place(&world.map);
-        Some(at)
+        Some(id)
     }
 
     /// (test) the fire boat puts out what burns near the water.
@@ -283,7 +282,7 @@ impl App {
             .dive_spots()
             .into_iter()
             .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
-        let Some(at) = nearest.and_then(|p| self.drowning_at(p, 1000)) else {
+        let Some(at) = nearest.filter(|p| self.drowning_at(*p).is_some()) else {
             println!("no diving area on this map");
             return;
         };

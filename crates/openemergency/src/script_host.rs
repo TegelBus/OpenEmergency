@@ -908,6 +908,11 @@ impl ScriptWorld<'_> {
             if self.consts.get("OF_LOCKED") == Some(flag) {
                 return self.locks.houses.contains(&n);
             }
+            if self.consts.get("OF_USABLE_WITH_MEGAPHONE") == Some(flag)
+                && self.locks.listening.contains(&n)
+            {
+                return true;
+            }
             let h = &self.world.houses[n];
             if self.consts.get("OF_ACCESSIBLE") == Some(flag) {
                 return h.accessible && h.entrance.is_some();
@@ -2055,6 +2060,10 @@ impl Host for ScriptWorld<'_> {
                 if let Some(s) = self.script_state(id) {
                     s.behaviour = b;
                 }
+                if let Ent::Person(i) = ent {
+                    let p = &mut self.persons[i];
+                    p.danger = crate::app::foes::Danger::of_behaviour(p.role, b);
+                }
                 return Ok(Value::Void);
             }
             "GetBehaviour" => {
@@ -2154,12 +2163,19 @@ impl Host for ScriptWorld<'_> {
                 }
                 return Ok(Value::Void);
             }
+            "SetShootPower" => {
+                if let Ent::Person(i) = ent {
+                    if let Some(d) = &mut self.persons[i].danger {
+                        d.power = args.first().map_or(100.0, |v| v.as_float()).max(1.0) as f32;
+                    }
+                }
+                return Ok(Value::Void);
+            }
             // nothing in this engine to switch
             "SetPlayerMP"
             | "SetDisableGangsterSymbol"
             | "EnableAutoTarget"
             | "SetPlacement"
-            | "SetShootPower"
             | "PlaceObjectInRightHand"
             | "RemoveObjectInRightHand"
             | "SetUpgradeLevel" => return Ok(Value::Void),
@@ -2608,6 +2624,10 @@ impl Host for ScriptWorld<'_> {
         match ent {
             Ent::Vehicle(i) => self.vehicle_method(i, id, name, args),
             Ent::Person(i) => self.person_method(i, id, name, args),
+            // asked about something that can't be so
+            _ if ["IsCivilCar", "IsDrowning", "IsEquipped", "IsLocked"].contains(&name) => {
+                Ok(Value::Bool(false))
+            }
             _ => Ok(self.unknown(name)),
         }
     }
@@ -2928,6 +2948,7 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
+            "IsDrowning" | "IsEquipped" | "IsLocked" => Value::Bool(false),
             _ => {
                 let _ = id;
                 self.unknown(name)
@@ -2945,7 +2966,10 @@ impl ScriptWorld<'_> {
         Ok(match name {
             "GetRole" => Value::Int(self.persons[i].role as i64),
             "SetRole" => {
-                self.persons[i].role = args.first().map_or(1, |v| v.as_int()) as i32;
+                let role = args.first().map_or(1, |v| v.as_int()) as i32;
+                let p = &mut self.persons[i];
+                p.role = role;
+                p.drowning |= role == 4;
                 Value::Void
             }
             "GetState" => {
@@ -3089,6 +3113,7 @@ impl ScriptWorld<'_> {
                 }
                 Value::Void
             }
+            "IsCivilCar" | "IsLocked" => Value::Bool(false),
             _ => self.unknown(name),
         })
     }

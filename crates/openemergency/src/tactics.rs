@@ -166,6 +166,8 @@ impl App {
     /// An officer shoots at `target`; false when it is over.
     pub(super) fn shoot(&mut self, pi: usize, target: u32) -> bool {
         let me = self.persons[pi].position;
+        let rifle = self.consts.as_ref().and_then(|c| c.known("EQUIP_RIFLE"));
+        let rifle = rifle == Some(self.persons[pi].equipment);
         let at = self
             .persons
             .iter()
@@ -181,7 +183,7 @@ impl App {
             return false;
         };
         p.heading = (at - me).y.atan2((at - me).x);
-        p.busy_anim = Some("shoot");
+        p.busy_anim = Some(if rifle { "shootrifle" } else { "pistolshoot" });
         if p.actions.elapsed < 1.0 {
             return true;
         }
@@ -231,7 +233,7 @@ impl App {
     /// A flash grenade: everybody near it is stunned for a while.
     pub(super) fn throw_flash(&mut self, pi: usize, at: V2) -> bool {
         let p = &mut self.persons[pi];
-        p.busy_anim = Some("throw");
+        p.busy_anim = Some("throwgrenade01");
         if p.actions.elapsed < 1.0 {
             return true;
         }
@@ -256,6 +258,19 @@ impl App {
     pub(super) fn negotiate(&mut self, pi: usize, target: u32) -> bool {
         let me = self.persons[pi].position;
         let done = self.persons[pi].actions.elapsed > 6.0;
+        if self
+            .street
+            .incidents
+            .iter()
+            .any(|i| i.object == Some(target))
+        {
+            // with whoever is in that house
+            if done {
+                self.talk_to_house(target);
+            }
+            self.persons[pi].busy_anim = (!done).then_some("talkmegaphone");
+            return !done;
+        }
         let Some(t) = self
             .persons
             .iter_mut()
@@ -274,7 +289,7 @@ impl App {
         }
         let p = &mut self.persons[pi];
         p.heading = (at - me).y.atan2((at - me).x);
-        p.busy_anim = (!done).then_some("talk");
+        p.busy_anim = (!done).then_some("talkmegaphone");
         !done
     }
 
@@ -380,12 +395,17 @@ impl App {
     /// The mission's goals, top left.
     pub(super) fn objectives_list(&self, ui: &egui::Ui, rect: Rect) {
         let shown: Vec<_> = self.objectives.iter().filter(|o| !o.0.is_empty()).collect();
-        if shown.is_empty() {
+        let events = self.street.incidents.iter();
+        let events = events.filter_map(|i| self.street.params.any_event(&i.tag));
+        let events: Vec<_> = events
+            .map(|e| (self.event_title(&e.title), false))
+            .collect();
+        if shown.is_empty() && events.is_empty() {
             return;
         }
         let painter = ui.painter();
         let mut y = rect.top() + 56.0;
-        for (text, done) in shown {
+        for (text, done) in shown.into_iter().chain(&events) {
             let color = if *done {
                 Color32::from_rgb(120, 220, 130)
             } else {

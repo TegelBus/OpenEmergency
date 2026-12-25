@@ -75,13 +75,15 @@ pub struct Person {
     pub basket: Option<u32>,
     /// Hanging on a rope, with the hands at this height.
     pub aloft: Option<f32>,
+    /// The map put them up here: a window, a roof; until they move.
+    pub ledge: Option<(Vec2, f32)>,
     /// Wants to get out of it, and go there.
     pub basket_exit: Option<Vec2>,
     /// What it holds: equipment number and model.
     pub in_hand: (i64, Option<Arc<oe_assets::ModelAsset>>),
     /// Taking aim with a rifle.
     pub aiming: bool,
-    /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 animal.
+    /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 drowning, 5 animal.
     pub role: i32,
     /// The officer who leads this person along.
     pub arrested_by: Option<u32>,
@@ -122,8 +124,10 @@ pub struct Person {
     pub facing: Option<f32>,
     /// On the way down to a jump pad.
     pub jump: Option<crate::app::helpers::Jump>,
-    /// Points for rescuing or arresting this person.
-    pub score: i64,
+    /// Attacks others, and how.
+    pub danger: Option<crate::app::foes::Danger>,
+    /// Seconds until the next attack.
+    pub reload: f32,
     pub script: ScriptState,
 }
 
@@ -263,6 +267,7 @@ impl Person {
             hidden: false,
             basket: None,
             aloft: None,
+            ledge: None,
             basket_exit: None,
             in_hand: (0, None),
             aiming: false,
@@ -287,7 +292,8 @@ impl Person {
             pulls: false,
             facing: None,
             jump: None,
-            score: 0,
+            danger: None,
+            reload: 0.0,
             script: Default::default(),
             name: unit.to_string(),
             selectable: true,
@@ -574,6 +580,9 @@ impl Person {
         let water = map.water_at(x, y).filter(|_| self.in_water);
         let z = match (self.house, water) {
             (Some(h), _) => h.1,
+            _ if self.ledge.is_some_and(|l| l.0 == self.position) => {
+                self.ledge.map_or(0.0, |l| l.1)
+            }
             (_, Some(z)) => z - self.depth(z - map.terrain_at(x, y)),
             _ => map.height_at(x, y),
         };

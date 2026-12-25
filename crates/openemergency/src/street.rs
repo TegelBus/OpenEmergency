@@ -2,7 +2,8 @@
 //! events the player has to deal with. (Part of `App`.)
 
 use super::*;
-use crate::events::Kind;
+use crate::events::{EventDef, Mode};
+use incidents::Incident;
 
 /// Passers-by and cars around at the same time.
 const WALKERS: usize = 30;
@@ -54,8 +55,11 @@ pub struct Street {
     staged: Vec<Crash>,
     /// The ones that have happened, by name.
     pub crashes: Vec<String>,
-    /// Objects on fire through an event: (id, points).
-    pub fires: Vec<(u32, i64)>,
+    /// What is going on, and how much was solved.
+    pub incidents: Vec<Incident>,
+    pub solved: usize,
+    /// Seconds the earth goes on shaking.
+    pub quake: f32,
 }
 
 /// A crash on the free play map: wrecks and debris (`ccar_3`, `ccard_3`)
@@ -78,7 +82,7 @@ fn crash_of(name: &str) -> Option<String> {
 }
 
 impl Street {
-    pub fn new(vfs: &Vfs, world: &WorldAsset) -> Street {
+    pub fn new(vfs: &Vfs, world: &WorldAsset, mode: Mode) -> Street {
         let gates = units::road_gates(&world.map, &world.nav);
         // the largest area that can be walked to from a road: some gates
         // lie in a corner that is fenced off
@@ -165,7 +169,7 @@ impl Street {
             })
             .collect();
         Street {
-            params: crate::events::Params::load(vfs),
+            params: crate::events::Params::load(vfs, mode),
             reachable,
             gates,
             head_start: sources.iter().filter(|s| !s.cars).count().min(WALKERS / 2),
@@ -176,6 +180,16 @@ impl Street {
             next_car: 2.0,
             ..Street::default()
         }
+    }
+
+    /// Where roads enter the map.
+    pub fn gates(&self) -> &[V2] {
+        &self.gates
+    }
+
+    /// Waiting for an engineer?
+    pub fn broken(&self, object: u32) -> bool {
+        self.incidents.iter().any(|i| i.repairs.contains(&object))
     }
 
     fn can_walk(&self, world: &WorldAsset, p: V2) -> bool {
@@ -207,7 +221,7 @@ fn nearest_road(world: &WorldAsset, at: V2) -> Option<V2> {
 /// Room left in front of a road block for passing traffic. The crews know
 /// their way around it.
 pub fn barrier_gap(v: &Vehicle, objects: &[script_host::Dummy]) -> Option<f32> {
-    if !v.ambient {
+    if !v.ambient && !v.stolen {
         return None;
     }
     let fwd = V2::from_angle(v.heading);
@@ -257,7 +271,7 @@ fn drive_route(v: &mut Vehicle, world: &WorldAsset) {
 
 /// The way along `line` for a car at `at` that looks `ahead`, starting there,
 /// and whether the line goes round (then the way does, too).
-fn rest_of_route(line: &[V2], at: V2, ahead: V2) -> (Vec<V2>, bool) {
+pub fn rest_of_route(line: &[V2], at: V2, ahead: V2) -> (Vec<V2>, bool) {
     if line.len() < 2 {
         return (Vec::new(), false);
     }
@@ -319,14 +333,23 @@ impl App {
     pub(super) fn new_civilian(&mut self, at: V2) -> Option<u32> {
         let world = self.world.clone()?;
         if self.civilians.is_none() {
-            let files = self.vfs.as_ref()?.files();
-            self.civilians = Some(
-                files
-                    .into_keys()
-                    .map(|k| k.to_string())
+            // the people of this map, if it says who they are
+            let walkers = self.street.sources.iter().filter(|s| !s.cars);
+            let mut all: Vec<String> = walkers
+                .flat_map(|s| s.prototypes.iter().map(|p| p.0.clone()))
+                .collect();
+            all.sort();
+            all.dedup();
+            if all.len() < 5 {
+                let odd = ["gangster", "alien", "soldier", "refugee", "zombie"];
+                let files = self.vfs.as_ref()?.files().into_keys();
+                all = files
                     .filter(|k| k.starts_with("prototypes/persons/civil") && k.ends_with(".e4p"))
-                    .collect(),
-            );
+                    .filter(|k| !odd.iter().any(|o| k.contains(o)))
+                    .map(|k| k.to_string())
+                    .collect();
+            }
+            self.civilians = Some(all);
         }
         // some prototypes may not load: try a few
         let asset = (0..5).find_map(|_| {
@@ -350,10 +373,17 @@ impl App {
         self.persons.iter_mut().find(|p| p.id == id)
     }
 
+    /// Something that can burn, of what is to be seen on the map.
+    pub(super) fn burnable(&mut self, near: Option<Vec3>, reach: f32) -> Option<u32> {
+        let things = &self.things;
+        self.fires
+            .random_object(near, reach, |id| things.is_hidden(id as i64))
+    }
+
     /// Somewhere on the map near a building or a tree, reachable on foot.
-    fn random_place(&mut self) -> Option<V2> {
+    pub(super) fn random_place(&mut self) -> Option<V2> {
         for _ in 0..8 {
-            let id = self.fires.random_object(None, 0.0)?;
+            let id = self.burnable(None, 0.0)?;
             let at = self.fires.object(id as i64)?.center.truncate();
             if let Some(p) = self.walkable_near(at, 900.0) {
                 return Some(p);
@@ -363,11 +393,11 @@ impl App {
     }
 
     /// A passer-by, or somebody new when there is none.
-    fn somebody(&mut self) -> Option<u32> {
+    pub(super) fn somebody(&mut self) -> Option<u32> {
         let walkers: Vec<u32> = self
             .persons
             .iter()
-            .filter(|p| p.ambient && p.on_foot() && !p.is_down())
+            .filter(|p| p.ambient && p.role == 1 && p.on_foot() && !p.is_down())
             .map(|p| p.id)
             .collect();
         if walkers.is_empty() {
@@ -379,22 +409,30 @@ impl App {
     }
 
     /// Put an injured civilian near `at`.
-    pub(super) fn casualty(&mut self, at: V2) -> Option<V2> {
+    pub(super) fn casualty(&mut self, at: V2) -> Option<u32> {
         let spot = self.walkable_near(at, 700.0)?;
         let id = self.new_civilian(spot)?;
         let life = 450.0 + 350.0 * self.random();
         self.person_mut(id)?.health.injure(life);
-        Some(spot)
+        Some(id)
     }
 
     /// How much is going on, in the game's own measure.
-    fn pressure(&self) -> f32 {
+    pub(super) fn pressure(&self) -> f32 {
         let p = &self.street.params;
         let mut sum = self.injured_count() as f32 * p.injured;
+        for x in &self.persons {
+            sum += if x.health.dead() { p.dead } else { 0.0 };
+            sum += if x.health.contaminated {
+                p.contaminated
+            } else {
+                0.0
+            };
+        }
         sum += self
             .persons
             .iter()
-            .filter(|x| x.role == 3 && x.name == "CIVILIAN")
+            .filter(|x| x.role == 3 && x.name == "CULPRIT")
             .filter(|x| x.arrested_by.is_none() && x.in_vehicle.is_none())
             .count() as f32
             * p.gangster;
@@ -413,69 +451,53 @@ impl App {
     /// Free play: time for the next event?
     pub(super) fn street_events(&mut self, dt: f32) {
         self.next_incident -= dt;
-        if self.next_incident > 0.0 {
-            return;
-        }
-        let (gap, pick) = (self.random(), self.random());
-        self.next_incident = self.street.params.next_gap(gap);
-        let Some(event) = self.street.params.choose(pick).cloned() else {
-            return;
+        self.quiet += if self.street.incidents.is_empty() {
+            dt
+        } else {
+            0.0
         };
-        if self.pressure() + event.worth > self.street.params.limit {
+        let bored = self.quiet > self.street.params.max_idle;
+        if self.next_incident > 0.0 && !bored {
             return;
         }
-        self.toast = None;
-        if let Some(at) = self.start_event(event.kind, event.score) {
-            println!("event: {} at ({:.0}, {:.0})", event.title, at.x, at.y);
-            let more = self.toast.take().map_or(String::new(), |t| t.0);
-            self.toast(format!("{}! {more}", event.title));
-            self.incident_marker = Some((at, self.sim_time));
+        let gap = self.random();
+        self.next_incident = self.street.params.next_gap(gap);
+        self.quiet = 0.0;
+        let p = &self.street.params;
+        let limit = p.limit(self.difficulty) + p.growth * self.sim_time;
+        let together = p.together;
+        if together > 0 && self.street.incidents.len() >= together {
+            return;
+        }
+        let pressure = self.pressure();
+        // not everything can happen on every map
+        for _ in 0..6 {
+            let pick = self.random();
+            let Some(event) = self.street.params.choose(pick).cloned() else {
+                return;
+            };
+            if pressure + event.worth <= limit && self.announce(&event).is_some() {
+                return;
+            }
         }
     }
 
-    pub(super) fn start_event(&mut self, kind: Kind, score: i64) -> Option<V2> {
-        match kind {
-            Kind::Medical => {
-                let id = self.somebody()?;
-                let life = 450.0 + 350.0 * self.random();
-                let p = self.person_mut(id)?;
-                p.stop();
-                p.ambient = false;
-                p.health.injure(life);
-                p.score = score;
-                Some(p.position)
-            }
-            Kind::Fire => {
-                let id = self.fires.random_object(None, 0.0)?;
-                self.fires.ignite(id as i64, false);
-                self.street.fires.push((id, score));
-                let (at, house) = {
-                    let o = self.fires.object(id as i64)?;
-                    (o.center.truncate(), o.house)
-                };
-                // someone may have been hurt in there
-                if self.enterable(id) {
-                    if self.random() < 0.6 {
-                        self.trapped_inside(id, score);
-                    }
-                } else if house && self.random() < 0.4 {
-                    self.casualty(at);
-                }
-                Some(at)
-            }
-            Kind::Suspect => {
-                let id = self.somebody()?;
-                let p = self.person_mut(id)?;
-                p.ambient = false;
-                p.role = 3;
-                p.pace = 0.7;
-                p.pause = 0.0;
-                p.score = score;
-                Some(p.position)
-            }
-            Kind::CarAccident => self.car_accident(score),
-            Kind::Drowning => self.drowning_person(score),
-        }
+    /// Let an event begin and tell the player.
+    pub(super) fn announce(&mut self, event: &EventDef) -> Option<V2> {
+        let before = self.toast.take();
+        let Some(at) = self.start_event(event) else {
+            self.toast = before;
+            return None;
+        };
+        println!("event: {} at ({:.0}, {:.0})", event.tag, at.x, at.y);
+        let more = self.toast.take().map_or(String::new(), |t| t.0);
+        let said = match self.texts.get(&event.start) {
+            Some(t) if !t.trim().is_empty() => t.clone(),
+            _ => format!("{}!", self.event_title(&event.title)),
+        };
+        self.toast(format!("{said} {more}"));
+        self.incident_marker = Some((at, self.sim_time));
+        Some(at)
     }
 
     /// Take the crashes of the map out of sight until they happen.
@@ -534,7 +556,7 @@ impl App {
     }
 
     /// One of the map's own crashes happens.
-    fn staged_crash(&mut self, score: i64) -> Option<V2> {
+    fn staged_crash(&mut self, i: &mut Incident) -> Option<V2> {
         let done = &self.street.crashes;
         let left: Vec<usize> = (0..self.street.staged.len())
             .filter(|&i| !done.contains(&self.street.staged[i].name))
@@ -547,18 +569,16 @@ impl App {
         for id in things {
             self.things.show(id, true);
         }
-        for mut p in people {
-            p.score = score;
-            self.persons.push(p);
-        }
+        i.patients.extend(people.iter().map(|p| p.id));
+        self.persons.extend(people);
         self.street.crashes.push(name);
         Some(at)
     }
 
     /// A crashed car on the road with its driver trapped inside.
-    fn car_accident(&mut self, score: i64) -> Option<V2> {
+    pub(super) fn car_accident(&mut self, i: &mut Incident) -> Option<V2> {
         if self.random() < 0.5 {
-            if let Some(at) = self.staged_crash(score) {
+            if let Some(at) = self.staged_crash(i) {
                 return Some(at);
             }
         }
@@ -589,9 +609,9 @@ impl App {
         p.health.injure(life);
         p.trapped_in = Some(vid);
         p.hidden = true;
-        p.score = score;
+        i.patients.push(driver);
         if self.random() < 0.5 {
-            self.casualty(spot);
+            i.patients.extend(self.casualty(spot));
         }
         Some(spot)
     }
@@ -616,7 +636,6 @@ impl App {
         if self.freeplay {
             self.keep_street_busy(dt, &world);
         }
-        self.settle_fires();
         self.lead_arrested(&world);
         let crews: Vec<V2> = self
             .persons
@@ -627,7 +646,7 @@ impl App {
         let mut done = Vec::new();
         for i in 0..self.persons.len() {
             let p = &self.persons[i];
-            let suspect = p.role == 3 && p.name == "CIVILIAN";
+            let suspect = p.role == 3 && p.name == "CIVILIAN" && p.danger.is_none();
             let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none();
             if p.on_route && p.ambient && free && !p.is_moving() {
                 done.push(p.id);
@@ -801,7 +820,7 @@ impl App {
         p.selectable = false;
         p.ambient = true;
         // a crook only once an event makes one
-        p.role = 1;
+        p.role = if p.asset.role == 5 { 5 } else { 1 };
         p.on_route = true;
         p.path = s.route[start..].to_vec();
         p.next = 1;
@@ -843,19 +862,6 @@ impl App {
         true
     }
 
-    /// Points for event fires that are out before the house was lost.
-    fn settle_fires(&mut self) {
-        let fires = std::mem::take(&mut self.street.fires);
-        for (id, score) in fires {
-            if self.fires.is_burning(id as i64) {
-                self.street.fires.push((id, score));
-            } else if self.fires.unharmed(id as i64) {
-                self.street.score += score;
-                self.toast("Fire out!");
-            }
-        }
-    }
-
     /// Arrested persons walk along with their officer.
     fn lead_arrested(&mut self, world: &WorldAsset) {
         for i in 0..self.persons.len() {
@@ -894,6 +900,10 @@ impl App {
             v.waiting += dt;
             if v.waiting > 90.0 {
                 gone.push(v.id);
+                // the base has one less
+                if let Some(n) = v.from_base.take().and_then(|k| self.fleet.get_mut(&k)) {
+                    *n = n.saturating_sub(1);
+                }
             }
         }
         self.vehicles
@@ -959,6 +969,8 @@ impl App {
             t.arrested_by = Some(pid);
             t.ambient = false;
             t.pace = 1.0;
+            t.danger = None;
+            t.equipment = 0;
         }
         false
     }
@@ -995,7 +1007,7 @@ impl App {
         }
         if is(self, "EQUIP_JUMPPAD") {
             let working = self.persons[pi].actions.elapsed < time;
-            self.persons[pi].busy_anim = working.then_some("useobjlow");
+            self.persons[pi].busy_anim = working.then_some("useobjmidloop");
             if !working {
                 self.set_up_pad(pi, target);
             }
@@ -1180,7 +1192,7 @@ impl App {
             }
             ok
         });
-        self.persons[pi].busy_anim = going.then_some("repair");
+        self.persons[pi].busy_anim = going.then_some("useobjmidloop");
         going
     }
 
@@ -1370,7 +1382,6 @@ impl App {
                 let p = self.person_mut(id).expect("just made");
                 p.role = 3;
                 p.pace = 0.7;
-                p.score = 750;
                 step(self, 2.0);
                 let ok = self.run_command("Arrest", Some(id as i64), Vec3::ZERO);
                 println!("Arrest -> {ok}");
@@ -1549,7 +1560,7 @@ impl App {
                 self.test_look = who.map(|p| p.position).or(Some(c));
             }
             "crash" => {
-                let at = self.staged_crash(1000);
+                let at = self.staged_crash(&mut Incident::new("", V2::ZERO));
                 println!(
                     "crash at {at:?}, {} staged, {} injured",
                     self.street.staged.len(),
@@ -1559,7 +1570,12 @@ impl App {
             }
             "accident" => {
                 self.street.staged.clear();
-                let Some(spot) = self.start_event(Kind::CarAccident, 2000) else {
+                let Some(spot) = self
+                    .street
+                    .params
+                    .any_event("EFPEventCarAccident")
+                    .and_then(|e| self.start_event(&e))
+                else {
                     println!("no accident possible");
                     return;
                 };

@@ -135,7 +135,7 @@ impl App {
         let world = self.world.as_ref()?;
         self.persons
             .iter()
-            .filter(|p| !p.dog && !p.found && p.on_foot() && p.role != 4)
+            .filter(|p| !p.dog && !p.found && p.on_foot() && p.role != 5)
             .filter(|p| p.is_buried() || p.health.injured && !p.health.dead())
             .filter_map(|p| {
                 // a dog barks at the door of a house
@@ -332,7 +332,6 @@ impl App {
 
     fn fall_down(&mut self, world: &WorldAsset, dt: f32) {
         let mut sounds = Vec::new();
-        let mut points = 0;
         for p in &mut self.persons {
             let Some(j) = &mut p.jump else { continue };
             let before = j.time;
@@ -353,10 +352,7 @@ impl App {
             let away = V2::from_angle(p.heading) * 330.0;
             let to = world.nav_person.near_road(p.position + away);
             p.walk_to(world, to);
-            points += p.score;
-            p.score = 0;
         }
-        self.street.score += points;
         for at in sounds {
             self.sound_at(PAD_SOUNDS[2], at);
         }

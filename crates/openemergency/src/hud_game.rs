@@ -123,6 +123,14 @@ impl App {
         true
     }
 
+    /// How much of the bottom of the screen the HUD takes.
+    pub(super) fn hud_height(&self, rect: Rect) -> f32 {
+        if self.hud.layouts.is_none() {
+            return 110.0;
+        }
+        173.0 * self.hud_places(rect).3
+    }
+
     /// Rectangles the HUD covers (clicks there are not for the world).
     pub(super) fn hud_covers(&self, rect: Rect, p: Pos2) -> bool {
         if self.hud.layouts.is_none() {

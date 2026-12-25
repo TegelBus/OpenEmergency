@@ -780,7 +780,12 @@ impl Fires {
     }
 
     /// Pick something that can burn, for a freeplay event.
-    pub fn random_object(&mut self, near: Option<Vec3>, max_dist: f32) -> Option<u32> {
+    pub fn random_object(
+        &mut self,
+        near: Option<Vec3>,
+        max_dist: f32,
+        hidden: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
         let candidates: Vec<u32> = self
             .objects
             .iter()
@@ -792,6 +797,7 @@ impl Fires {
             })
             .filter(|o| near.is_none_or(|n| o.center.truncate().distance(n.truncate()) < max_dist))
             .map(|o| o.id())
+            .filter(|id| !hidden(*id))
             .collect();
         if candidates.is_empty() {
             return None;

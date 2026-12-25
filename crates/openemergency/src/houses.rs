@@ -12,6 +12,9 @@ pub struct Locks {
     pub inner: std::collections::BTreeSet<(usize, i64)>,
     /// Broken open.
     pub broken: Vec<(usize, i64)>,
+    /// Somebody in there can be talked to with a megaphone.
+    #[serde(skip)]
+    pub listening: std::collections::BTreeSet<usize>,
     /// To be taken out of the route grids.
     #[serde(skip)]
     pub opened: Vec<(usize, i64)>,
@@ -263,7 +266,7 @@ impl App {
     }
 
     /// Somebody did not get out of a burning house.
-    pub(super) fn trapped_inside(&mut self, object: u32, score: i64) -> Option<u32> {
+    pub(super) fn trapped_inside(&mut self, object: u32) -> Option<u32> {
         let n = self.house_with_door(object)?;
         let world = self.world.clone()?;
         let h = &world.houses[n];
@@ -291,7 +294,6 @@ impl App {
         } else {
             p.health.injure(life);
         }
-        p.score = score;
         p.place(&world.map);
         self.toast(if door.ground {
             "Somebody is still inside!"
@@ -773,7 +775,7 @@ impl App {
                 app.simulate(1.0 / 30.0);
             }
         };
-        let victim = self.trapped_inside(id, 0);
+        let victim = self.trapped_inside(id);
         let me = crew.iter().copied().find(|id| {
             self.persons
                 .iter()
