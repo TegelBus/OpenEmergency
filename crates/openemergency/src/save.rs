@@ -903,6 +903,11 @@ impl App {
         self.crews.extend(save.crews);
         if let Some(kept) = save.kept {
             self.state = kept;
+            if !self.is_guest() {
+                // whoever played along then is not there now
+                self.state.together = self.is_hosting() || !self.seats.is_empty();
+                self.state.owners.clear();
+            }
         }
         if let Some(run) = save.run {
             self.resume_run(run);
@@ -953,7 +958,6 @@ impl App {
         &self,
         prev: &mut SentWorld,
         toasts: Vec<String>,
-        comments: Vec<(String, String)>,
     ) -> Option<Vec<u8>> {
         use flate2::{write::GzEncoder, Compression};
         use std::io::Write;
@@ -1130,8 +1134,7 @@ impl App {
             || incidents.is_some()
             || objects.is_some()
             || things.is_some()
-            || !toasts.is_empty()
-            || !comments.is_empty();
+            || !toasts.is_empty();
         if !any {
             return None;
         }
@@ -1159,7 +1162,6 @@ impl App {
             objects,
             things,
             toasts,
-            comments,
         };
         let json = serde_json::to_vec(&changes).ok()?;
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -1170,7 +1172,7 @@ impl App {
     /// Record the current world as the baseline for future `Changes`.
     pub(super) fn seed_sent_world(&self) -> SentWorld {
         let mut s = SentWorld::default();
-        let _ = self.build_changes(&mut s, Vec::new(), Vec::new());
+        let _ = self.build_changes(&mut s, Vec::new());
         s
     }
 
@@ -1510,9 +1512,6 @@ impl App {
             let time = 3.5 + t.len() as f32 / 22.0;
             self.toast = Some((t, time));
         }
-        for (id, text) in c.comments {
-            self.comment(&id, text);
-        }
         Ok(resting)
     }
 }
@@ -1590,8 +1589,6 @@ struct WorldChanges {
     things: Option<ThingsChange>,
     #[serde(default)]
     toasts: Vec<String>,
-    #[serde(default)]
-    comments: Vec<(String, String)>,
 }
 
 impl App {

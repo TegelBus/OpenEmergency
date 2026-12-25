@@ -201,6 +201,11 @@ pub struct App {
     borrowed_seat: bool,
     /// Supervisor lines spoken while a seat was borrowed.
     seat_comments: Vec<(String, String)>,
+    /// How long units somebody has stand unused (seconds), and when to look.
+    unused: HashMap<u32, f32>,
+    free_wait: f32,
+    /// Whatever is said now is about the city, for all who play along.
+    simulating: bool,
     /// Multiplayer session over `iroh` (host or watching guest).
     net: net::Net,
     /// An order is being given.
@@ -422,6 +427,9 @@ impl App {
             seats: Vec::new(),
             borrowed_seat: false,
             seat_comments: Vec::new(),
+            unused: HashMap::new(),
+            free_wait: 0.0,
+            simulating: false,
             net: net::Net::from_args(&args),
             ordering: false,
             personnel: Vec::new(),
@@ -807,6 +815,10 @@ impl App {
                 self.start_session(ctx);
                 if let Some(save) = self.pending_save.take() {
                     self.restore(*save);
+                } else if self.is_hosting() {
+                    // a new game: the friends who are there come along
+                    self.state.together = true;
+                    self.net_send_snapshot(None);
                 } else if self.screenshot.is_none() {
                     let film = self.run.as_ref().map(|r| r.info.video.clone());
                     if let Some(f) = film.filter(|f| !f.is_empty() && !self.again) {
@@ -1656,7 +1668,9 @@ impl App {
         }
         // long enough to read it
         let time = 3.5 + text.len() as f32 / 22.0;
-        self.net_note_toast(&text);
+        if self.simulating {
+            self.net_note_toast(&text);
+        }
         self.toast = Some((text, time));
     }
 
@@ -1751,7 +1765,7 @@ impl App {
         self.selected = Some(v.id);
         self.selected_persons.clear();
         let vid = v.id;
-        if self.player != 0 {
+        if self.state.together {
             self.state.owners.insert(vid, self.player);
         }
         self.vehicles.push(v);
@@ -1992,8 +2006,7 @@ impl App {
             person.in_vehicle = Some(vehicle);
             person.place(&world.map);
             let id = person.id;
-            let owner = self.owner_of(vehicle);
-            if owner != 0 {
+            if let Some(owner) = self.state.owners.get(&vehicle).copied() {
                 self.state.owners.insert(id, owner);
             }
             self.persons.push(person);
@@ -3331,8 +3344,7 @@ impl App {
             self.next_id += 1;
             person.place(&world.map);
             let pid = person.id;
-            let owner = self.owner_of(vehicle);
-            if owner != 0 {
+            if let Some(owner) = self.state.owners.get(&vehicle).copied() {
                 self.state.owners.insert(pid, owner);
             }
             self.persons.push(person);
@@ -3475,6 +3487,16 @@ impl App {
     }
 
     fn simulate(&mut self, dt: f32) {
+        if self.is_guest() {
+            return;
+        }
+        self.simulating = true;
+        self.simulate_world(dt);
+        self.simulating = false;
+        self.free_units(dt);
+    }
+
+    fn simulate_world(&mut self, dt: f32) {
         self.take_away();
         self.things.advance(dt);
         self.settle_ground();
@@ -4687,16 +4709,12 @@ impl App {
             return;
         }
         let guest = self.is_guest();
-        if guest {
-            self.placing = None;
-            self.targeting = None;
-        }
-        if !guest && ui.input(|i| i.key_pressed(Key::B)) {
+        if ui.input(|i| i.key_pressed(Key::B)) {
             if let Some(id) = self.selected_vehicle_id() {
                 self.call(players::CallFor::BlueLights(id));
             }
         }
-        if !guest && ui.input(|i| i.key_pressed(Key::Delete)) {
+        if ui.input(|i| i.key_pressed(Key::Delete)) {
             self.send_home();
         }
         if ui.input(|i| i.key_pressed(Key::Space)) {
@@ -4716,7 +4734,7 @@ impl App {
             let ctx = ui.ctx().clone();
             self.quick_load(&ctx);
         }
-        if !guest && ui.input(|i| i.key_pressed(Key::U)) {
+        if ui.input(|i| i.key_pressed(Key::U)) {
             if let Some(id) = self.selected_vehicle_id() {
                 self.call(players::CallFor::Unload(id));
             }
@@ -4733,34 +4751,11 @@ impl App {
             let (ground, pos) = self.pick_spot(world, origin, dir);
             let target = self.pick_actor(origin, dir).map(|id| id as i64);
             let target = target.unwrap_or(FLOOR_ID);
-            let before = self
-                .vehicles
-                .iter()
-                .filter(|v| !v.actions.is_idle())
-                .count();
-            // a command for the ground (alarming, moving) also works when
-            // the click lands on a house, a car or a person there
-            let ok = self.run_command(&name, Some(target), pos)
-                || (target != FLOOR_ID && self.run_command(&name, Some(FLOOR_ID), pos));
-            if ok {
+            if self.aim_command(&name, target, pos) {
                 self.radio_call(&name);
                 if let Some(g) = ground {
                     self.order_marker = Some((g, 0.0));
                 }
-                if name.to_lowercase().contains("alarm") {
-                    let out = self
-                        .vehicles
-                        .iter()
-                        .filter(|v| !v.actions.is_idle())
-                        .count();
-                    self.toast(if out > before {
-                        "Alarm given: the crew turns out and drives with blue lights"
-                    } else {
-                        "No vehicle free for this alarm"
-                    });
-                }
-            } else {
-                self.toast("Not possible here");
             }
             return;
         }
@@ -4836,7 +4831,7 @@ impl App {
                     }
                 }
             }
-        } else if response.secondary_clicked() && !guest {
+        } else if response.secondary_clicked() {
             if self.placing.take().is_some() || self.targeting.take().is_some() {
                 return;
             }
@@ -4851,6 +4846,11 @@ impl App {
                     }
                     return;
                 }
+            }
+            // by hand, for a game without commands
+            let theirs = |id: &u32| !self.may_use(self.player, *id);
+            if guest || self.selected_ids().iter().any(theirs) {
+                return;
             }
             if !self.selected_persons.is_empty() {
                 let vehicle = units::pick_vehicle(&self.vehicles, origin, dir);
@@ -5025,19 +5025,17 @@ impl App {
                             .clicked();
                     });
             });
-        if !self.is_guest() {
-            if toggle {
-                self.call(players::CallFor::BlueLights(id));
-            }
-            if stop {
-                self.call(players::CallFor::Stop(id));
-            }
-            if home {
-                self.call(players::CallFor::Home(id));
-            }
-            if unload {
-                self.call(players::CallFor::Unload(id));
-            }
+        if toggle {
+            self.call(players::CallFor::BlueLights(id));
+        }
+        if stop {
+            self.call(players::CallFor::Stop(id));
+        }
+        if home {
+            self.call(players::CallFor::Home(id));
+        }
+        if unload {
+            self.call(players::CallFor::Unload(id));
         }
     }
 
@@ -5618,6 +5616,7 @@ impl App {
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        self.guest_test();
         if self.guest_still_watching() {
             ctx.request_repaint();
             return;

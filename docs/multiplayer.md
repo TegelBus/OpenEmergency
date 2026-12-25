@@ -1,7 +1,7 @@
 # Multiplayer: the plan
 
-Built so far: steps 1 and 2 are complete (see below); step 3 (guests giving
-orders and alarming units) comes next.
+Built so far: steps 1 to 3 (see below): friends can play along. Not tried yet
+between two homes. Step 4 (lobby, chat, handing over units) comes next.
 Goal: 2 to 4 friends, each at home, play the
 endless game (or challenge) of the base game or any mod together, over the
 internet. No missions together at first, and no playing against each other.
@@ -68,11 +68,13 @@ one small difference would let the games drift apart.
   person or a vehicle for another (Egmond: `ChangeClothes`, `wlfunload`).
 - You give orders to your own units only; a unit can be handed over.
 - Units that stand on the map from the start (all of Egmond's) belong to
-  nobody; whoever alarms one owns it until it is back at its base.
-- The original's settings for more players are read when present:
-  `freeplaybase_mp.xml`, `fp_params_endless_mp.xml`, `…_2_mp`, `…_3_mp`, and
-  the same for `challenge`. To find out: which number of players or which
-  difficulty `_2` and `_3` stand for.
+  nobody. Whoever gives one orders has it, and so does whoever alarms it. It
+  is free again when it stood still for two minutes without being selected,
+  or when its player leaves. Somebody at an alarm desk is for all.
+- The original's settings for more players (`fp_params_endless_mp.xml`,
+  `freeplaybase_mp.xml`, …) are not used. Mods often change only the normal
+  ones: Egmond has the original's `_mp` files, with an incident every 20
+  seconds and little money. Everybody plays with the settings of the host.
 - Money and score are shared at first.
 
 ### Rules for safety
@@ -133,9 +135,14 @@ stay the same: run the full mission and alarm checks after each step.
    everything new, changed or gone. Tested with two Egmond games for 5 minutes
    at 80 ms lag and 15% packet loss: all 127 vehicles and 655 persons matched
    to 0.0 cm at ~40 KB/s.
-3. **Playing along.** Guests give orders and alarm units; ownership; the
-   original's settings for more players. *First version to play with
-   friends.*
+3. **Playing along.** Guests give orders and alarm units; ownership. *First
+   version to play with friends.*
+   *Done:* a guest's `carry_out` and `answer_call` send an `Ask` to the host,
+   which checks it (`guest_asks`: size, rate, is it a unit of ours, whose is
+   it) and does it as that player. `News` brings back what is only for them:
+   notes, speech, help, and what scripts selected. Tested with two Egmond
+   games (alarm a fire engine, crew out, connect a hose, put out the fire)
+   and in the base game (buy, send, crew out, send home).
 4. **Finishing.** Lobby with names and colours, chat, whose unit is whose on
    the map and in the panel, coming back after a lost connection, handing
    over units, saving and going on another day.

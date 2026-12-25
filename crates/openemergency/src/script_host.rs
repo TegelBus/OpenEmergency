@@ -2927,7 +2927,8 @@ impl Host for ScriptWorld<'_> {
                 let player = args.first().map_or(0, |v| v.as_int());
                 if let (Ok(id), Ok(player)) = (u32::try_from(id), u8::try_from(player)) {
                     match player {
-                        0 => self.mission.owners.remove(&id),
+                        // alone nobody has to know
+                        0 if !self.mission.together => self.mission.owners.remove(&id),
                         _ => self.mission.owners.insert(id, player),
                     };
                 }

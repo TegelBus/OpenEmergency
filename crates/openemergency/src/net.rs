@@ -37,6 +37,11 @@ const MAX_DGRAM: usize = 900;
 const MOVES_EVERY: f32 = 0.10;
 const CHANGES_EVERY: f32 = 0.20;
 const INTERP_DELAY: f32 = 0.15;
+/// How much one guest may ask: at once, and per second for longer.
+const BURST: f32 = 120.0;
+const PER_SECOND: f32 = 30.0;
+/// The most units in one order or selection.
+const MOST_UNITS: usize = 300;
 const NO_INTERNET: &str = "no connection to the internet";
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
@@ -629,6 +634,24 @@ impl GuestBuffer {
     }
 }
 
+/// What a guest asks the host for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Ask {
+    Order(players::Order),
+    Call(players::Call),
+}
+
+/// What only one player has to know.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct News {
+    notes: Vec<String>,
+    comments: Vec<(String, String)>,
+    help: Vec<String>,
+    /// Scripts and boarding change what is selected.
+    select: Vec<u32>,
+    deselect: Vec<u32>,
+}
+
 #[derive(Serialize, Deserialize)]
 enum ClientMsg {
     Hello {
@@ -638,7 +661,9 @@ enum ClientMsg {
         active_mod: Option<String>,
         fingerprint: Vec<(String, u64)>,
     },
-    Camera([f32; 3]),
+    /// Where they look (ground x, y and distance) and what they have selected.
+    Look([f32; 3], Vec<u32>),
+    Ask(Ask),
     Ping(u64),
     Bye,
 }
@@ -654,6 +679,7 @@ enum ServerMsg {
     Changes,
     /// With a snapshot behind it.
     Snapshot,
+    News(News),
     Pong(u64),
     Bye(String),
 }
@@ -714,6 +740,7 @@ pub struct Faults {
 enum HostOut {
     Moves(Vec<Vec<u8>>),
     Changes(Vec<u8>),
+    News(u8, News),
     /// For one guest who lost track, or for all.
     Snapshot(Option<u8>, Vec<u8>),
     /// Somebody may come in. What is sent after this reaches them too.
@@ -743,12 +770,14 @@ enum HostIn {
     },
     /// The line of this guest was too slow: they need a fresh snapshot.
     LostTrack(u8),
-    GuestCamera(u8, [f32; 3]),
+    GuestLook(u8, [f32; 3], Vec<u32>),
+    GuestAsks(u8, Ask),
     GuestLeft(u8, String),
 }
 
 enum GuestOut {
-    Camera([f32; 3]),
+    Look([f32; 3], Vec<u32>),
+    Ask(Ask),
     Bye,
 }
 
@@ -758,6 +787,7 @@ enum GuestIn {
     Moves(MovesPacket),
     Changes(Vec<u8>),
     Snapshot(Vec<u8>),
+    News(News),
     Ended { reason: String, clean: bool },
 }
 
@@ -765,6 +795,8 @@ pub struct NetStats {
     pub bytes_sent: Arc<AtomicU64>,
     pub dgrams_sent: Arc<AtomicU64>,
     pub dgrams_dropped: Arc<AtomicU64>,
+    /// The longest it took to see what changed (µs): a frame waits for that.
+    pub slowest: AtomicU64,
     pub started: Instant,
 }
 
@@ -782,7 +814,8 @@ enum Role {
         changes_wait: f32,
         seq: u32,
         toasts: Vec<String>,
-        comments: Vec<(String, String)>,
+        /// What each guest has selected, as far as both sides know.
+        chosen: HashMap<u8, Vec<u32>>,
         stats: NetStats,
     },
     Guest {
@@ -808,6 +841,7 @@ pub struct Net {
     pub faults: Faults,
     pub live_test: bool,
     pub dumped: bool,
+    pub tried: bool,
 }
 
 impl Net {
@@ -837,6 +871,7 @@ impl Default for Net {
             faults: Faults::default(),
             live_test: false,
             dumped: false,
+            tried: false,
         }
     }
 }
@@ -858,6 +893,7 @@ fn spawn_host_thread(
         bytes_sent: bytes_sent.clone(),
         dgrams_sent: dgrams_sent.clone(),
         dgrams_dropped: dgrams_dropped.clone(),
+        slowest: AtomicU64::new(0),
         started: Instant::now(),
     };
 
@@ -994,16 +1030,28 @@ fn spawn_host_thread(
                             "disconnected"
                         };
                         let reader = async {
+                            // so many at once, and so many a second after that
+                            let (mut left, mut since) = (BURST, Instant::now());
                             loop {
                                 match read_frame::<ClientMsg>(&mut recv, MAX_GUEST_FRAME).await {
-                                    Ok((ClientMsg::Camera(c), _)) => {
-                                        let _ = in_tx.send(HostIn::GuestCamera(player, c));
+                                    Ok((ClientMsg::Look(c, ids), _)) => {
+                                        let _ = in_tx.send(HostIn::GuestLook(player, c, ids));
+                                    }
+                                    Ok((ClientMsg::Ask(a), _)) => {
+                                        let _ = in_tx.send(HostIn::GuestAsks(player, a));
+                                        ctx.request_repaint();
                                     }
                                     Ok((ClientMsg::Ping(_), _)) => {}
                                     Ok((ClientMsg::Bye, _)) => break "left the game",
                                     Ok((ClientMsg::Hello { .. }, _)) | Err(_) => {
                                         break "disconnected"
                                     }
+                                }
+                                left += since.elapsed().as_secs_f32() * PER_SECOND;
+                                left = left.min(BURST) - 1.0;
+                                since = Instant::now();
+                                if left < 0.0 {
+                                    break "sent too much";
                                 }
                             }
                         };
@@ -1077,6 +1125,17 @@ fn spawn_host_thread(
                             }
                         }
                     }
+                    HostOut::News(player, news) => {
+                        let parcel = Arc::new(Parcel {
+                            msg: ServerMsg::News(news),
+                            data: Vec::new(),
+                        });
+                        let mut peers = peers.lock().await;
+                        let peer = peers.iter_mut().find(|p| p.player == player);
+                        if let Some(p) = peer.filter(|p| !p.lost) {
+                            p.lost = p.reliable.try_send(parcel).is_err();
+                        }
+                    }
                     HostOut::Snapshot(to, gz) => {
                         let parcel = Arc::new(Parcel {
                             msg: ServerMsg::Snapshot,
@@ -1145,6 +1204,7 @@ fn spawn_guest_thread(
     name: String,
     active_mod: Option<String>,
     fp: Vec<(String, u64)>,
+    faults: Faults,
     ctx: egui::Context,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<GuestOut>,
@@ -1344,20 +1404,20 @@ fn spawn_guest_thread(
 
             let writer = tokio::spawn(async move {
                 while let Some(cmd) = out_rx.recv().await {
-                    match cmd {
-                        GuestOut::Camera(c) => {
-                            if write_frame(&mut send, &ClientMsg::Camera(c), &[])
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
+                    let msg = match cmd {
+                        GuestOut::Look(c, ids) => ClientMsg::Look(c, ids),
+                        GuestOut::Ask(a) => ClientMsg::Ask(a),
                         GuestOut::Bye => {
                             let _ = write_frame(&mut send, &ClientMsg::Bye, &[]).await;
                             let _ = send.finish();
                             break;
                         }
+                    };
+                    if faults.lag_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(faults.lag_ms)).await;
+                    }
+                    if write_frame(&mut send, &msg, &[]).await.is_err() {
+                        break;
                     }
                 }
             });
@@ -1372,6 +1432,10 @@ fn spawn_guest_thread(
                     }
                     Ok((ServerMsg::Snapshot, gz)) => {
                         let _ = in_tx.send(GuestIn::Snapshot(gz));
+                        ctx.request_repaint();
+                    }
+                    Ok((ServerMsg::News(n), _)) => {
+                        let _ = in_tx.send(GuestIn::News(n));
                         ctx.request_repaint();
                     }
                     Ok((ServerMsg::Bye(why), _)) => {
@@ -1435,21 +1499,6 @@ impl App {
         }
     }
 
-    /// Note a city-wide supervisor line so connected guests hear it too.
-    pub(super) fn net_note_comment(&mut self, id: &str, text: &str) {
-        if self.borrowed_seat {
-            return;
-        }
-        if let Role::Hosting {
-            comments, guests, ..
-        } = &mut self.net.role
-        {
-            if !guests.is_empty() {
-                comments.push((id.to_string(), text.to_string()));
-            }
-        }
-    }
-
     pub(super) fn start_hosting(&mut self) {
         if self.is_hosting() {
             return;
@@ -1469,7 +1518,7 @@ impl App {
             changes_wait: 0.0,
             seq: 0,
             toasts: Vec::new(),
-            comments: Vec::new(),
+            chosen: HashMap::new(),
             stats,
         };
     }
@@ -1486,6 +1535,7 @@ impl App {
             self.net.player_name.clone(),
             self.active_mod.clone(),
             fp,
+            self.net.faults,
             self.ctx.clone(),
         );
         self.net.notice = None;
@@ -1507,6 +1557,9 @@ impl App {
         match old {
             Role::Hosting { tx, .. } => {
                 let _ = tx.send(HostOut::Bye(why.to_string()));
+                self.seats.clear();
+                self.state.owners.clear();
+                self.state.together = false;
             }
             Role::Guest { tx, .. } => {
                 let _ = tx.send(GuestOut::Bye);
@@ -1637,12 +1690,18 @@ impl App {
                     }
                 },
                 HostIn::LostTrack(player) => self.net_send_snapshot(Some(player)),
-                HostIn::GuestCamera(player, [x, y, dist]) => {
-                    self.as_player(player, |a| {
-                        a.camera.target.x = x;
-                        a.camera.target.y = y;
-                        a.camera.distance = dist;
-                    });
+                HostIn::GuestLook(player, [x, y, far], ids) => {
+                    if [x, y, far].iter().all(|n| n.is_finite()) {
+                        self.as_player(player, |a| {
+                            a.camera.target.x = x;
+                            a.camera.target.y = y;
+                            a.camera.distance = far.clamp(100.0, 20_000.0);
+                        });
+                    }
+                    self.guest_chooses(player, &ids);
+                }
+                HostIn::GuestAsks(player, ask) => {
+                    self.guest_asks(player, ask);
                 }
                 HostIn::GuestLeft(player, why) => {
                     let mut who = format!("Player {player}");
@@ -1651,7 +1710,11 @@ impl App {
                             who = guests.remove(pos).1;
                         }
                     }
+                    if let Role::Hosting { chosen, .. } = &mut self.net.role {
+                        chosen.remove(&player);
+                    }
                     self.seats.retain(|s| s.player != player);
+                    self.state.owners.retain(|_, p| *p != player);
                     self.toast(format!("{who} {why}"));
                 }
             }
@@ -1680,6 +1743,10 @@ impl App {
             while let Ok(ev) = rx.try_recv() {
                 guest_events.push(ev);
             }
+        }
+        if self.is_hosting() && self.screen == Screen::InGame && self.in_mission() {
+            // missions are for one
+            self.stop_net("the host started a mission");
         }
         for ev in guest_events {
             match ev {
@@ -1724,6 +1791,24 @@ impl App {
                                 self.select_also(id, true);
                             }
                         }
+                    }
+                }
+                GuestIn::News(n) => {
+                    for id in n.deselect {
+                        self.select_also(id, false);
+                    }
+                    for id in n.select {
+                        self.select_also(id, true);
+                    }
+                    for (id, text) in n.comments {
+                        self.comment(&id, text);
+                    }
+                    for text in n.help {
+                        let time = 14.0 + text.len() as f32 / 12.0;
+                        self.help_text = (!text.is_empty()).then_some((text, time));
+                    }
+                    if !n.notes.is_empty() {
+                        self.toast(n.notes.join(" · "));
                     }
                 }
                 GuestIn::Moves(pkt) => {
@@ -1954,6 +2039,7 @@ impl App {
 
         if send_changes {
             self.flush_host_changes();
+            self.send_news();
         }
     }
 
@@ -1963,25 +2049,121 @@ impl App {
         if !has_guests {
             return;
         }
-        let (mut prev, toasts, comments) = match &mut self.net.role {
+        let (mut prev, toasts) = match &mut self.net.role {
             Role::Hosting {
-                sent_world,
-                toasts,
-                comments,
-                ..
-            } => (
-                std::mem::take(&mut **sent_world),
-                std::mem::take(toasts),
-                std::mem::take(comments),
-            ),
+                sent_world, toasts, ..
+            } => (std::mem::take(&mut **sent_world), std::mem::take(toasts)),
             _ => return,
         };
-        let built = self.build_changes(&mut prev, toasts, comments);
-        if let Role::Hosting { sent_world, tx, .. } = &mut self.net.role {
+        let from = Instant::now();
+        let built = self.build_changes(&mut prev, toasts);
+        let took = from.elapsed().as_micros() as u64;
+        if let Role::Hosting {
+            sent_world,
+            tx,
+            stats,
+            ..
+        } = &mut self.net.role
+        {
+            stats.slowest.fetch_max(took, Relaxed);
             **sent_world = prev;
             if let Some(gz) = built {
                 let _ = tx.send(HostOut::Changes(gz));
             }
+        }
+    }
+
+    /// Tell each guest what is only for them.
+    fn send_news(&mut self) {
+        let Role::Hosting { chosen, tx, .. } = &mut self.net.role else {
+            return;
+        };
+        for seat in &mut self.seats {
+            let now = seat.selected_ids();
+            let known = chosen.entry(seat.player).or_default();
+            let new = |a: &[u32], b: &[u32]| -> Vec<u32> {
+                a.iter().filter(|id| !b.contains(id)).copied().collect()
+            };
+            let news = News {
+                notes: std::mem::take(&mut seat.notes),
+                comments: std::mem::take(&mut seat.comments),
+                help: std::mem::take(&mut seat.help_notes),
+                select: new(&now, known),
+                deselect: new(known, &now),
+            };
+            *known = now;
+            let said = !(news.notes.is_empty() && news.comments.is_empty() && news.help.is_empty());
+            if said || !(news.select.is_empty() && news.deselect.is_empty()) {
+                let _ = tx.send(HostOut::News(seat.player, news));
+            }
+        }
+    }
+
+    /// What a guest has selected. Only what is there, and is ours.
+    fn guest_chooses(&mut self, player: u8, ids: &[u32]) {
+        let mut ids: Vec<u32> = ids.iter().copied().take(MOST_UNITS).collect();
+        ids.retain(|id| self.selectable(*id));
+        self.as_player(player, |a| {
+            a.selected = None;
+            a.group.clear();
+            a.selected_persons.clear();
+            for &id in &ids {
+                a.select_also(id, true);
+            }
+        });
+        let seat = self.seats.iter().find(|s| s.player == player);
+        let now = seat.map(|s| s.selected_ids()).unwrap_or_default();
+        if let Role::Hosting { chosen, .. } = &mut self.net.role {
+            chosen.insert(player, now);
+        }
+    }
+
+    /// Do what a guest asks for, as far as they may.
+    /// Never trust it: it may come from a broken or a changed game.
+    fn guest_asks(&mut self, player: u8, ask: Ask) -> bool {
+        if self.screen != Screen::InGame || self.world.is_none() {
+            return false;
+        }
+        let near = |v: &Vec3| v.is_finite() && v.abs().max_element() < 1.0e6;
+        match ask {
+            Ask::Order(mut o) => {
+                o.player = player;
+                o.units.truncate(MOST_UNITS);
+                o.units.retain(|id| self.selectable(*id));
+                if o.units.is_empty() || !near(&o.at) {
+                    return false;
+                }
+                self.guest_chooses(player, &o.units);
+                self.carry_out(&o)
+            }
+            Ask::Call(mut c) => {
+                c.player = player;
+                if matches!(&c.what, players::CallFor::Send { to, .. } if !near(to)) {
+                    return false;
+                }
+                self.answer_call(&c)
+            }
+        }
+    }
+
+    /// Ask the host for something. It answers with what changes, or with a note.
+    pub(super) fn net_ask(&mut self, ask: Ask) -> bool {
+        match &self.net.role {
+            Role::Guest { tx, .. } => tx.send(GuestOut::Ask(ask)).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// What others see of a player.
+    pub(super) fn player_name(&self, player: u8) -> String {
+        if let Role::Hosting { guests, .. } = &self.net.role {
+            if let Some((_, name)) = guests.iter().find(|g| g.0 == player) {
+                return name.clone();
+            }
+        }
+        match player {
+            0 => "The host".to_string(),
+            n => format!("Player {n}"),
         }
     }
 
@@ -1996,6 +2178,7 @@ impl App {
             self.camera.target.y,
             self.camera.distance,
         ];
+        let chosen = self.selected_ids();
         let mut rendered_at = None;
         if let Role::Guest {
             buffer,
@@ -2008,7 +2191,7 @@ impl App {
             *cam_wait += dt;
             if *cam_wait >= 0.5 {
                 *cam_wait = 0.0;
-                let _ = tx.send(GuestOut::Camera(cam_send));
+                let _ = tx.send(GuestOut::Look(cam_send, chosen));
             }
         }
         if let Some(t) = rendered_at {
@@ -2052,15 +2235,25 @@ impl App {
                 let dgrams = stats.dgrams_sent.load(Relaxed);
                 let dropped = stats.dgrams_dropped.load(Relaxed);
                 format!(
-                    "guests {}, sent {:.1} KB ({:.1} KB/s), dgrams {} (dropped {})",
+                    "guests {}, sent {:.1} KB ({:.1} KB/s), dgrams {} (dropped {}), changes in {:.1} ms at most",
                     guests.len(),
                     bytes as f64 / 1024.0,
                     bytes as f64 / 1024.0 / secs,
                     dgrams,
-                    dropped
+                    dropped,
+                    stats.slowest.load(Relaxed) as f64 / 1000.0
                 )
             }
             _ => "not hosting".into(),
+        }
+    }
+
+    /// (test) A guest who joined with `OE_DO` does that once the city is there.
+    pub(super) fn guest_test(&mut self) {
+        let there = matches!(self.net.role, Role::Guest { connected, .. } if connected);
+        if there && self.net.live_test && !self.net.tried && self.screen == Screen::InGame {
+            self.net.tried = true;
+            self.test_play();
         }
     }
 
@@ -2225,7 +2418,7 @@ impl App {
         ui.add_space(6.0);
         if self.is_guest() {
             ui.label(
-                RichText::new(format!("Watching live as player {}", self.player)).color(ACCENT),
+                RichText::new(format!("Playing along as player {}", self.player)).color(ACCENT),
             );
             return;
         }

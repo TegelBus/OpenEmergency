@@ -18,6 +18,10 @@ pub struct Order {
     /// The door of the target that was clicked, 0 for none.
     pub door: i64,
     pub at: Vec3,
+    /// Picked from the menu first and then pointed at: says how it went, and
+    /// is for the ground there when it can't be for the target.
+    #[serde(default)]
+    pub aimed: bool,
 }
 
 /// What a player asks the base or a vehicle's panel for.
@@ -64,6 +68,16 @@ pub struct Seat {
     pub help_notes: Vec<String>,
 }
 
+impl Seat {
+    /// All they have selected.
+    pub(super) fn selected_ids(&self) -> Vec<u32> {
+        let mut all: Vec<u32> = self.selected.into_iter().collect();
+        all.extend(self.group.iter().filter(|v| Some(**v) != self.selected));
+        all.extend(&self.persons);
+        all
+    }
+}
+
 impl App {
     /// The seat of `player`; new when they were not there yet.
     fn seat(&mut self, player: u8) -> usize {
@@ -87,6 +101,12 @@ impl App {
             help_notes: Vec::new(),
         });
         self.seats.len() - 1
+    }
+
+    /// One of ours: a unit that can be chosen and given orders.
+    pub(super) fn selectable(&self, id: u32) -> bool {
+        self.vehicles.iter().any(|v| v.id == id && v.selectable)
+            || self.persons.iter().any(|p| p.id == id && p.selectable)
     }
 
     fn change_seats(&mut self, i: usize) {
@@ -240,6 +260,7 @@ impl App {
             target,
             door: target.map_or(0, |t| self.clicked_door(t)),
             at,
+            aimed: false,
         }
     }
 
@@ -255,24 +276,157 @@ impl App {
         self.carry_out(&order)
     }
 
+    /// A command from the menu, for what was pointed at.
+    pub(super) fn aim_command(&mut self, command: &str, target: i64, at: Vec3) -> bool {
+        let mut order = self.order(Some(command), Some(target), at);
+        order.aimed = true;
+        self.carry_out(&order)
+    }
+
     /// The one way in which units get orders. False when nobody could.
+    /// A guest only asks for it: the host does it.
     pub(super) fn carry_out(&mut self, o: &Order) -> bool {
-        self.as_player(o.player, |a| {
-            let before = std::mem::replace(&mut a.ordering, true);
-            let mut done = false;
-            for &id in &o.units {
-                // whoever gives the orders has the unit; the host's need no note
-                if o.player != 0 {
-                    a.state.owners.insert(id, o.player);
-                }
-                done |= match &o.command {
-                    Some(c) => a.obey(id, c, o.target.unwrap_or(id as i64), o.door, o.at),
-                    None => a.do_what_fits(id, o.target.unwrap_or(FLOOR_ID), o.door, o.at),
-                };
-            }
-            a.ordering = before;
-            done
+        if self.is_guest() {
+            return !o.units.is_empty() && self.net_ask(net::Ask::Order(o.clone()));
+        }
+        self.as_player(o.player, |a| match o.aimed {
+            true => a.do_aimed(o),
+            false => a.do_order(o),
         })
+    }
+
+    fn do_aimed(&mut self, o: &Order) -> bool {
+        let busy = |a: &App| {
+            let all = a.vehicles.iter();
+            all.filter(|v| !v.actions.is_idle()).count()
+        };
+        let before = busy(self);
+        if !o.units.iter().any(|id| self.may_use(o.player, *id)) {
+            return self.do_order(o);
+        }
+        // a command for the ground (alarming, moving) also works when
+        // the click lands on a house, a car or a person there
+        let ground = Order {
+            target: Some(FLOOR_ID),
+            ..o.clone()
+        };
+        let ok = self.do_order(o) || (o.target != ground.target && self.do_order(&ground));
+        let alarm = o.command.as_ref();
+        let alarm = alarm.is_some_and(|c| c.to_lowercase().contains("alarm"));
+        match (ok, alarm) {
+            (false, _) => self.toast("Not possible here"),
+            (true, true) if busy(self) > before => {
+                self.toast("Alarm given: the crew turns out and drives with blue lights")
+            }
+            (true, true) => self.toast("No vehicle free for this alarm"),
+            _ => {}
+        }
+        ok
+    }
+
+    fn do_order(&mut self, o: &Order) -> bool {
+        let before = std::mem::replace(&mut self.ordering, true);
+        let mut done = false;
+        let mut whose = None;
+        let at_rest: Vec<u32> = match self.state.together {
+            true => {
+                let all = self.vehicles.iter();
+                let all = all.filter(|v| v.selectable && v.actions.is_idle());
+                all.map(|v| v.id).collect()
+            }
+            false => Vec::new(),
+        };
+        for &id in &o.units {
+            if !self.may_use(o.player, id) {
+                whose = whose.or(self.holder(id));
+                continue;
+            }
+            self.claim(o.player, id);
+            done |= match &o.command {
+                Some(c) => self.obey(id, c, o.target.unwrap_or(id as i64), o.door, o.at),
+                None => self.do_what_fits(id, o.target.unwrap_or(FLOOR_ID), o.door, o.at),
+            };
+        }
+        self.ordering = before;
+        // what sets off because of this (an alarm) is theirs as well
+        for id in at_rest {
+            let v = self.vehicles.iter().find(|v| v.id == id);
+            if v.is_some_and(|v| !v.actions.is_idle()) && self.holder(id).is_none() {
+                self.claim(o.player, id);
+            }
+        }
+        if let Some(who) = whose.filter(|_| !done) {
+            self.not_yours(who);
+        }
+        done
+    }
+
+    fn not_yours(&mut self, who: u8) {
+        let name = self.player_name(who);
+        self.toast(format!("{name} is using that unit"));
+    }
+
+    /// Who gave this unit its orders; nobody for one that is free.
+    fn holder(&self, id: u32) -> Option<u8> {
+        self.state.owners.get(&id).copied()
+    }
+
+    /// Whoever has a unit keeps it for as long as they need it.
+    pub(super) fn may_use(&self, player: u8, id: u32) -> bool {
+        !self.state.together || self.holder(id).is_none_or(|p| p == player)
+    }
+
+    /// Whoever gives the orders has the unit. Alone there is no need for that,
+    /// and what can't go anywhere (somebody at an alarm desk) is for all.
+    fn claim(&mut self, player: u8, id: u32) {
+        let goes = |c: &String| c.to_lowercase().contains("moveto") || c.starts_with("FlyTo");
+        if self.state.together && self.unit_commands(id).iter().any(goes) {
+            self.state.owners.insert(id, player);
+            self.unused.remove(&id);
+        }
+    }
+
+    /// Units nobody needs any more are free for all again: those of a player
+    /// who left, and those that stood still for a while without being chosen.
+    pub(super) fn free_units(&mut self, dt: f32) {
+        const LONG: f32 = 120.0;
+        self.free_wait += dt;
+        if !self.state.together || self.free_wait < 2.0 {
+            return;
+        }
+        let passed = std::mem::take(&mut self.free_wait);
+        let here = |p: u8| p == self.player || self.seats.iter().any(|s| s.player == p);
+        let chosen: Vec<u32> = std::iter::once(self.selected_ids())
+            .chain(self.seats.iter().map(Seat::selected_ids))
+            .flatten()
+            .collect();
+        let hoses: Vec<u32> = self.persons.iter().filter_map(|p| p.hose).collect();
+        let mut free = Vec::new();
+        for (&id, &player) in &self.state.owners {
+            let busy = if let Some(v) = self.vehicles.iter().find(|v| v.id == id) {
+                !v.actions.is_idle() || v.is_moving() || v.flight.is_some() || hoses.contains(&id)
+            } else if let Some(p) = self.persons.iter().find(|p| p.id == id) {
+                match p.in_vehicle {
+                    // goes with the vehicle
+                    Some(v) => self.state.owners.contains_key(&v),
+                    None => !p.actions.is_idle() || p.is_moving(),
+                }
+            } else {
+                false
+            };
+            let waited = self.unused.entry(id).or_insert(0.0);
+            *waited = match busy || chosen.contains(&id) {
+                true => 0.0,
+                false => *waited + passed,
+            };
+            if !here(player) || *waited >= LONG {
+                free.push(id);
+            }
+        }
+        for id in free {
+            self.state.owners.remove(&id);
+            self.unused.remove(&id);
+        }
     }
 
     /// One unit gets a command. False when it cannot.
@@ -356,6 +510,13 @@ impl App {
             .position(|u| u.key.eq_ignore_ascii_case(key) || u.name.eq_ignore_ascii_case(key))
     }
 
+    /// Only people this unit can have, and no more than fit.
+    fn fair_crew(&self, unit: &UnitEntry, crew: &[String]) -> Vec<String> {
+        let known = |c: &&String| unit.personnel.iter().any(|p| p.0.eq_ignore_ascii_case(c));
+        let all = crew.iter().filter(known).cloned();
+        all.take(crew_panel::seats(unit)).collect()
+    }
+
     /// Ask the base or a vehicle's panel for `what`, as the local player.
     pub(super) fn call(&mut self, what: CallFor) -> bool {
         let c = Call {
@@ -367,6 +528,26 @@ impl App {
 
     /// The one way in which base and vehicle-panel actions happen.
     pub(super) fn answer_call(&mut self, c: &Call) -> bool {
+        if self.is_guest() {
+            return self.net_ask(net::Ask::Call(c.clone()));
+        }
+        let unit = match c.what {
+            CallFor::Buy(_) | CallFor::Sell(_) | CallFor::Send { .. } => None,
+            CallFor::Home(id)
+            | CallFor::Unload(id)
+            | CallFor::StepOut(id)
+            | CallFor::BlueLights(id)
+            | CallFor::Stop(id) => Some(id),
+        };
+        if let Some(id) = unit {
+            if let Some(who) = self.holder(id).filter(|_| !self.may_use(c.player, id)) {
+                self.as_player(c.player, |a| a.not_yours(who));
+                return false;
+            }
+            if self.selectable(id) {
+                self.claim(c.player, id);
+            }
+        }
         self.as_player(c.player, |a| match &c.what {
             CallFor::Buy(key) => {
                 let Some(i) = a.find_unit(key) else {
@@ -399,16 +580,14 @@ impl App {
                     return false;
                 }
                 let before = a.vehicles.len();
-                a.order_unit_with(i, *to, crew.clone());
+                let crew = crew.as_ref().map(|c| a.fair_crew(&entry, c));
+                a.order_unit_with(i, *to, crew);
                 a.vehicles.len() > before
             }
             CallFor::Home(id) => a.send_vehicle_home(*id),
             CallFor::Unload(id) => {
                 if !a.vehicles.iter().any(|v| v.id == *id && v.selectable) {
                     return false;
-                }
-                if c.player != 0 {
-                    a.state.owners.insert(*id, c.player);
                 }
                 a.unload(*id);
                 true
@@ -423,9 +602,6 @@ impl App {
                 };
                 p.actions
                     .push(crate::actions::Push::NewList, Action::LeaveCar);
-                if c.player != 0 {
-                    a.state.owners.insert(*pid, c.player);
-                }
                 true
             }
             CallFor::BlueLights(id) => {
@@ -459,6 +635,7 @@ mod tests {
             target: Some(42),
             door: 0,
             at: Vec3::new(100.0, -200.0, 0.0),
+            aimed: true,
         };
         let s = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<Order>(&s).unwrap(), o);

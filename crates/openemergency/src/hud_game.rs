@@ -441,9 +441,6 @@ impl App {
     }
 
     pub(super) fn slot_clicked(&mut self, key: &str) {
-        if self.is_guest() {
-            return;
-        }
         if let Some(i) = key
             .strip_prefix("unit:")
             .and_then(|n| n.parse::<usize>().ok())
@@ -672,10 +669,8 @@ impl App {
                 self.hud.info_closed = true;
             } else if let Some(n) = c.strip_prefix("seat").and_then(|r| r.parse::<usize>().ok()) {
                 // a passenger: let that one get out
-                if !self.is_guest() {
-                    if let Some((pid, _)) = seats.get(n) {
-                        self.call(super::players::CallFor::StepOut(*pid));
-                    }
+                if let Some((pid, _)) = seats.get(n) {
+                    self.call(super::players::CallFor::StepOut(*pid));
                 }
             }
         }
@@ -881,7 +876,9 @@ impl App {
                     let x = b[0] + (p.x - map_rect.left()) / size.x * (b[3] - b[0]);
                     let y = b[4] - (p.y - map_rect.top()) / size.y * (b[4] - b[1]);
                     let at = Vec3::new(x, y, world.map.height_at(x, y));
-                    if !self.default_command(FLOOR_ID, at) {
+                    let mine = self.selected_ids();
+                    let mine = mine.iter().all(|id| self.may_use(self.player, *id));
+                    if !self.default_command(FLOOR_ID, at) && mine && !self.is_guest() {
                         self.send_selected(at);
                     }
                 }

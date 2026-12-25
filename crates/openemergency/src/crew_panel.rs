@@ -13,7 +13,7 @@ fn usual_crew(unit: &UnitEntry) -> Vec<String> {
         .collect()
 }
 
-fn seats(unit: &UnitEntry) -> usize {
+pub(super) fn seats(unit: &UnitEntry) -> usize {
     let space = unit.space.map_or(0, |s| s.max(0) as usize);
     space.max(usual_crew(unit).len())
 }

@@ -57,6 +57,11 @@ impl App {
     }
 
     fn play_step(&mut self, secs: f32) {
+        if self.is_guest() {
+            // there time passes at the host's
+            self.play_one("watch", &secs.to_string());
+            return;
+        }
         for _ in 0..(secs * 30.0) as usize {
             self.simulate(1.0 / 30.0);
         }
@@ -587,7 +592,12 @@ impl App {
                     },
                 };
                 let at = target.map_or(Vec3::ZERO, |t| t.1);
-                self.run_command(name, target.map(|t| t.0), at).to_string()
+                match target {
+                    // the host has to say when it is not possible
+                    Some((id, at)) if self.is_guest() => self.aim_command(name, id, at),
+                    _ => self.run_command(name, target.map(|t| t.0), at),
+                }
+                .to_string()
             }
             // the same, by the first one that knows this command
             // `as 1 cmd …`: a step by somebody else who plays along
@@ -600,7 +610,10 @@ impl App {
                 format!("{said} {notes:?}")
             }
             "owner" => match self.play_find(rest) {
-                Some((id, _)) => format!("player {}", self.owner_of(id as u32)),
+                Some((id, _)) => match self.state.owners.get(&(id as u32)) {
+                    Some(n) => format!("player {n}"),
+                    None => "free".into(),
+                },
                 None => "not found".into(),
             },
             "any" => {
@@ -767,6 +780,17 @@ impl App {
             "sell" => self
                 .call(players::CallFor::Sell(rest.to_string()))
                 .to_string(),
+            // a unit from the menu: `from_base <unit> <where to>`
+            "from_base" => {
+                let (unit, to) = rest.rsplit_once(' ').unwrap_or((rest, "@0,0"));
+                let Some((_, to)) = self.play_find(to) else {
+                    return "where?".into();
+                };
+                let unit = unit.to_string();
+                let crew = None;
+                self.call(players::CallFor::Send { unit, crew, to })
+                    .to_string()
+            }
             "dismiss" => match me {
                 Some(id) => self.call(players::CallFor::Home(id)).to_string(),
                 None => "nobody".into(),
@@ -812,6 +836,19 @@ impl App {
                     }
                 }
                 format!("{game_secs:.0}s at {speed:.1}x ({})", self.net_stats_line())
+            }
+            // a guest plays along for this many seconds
+            "watch" => {
+                let ctx = self.ctx.clone();
+                for _ in 0..(rest.parse().unwrap_or(1.0) * 30.0) as usize {
+                    std::thread::sleep(std::time::Duration::from_millis(33));
+                    self.net_poll(&ctx);
+                    if !self.is_guest() {
+                        return "the host is gone".into();
+                    }
+                    self.net_guest_step(0.033);
+                }
+                self.toast.as_ref().map_or(String::new(), |t| t.0.clone())
             }
             // let final network packets & guest interpolation settle, dump positions, close
             "settle" => {

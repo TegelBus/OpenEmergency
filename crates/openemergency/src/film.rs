@@ -169,7 +169,6 @@ impl App {
         for s in &mut self.seats {
             s.comments.push((id.to_string(), text.clone()));
         }
-        self.net_note_comment(id, &text);
         let clip = self.clip_of(id);
         let same = |c: &Comment| c.text == text;
         let now = self.supervisor.now.as_ref().is_some_and(|n| same(&n.0));

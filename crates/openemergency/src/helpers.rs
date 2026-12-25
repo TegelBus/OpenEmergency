@@ -82,8 +82,7 @@ impl App {
         dog.in_vehicle = vehicle;
         dog.arrested_by = Some(leader);
         dog.place(&world.map);
-        let owner = self.owner_of(leader);
-        if owner != 0 {
+        if let Some(owner) = self.state.owners.get(&leader).copied() {
             self.state.owners.insert(dog.id, owner);
         }
         self.persons.push(dog);
