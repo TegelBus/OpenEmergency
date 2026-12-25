@@ -31,6 +31,8 @@ pub enum Task {
 pub struct Person {
     /// Name scripts know it by.
     pub name: String,
+    /// The group of texts they pick from when spoken to.
+    pub talk: Option<String>,
     /// The player can select and command this person.
     pub selectable: bool,
     pub id: u32,
@@ -300,6 +302,7 @@ impl Person {
             script: Default::default(),
             name: unit.to_string(),
             selectable: true,
+            talk: None,
         };
         p.commands = commands;
         p.dog = p.file_name().starts_with("rescuedog");

@@ -102,6 +102,8 @@ pub struct MapObject {
     pub burning: Vec<i32>,
     /// For persons: how they are at the start.
     pub person: Option<PersonStart>,
+    /// For persons: the group of texts they pick from when spoken to.
+    pub talk: Option<String>,
     /// For vehicles: the path of the map they drive along.
     pub route: Option<String>,
 }
@@ -215,6 +217,26 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
     Some((burning, start))
 }
 
+/// A name as `u32 len`, ASCII, 0.
+fn ascii_at(b: &[u8], o: usize) -> Option<(String, usize)> {
+    let n = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
+    let s = b.get(o + 4..o + 4 + n).filter(|_| (1..64).contains(&n))?;
+    let text = s.iter().all(|c| (32..127).contains(c)) && b.get(o + 4 + n) == Some(&0);
+    text.then(|| (String::from_utf8_lossy(s).into_owned(), o + 5 + n))
+}
+
+/// What a person talks about: behind the way they move (10 as f32, a byte,
+/// a name as UTF-16) come 22 bytes and the name of a group of texts.
+fn talk_after(b: &[u8]) -> Option<String> {
+    let ten = 10f32.to_le_bytes();
+    let all = b.windows(4).enumerate().filter(|(_, w)| *w == ten);
+    all.map(|(o, _)| o + 5).find_map(|o| {
+        let n = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
+        let at = o + 4 + 2 * n.min(100) + 22;
+        Some(ascii_at(b, at)?.0)
+    })
+}
+
 /// The route of a vehicle, somewhere in `b`, what comes behind its flags:
 /// twice `f32 5000`, `u8 0, u8 1`, and the name of the path (wstr0, may be
 /// empty).
@@ -255,6 +277,8 @@ pub struct Map {
     pub cameras: Vec<(String, MapCamera)>,
     /// What people say when asked: name of the group, and the texts.
     pub talks: Vec<(String, Vec<String>)>,
+    /// The group of those who have none of their own.
+    pub usual_talk: Option<String>,
     pub atmosphere: Option<Atmosphere>,
     /// Where a pontoon bridge can be laid.
     pub bridge_sites: Vec<BridgeSite>,
@@ -576,7 +600,7 @@ impl Map {
             prototypes.push(r.wstr0()?);
         }
         let objects = find_objects(data, r.o);
-        let (camera, cameras, talks) = find_cameras(data, r.o);
+        let (camera, cameras, talks, usual_talk) = find_cameras(data, r.o);
         let areas = find_areas(data, r.o);
         let paths = find_lines(data, r.o, 0x105)
             .into_iter()
@@ -651,6 +675,7 @@ impl Map {
             camera,
             cameras,
             talks,
+            usual_talk,
             atmosphere: find_atmosphere(data, r.o),
             bridge_sites: find_bridge_sites(data, r.o),
         })
@@ -817,6 +842,11 @@ fn find_objects(b: &[u8], start: usize) -> Vec<MapObject> {
                         .unwrap_or_default();
                     out.push(MapObject {
                         burning,
+                        talk: flags.filter(|_| person.is_some()).and_then(|f| {
+                            let rest = &b[f.1..b.len().min(f.1 + 420)];
+                            let next = rest.windows(needle.len()).position(|w| w == needle);
+                            talk_after(&rest[..next.unwrap_or(rest.len())])
+                        }),
                         person,
                         route,
                         name: label,
@@ -841,12 +871,13 @@ type Cameras = (
     Option<MapCamera>,
     Vec<(String, MapCamera)>,
     Vec<(String, Vec<String>)>,
+    Option<String>,
 );
 
 /// The cameras, behind all objects and areas: the start camera (eye, yaw,
 /// pitch, roll as f32), `u32 n`, n times a name (`u32 len`, ASCII, 0) and
 /// such a camera. Then `u32 n` groups of texts: name, `u32 m`, m UTF-16
-/// strings.
+/// strings; last the name of the group for whoever has none.
 fn find_cameras(b: &[u8], start: usize) -> Cameras {
     let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
     let camera = |o: usize| {
@@ -863,12 +894,7 @@ fn find_cameras(b: &[u8], start: usize) -> Cameras {
             pitch: v[4],
         })
     };
-    let name = |o: usize| {
-        let n = u32_at(o).filter(|n| (1..64).contains(n))?;
-        let s = b.get(o + 4..o + 4 + n)?;
-        let text = s.iter().all(|c| (32..127).contains(c)) && b.get(o + 4 + n) == Some(&0);
-        text.then(|| (String::from_utf8_lossy(s).into_owned(), o + 5 + n))
-    };
+    let name = |o: usize| ascii_at(b, o);
     let list = |p: usize| {
         let n = u32_at(p).filter(|n| (1..=99).contains(n))?;
         name(p + 4)?;
@@ -908,7 +934,8 @@ fn find_cameras(b: &[u8], start: usize) -> Cameras {
             None => break,
         }
     }
-    (Some(first), all, talks)
+    let usual = ascii_at(b, o).map(|t| t.0);
+    (Some(first), all, talks, usual)
 }
 
 /// A UTF-16 string at `at`: `u32 len`, characters, `u16 0`. Gives the text
@@ -1445,10 +1472,12 @@ mod tests {
         b.extend_from_slice(&2u32.to_le_bytes());
         wstr0(&mut b, "M02_CIVIL01");
         wstr0(&mut b, "M02_CIVIL02");
-        let (first, all, talks) = find_cameras(&b, 0);
+        text(&mut b, "Civil");
+        let (first, all, talks, usual) = find_cameras(&b, 0);
         assert_eq!(first.unwrap().eye[0], 1.0);
         assert_eq!((all[0].0.as_str(), all[0].1.eye[0]), ("Cutscene1", 2.0));
         assert_eq!(talks[0].1, ["M02_CIVIL01", "M02_CIVIL02"]);
+        assert_eq!(usual.as_deref(), Some("Civil"));
     }
 
     #[test]
@@ -1470,6 +1499,22 @@ mod tests {
         assert_eq!(burning, [3941]);
         let p = person.unwrap();
         assert_eq!((p.state, p.life, p.reason), (1, 800.0, 3));
+    }
+
+    #[test]
+    fn knows_what_somebody_talks_about() {
+        for route in ["", "customer1"] {
+            let mut b = vec![0, 0, 0, 0x40];
+            b.extend_from_slice(&10f32.to_le_bytes());
+            b.push(0);
+            b.extend_from_slice(&(route.len() as u32).to_le_bytes());
+            b.extend(route.encode_utf16().flat_map(|c| c.to_le_bytes()));
+            b.extend_from_slice(&[0; 8]);
+            b.extend_from_slice(&[1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(b"men\0");
+            assert_eq!(talk_after(&b).as_deref(), Some("men"));
+        }
     }
 
     #[test]

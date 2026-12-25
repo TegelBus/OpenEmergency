@@ -1089,7 +1089,6 @@ impl ScriptWorld<'_> {
             | "SetCeilingCollision"
             | "SetDoorCollision"
             | "SetBloodPuddle"
-            | "SetMessageGroup"
             | "SetIdleAnimation"
             | "EnableOnContactCallback"
             | "RemoveRouterObject"
@@ -1101,6 +1100,13 @@ impl ScriptWorld<'_> {
             | "EnableCommand" => Value::Void,
             "IsResorting" | "IsPathPaused" | "WasStoppedByRoadblock" | "IsPolarBear" => {
                 Value::Bool(false)
+            }
+            "SetMessageGroup" => {
+                let group = text(args, 0);
+                if let Some(p) = self.persons.iter_mut().find(|p| p.id as i64 == id) {
+                    p.talk = Some(group);
+                }
+                Value::Void
             }
             "AddTrainWaggon" => {
                 let wagon = args.first().map_or(-1, |v| v.handle_id());

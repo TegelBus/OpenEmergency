@@ -66,7 +66,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Mission objectives and events that scripts announce | ✅ |
 | Named map objects can have commands, flags and action lists, as mods use them | ✅ |
 | Script audit for any mod: `OpenEmergency --mod NAME --play freeplay --spawn RTW --sim 5 --scenario audit` lists what the engine still misses | ✅ |
-| Save and load: pause menu, Load game, F5 / F9 (units keep driving; other running orders have to be given again) | ✅ |
+| Save and load: pause menu, Load game, F5 / F9 (running orders go on after loading; also in missions) | ✅ |
 | Turntable ladder: get into the basket, up, turn, fight fires from above, down; through a window and back with somebody rescued | ✅ |
 | Superstructures (ladders, cranes, water cannons) are drawn; people hold their equipment | ✅ |
 | Entering houses: roof off, door open, walk around walls and furniture, treat and carry out victims | ✅ |
@@ -80,7 +80,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher, with its scripts and models | ✅ |
-| Campaign missions: scripts, cut scenes, briefing, win and lose | ✅ (no saving yet) |
+| Campaign missions: scripts, cut scenes, briefing, win and lose | ✅ |
 | Installing an unpacked mod folder (Mods → Install mod folder, or `oe install`) | ✅ |
 | `.e4mod` packages | ⏳ |
 

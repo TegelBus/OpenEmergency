@@ -559,6 +559,17 @@ impl App {
                 self.save_game(rest);
                 format!("as {rest}")
             }
+            // the first who has something to say, in this group
+            "speak" => {
+                let all = self.persons.iter();
+                let all = all.filter(|p| rest.is_empty() || p.talk.as_deref() == Some(rest));
+                let all: Vec<(u32, V2)> = all.map(|p| (p.id, p.position)).collect();
+                let said = all
+                    .into_iter()
+                    .find_map(|(id, at)| Some((self.speak(id)?, at)));
+                self.test_look = said.as_ref().map(|s| s.1).or(self.test_look);
+                format!("{said:?}")
+            }
             "money" => {
                 self.hud.money = rest.parse().unwrap_or(self.hud.money);
                 format!("{}", self.hud.money)

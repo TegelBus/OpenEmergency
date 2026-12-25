@@ -64,6 +64,8 @@ mod sky;
 mod street;
 #[path = "tactics.rs"]
 mod tactics;
+#[path = "talk.rs"]
+mod talk;
 #[path = "target_menu.rs"]
 mod target_menu;
 
@@ -93,6 +95,8 @@ pub enum Screen {
 }
 
 struct Loading {
+    /// The game's own picture for this map.
+    picture: Option<egui::TextureHandle>,
     title: String,
     progress: Arc<Mutex<(f32, String)>>,
     result: Receiver<Result<WorldAsset, String>>,
@@ -260,6 +264,8 @@ pub struct App {
     /// Where the last incident was reported, and when.
     incident_marker: Option<(V2, f32)>,
     toast: Option<(String, f32)>,
+    /// What a passer-by just said.
+    said: Option<talk::Said>,
     test_spawn: Vec<String>,
     test_sim: f32,
 
@@ -411,6 +417,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             incident_marker: None,
             toast: None,
+            said: None,
             test_spawn: args.spawn.clone(),
             test_sim: args.sim_seconds,
             viewer: None,
@@ -588,7 +595,9 @@ impl App {
         self.round = self.next_round.take();
         self.freeplay = self.round.is_some() || map_path.to_lowercase().contains("freeplay");
         self.incident_marker = None;
+        self.said = None;
         let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
+        let picture = loading_picture(ctx, &vfs, map_path);
         let (tx, rx) = channel();
         let path = map_path.to_string();
         let prog = progress.clone();
@@ -602,6 +611,7 @@ impl App {
             ctx2.request_repaint();
         });
         self.loading = Some(Loading {
+            picture,
             title: title.to_string(),
             progress,
             result: rx,
@@ -1068,22 +1078,31 @@ impl App {
         let Some(loading) = &self.loading else { return };
         let (p, text) = loading.progress.lock().unwrap().clone();
         let painter = ui.painter();
+        // the pictures are 1024 by 768 in a square, with a black panel
+        let mut middle = rect.center();
+        if let Some(t) = &loading.picture {
+            let part = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 0.75));
+            painter.image(t.id(), rect, part, Color32::from_gray(45));
+            let scale = (rect.width() / 1024.0).min(rect.height() / 768.0);
+            let whole = Rect::from_center_size(middle, Vec2::new(1024.0, 768.0) * scale);
+            painter.image(t.id(), whole, part, Color32::WHITE);
+            middle = whole.min + Vec2::new(522.0, 412.0) * scale;
+        }
         painter.text(
-            rect.center() - Vec2::new(0.0, 60.0),
+            middle - Vec2::new(0.0, 60.0),
             Align2::CENTER_CENTER,
             &loading.title,
-            FontId::proportional(36.0),
+            FontId::proportional(32.0),
             Color32::WHITE,
         );
         painter.text(
-            rect.center() - Vec2::new(0.0, 20.0),
+            middle - Vec2::new(0.0, 20.0),
             Align2::CENTER_CENTER,
             self.active_mod_label(),
             FontId::proportional(16.0),
             ACCENT,
         );
-        let bar =
-            Rect::from_center_size(rect.center() + Vec2::new(0.0, 30.0), Vec2::new(480.0, 10.0));
+        let bar = Rect::from_center_size(middle + Vec2::new(0.0, 30.0), Vec2::new(480.0, 10.0));
         painter.rect_filled(bar, 5.0, Color32::from_gray(40));
         painter.rect_filled(
             Rect::from_min_size(
@@ -1565,6 +1584,7 @@ impl App {
                 }
                 // civilians belong to nobody
                 p.selectable = p.asset.role != 1 || obj.commands.is_some();
+                p.talk = obj.talk.clone();
                 if let Some(start) = &obj.person {
                     Self::person_as_placed(&mut p, start);
                 }
@@ -3940,6 +3960,7 @@ impl App {
                 Color32::from_gray(240),
             );
         }
+        self.speech(ui, rect, dt);
         if let Some((t, _)) = &self.toast {
             let galley = painter.layout(t.clone(), FontId::proportional(15.0), WARN, 620.0);
             let size = galley.size();
@@ -4101,6 +4122,7 @@ impl App {
                 let person = persons::pick_person(&self.persons, origin, dir);
                 match (person, vehicle) {
                     (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => {
+                        self.speak(p.1);
                         if shift {
                             if let Some(i) = self.selected_persons.iter().position(|x| *x == p.1) {
                                 self.selected_persons.remove(i);
@@ -4895,7 +4917,8 @@ impl App {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|r| r.ready),
-            Screen::Loading | Screen::Viewer => false,
+            Screen::Loading => std::env::var("OE_SHOT_LOADING").is_ok(),
+            Screen::Viewer => false,
             _ => true,
         };
         let Some(job) = self.screenshot.as_mut() else {
@@ -4955,6 +4978,22 @@ fn department_color(name: &str) -> Color32 {
     } else {
         Color32::from_rgb(90, 130, 90)
     }
+}
+
+/// What the game or the mod shows while this map is loaded.
+fn loading_picture(ctx: &egui::Context, vfs: &Vfs, map: &str) -> Option<egui::TextureHandle> {
+    let name = map.rsplit(['/', '\\']).next()?.split('.').next()?;
+    let file = format!("UI/Game/Loading/bg_{name}.dds");
+    let t = oe_assets::decode_texture(&vfs.read(&file).ok()?, &file).ok()?;
+    let size = [t.width as usize, t.height as usize];
+    // whatever is transparent in it is meant to be black
+    let pixels = t.rgba.as_chunks::<4>().0.iter();
+    let pixels = pixels.map(|c| {
+        let k = |v: u8| (v as u16 * c[3] as u16 / 255) as u8;
+        Color32::from_rgb(k(c[0]), k(c[1]), k(c[2]))
+    });
+    let image = egui::ColorImage::new(size, pixels.collect());
+    Some(ctx.load_texture("loading", image, egui::TextureOptions::LINEAR))
 }
 
 fn world_title(world: &WorldAsset) -> String {

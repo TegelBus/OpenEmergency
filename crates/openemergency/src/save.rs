@@ -178,6 +178,8 @@ struct MorePerson {
     facing: Option<f32>,
     jump: Option<super::helpers::Jump>,
     danger: Option<super::foes::Danger>,
+    #[serde(default)]
+    talk: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -445,6 +447,7 @@ impl App {
                 facing: p.facing,
                 jump: p.jump,
                 danger: p.danger,
+                talk: p.talk.clone(),
             }),
         });
         // objects scripts made for a moment (sirens) come back by themselves
@@ -768,6 +771,7 @@ impl App {
                 p.facing = m.facing;
                 p.jump = m.jump;
                 p.danger = m.danger;
+                p.talk = m.talk;
             }
             if let Some(v) = s.boarding {
                 p.actions
