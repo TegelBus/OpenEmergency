@@ -226,7 +226,9 @@ impl App {
     pub(super) fn hold_equipment(&mut self) {
         for i in 0..self.persons.len() {
             // the end of the hose, not the roll
-            let sprays = self.persons[i].busy_anim == Some("usehose");
+            // the roll is laid out once it is connected
+            let laid = self.persons[i].hose.is_some() && self.persons[i].equipment != 0;
+            let sprays = laid || self.persons[i].busy_anim == Some("usehose");
             let e = match self.persons[i].equipment {
                 e if sprays => -e,
                 e => e,

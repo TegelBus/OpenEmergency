@@ -21,6 +21,8 @@ const DAMAGED: f32 = 40.0;
 const BROKEN: f32 = 10.0;
 /// How far a fire hose reaches.
 pub const HOSE_LENGTH: f32 = 4500.0;
+/// Hoses that fit on one pump vehicle.
+pub const CONNECTORS: usize = 4;
 
 /// Somebody at a waiting point, or a bus at its stop.
 struct Linger {
@@ -1717,6 +1719,85 @@ impl App {
                     .find(|v| v.id == id)
                     .map(|v| v.position)
             })
+    }
+
+    /// Whoever stands there with a loose hose and has to put out `target`
+    /// connects it first, to the nearest hydrant or pump the scripts allow.
+    /// `None` when this is not about a loose hose, `false` when there is
+    /// nothing near to connect it to.
+    pub(super) fn hose_first(&mut self, id: u32, target: i64, at: Vec3) -> Option<bool> {
+        const NEEDED: i64 = 1;
+        const FAIL: i64 = 2;
+        let hose = self.consts.as_ref()?.known("EQUIP_FIREHOSE")?;
+        let p = self.persons.iter().find(|p| p.id == id)?;
+        let loose = p.equipment == hose && p.hose.is_none() && p.basket.is_none() && p.on_foot();
+        if !loose || !self.fires.is_burning(target) {
+            return None;
+        }
+        let from = p.position;
+        let known = self.unit_commands(id);
+        let commands = self.commands.as_ref()?;
+        let with = |needs: i64| {
+            let is = |n: &&String| commands.get(n).is_some_and(|c| c.connected_hose() == needs);
+            known.iter().filter(is).cloned().collect::<Vec<_>>()
+        };
+        let connect = with(FAIL).into_iter().next()?;
+        let mut fight = with(NEEDED);
+        let consts = self.consts.as_mut()?;
+        fight.retain(|n| commands.get(n).is_some_and(|c| c.for_fires(consts)));
+        let fight = fight.into_iter().next()?;
+        // where others are already on their way to with theirs
+        let taken: Vec<i64> = self
+            .persons
+            .iter()
+            .filter(|p| p.id != id)
+            .flat_map(|p| p.actions.current.iter().chain(&p.actions.queue))
+            .filter_map(|a| match a {
+                Action::UseEquipment(t, ..) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let fire = at.truncate();
+        let hydrants = self.street.hydrants.iter();
+        let hydrants = hydrants.map(|h| (h.0 as i64, h.1.truncate()));
+        // a pump has room for a few
+        let used = |v: u32| {
+            let there = self.persons.iter().filter(|p| p.hose == Some(v)).count();
+            there + taken.iter().filter(|t| **t == v as i64).count()
+        };
+        let pumps = self.vehicles.iter();
+        let pumps = pumps.filter(|v| v.selectable && !v.hidden && used(v.id) < CONNECTORS);
+        let mut sources: Vec<(i64, V2)> = pumps
+            .map(|v| (v.id as i64, v.position))
+            .chain(hydrants.filter(|h| !taken.contains(&h.0)))
+            // the last metres are for walking around things
+            .filter(|s| s.1.distance(fire) < HOSE_LENGTH - 500.0)
+            .collect();
+        let way = |s: &(i64, V2)| s.1.distance(from) + s.1.distance(fire);
+        sources.sort_by(|a, b| way(a).total_cmp(&way(b)));
+        let caller = id as i64;
+        let source = self.with_scripts(at, |c, w| {
+            sources.into_iter().map(|s| s.0).find(|s| {
+                let rules = c.get(&connect);
+                rules.is_some_and(|d| d.engine_allows(caller, w) && d.engine_target(*s, w))
+                    && c.check_possible(&connect, caller, w)
+                    && c.check_target(&connect, caller, *s, 0, w)
+            })
+        });
+        let Some(source) = source.flatten() else {
+            let text = "No free hydrant or pump near enough for this hose";
+            self.toast = Some((text.to_string(), 6.0));
+            return Some(false);
+        };
+        if !self.may_command(&connect, caller, source, at) {
+            return Some(false);
+        }
+        self.with_scripts(at, |c, w| c.push_actions(&connect, caller, source, 0, w));
+        self.after_command(&connect, caller, source, at);
+        let list = &mut self.person_mut(id)?.actions;
+        let next = Action::ExecuteCommand(fight, target, 0);
+        list.push(crate::actions::Push::Append, next);
+        Some(true)
     }
 
     /// Hoses only reach so far, and come off when the pump drives away.

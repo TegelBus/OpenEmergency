@@ -72,7 +72,7 @@ mod save;
 #[path = "sky.rs"]
 mod sky;
 #[path = "street.rs"]
-mod street;
+pub mod street;
 #[path = "tactics.rs"]
 mod tactics;
 #[path = "talk.rs"]
@@ -2234,6 +2234,10 @@ impl App {
                 })
                 .unwrap_or(false)
                 && self.may_command(command, caller, target, command_pos);
+            if !ok && self.hose_first(id, target, command_pos).unwrap_or(false) {
+                done = true;
+                continue;
+            }
             if ok {
                 self.with_scripts(command_pos, |c, w| {
                     c.push_actions(command, caller, target, child, w)
@@ -2263,6 +2267,11 @@ impl App {
             if self.fires.is_burning(target) && child == 0 {
                 if let (Some(c), Some(k)) = (&self.commands, &mut self.consts) {
                     names.sort_by_key(|n| !c.get(n).is_some_and(|d| d.for_fires(k)));
+                }
+                // nobody walks into a burning house with a loose hose
+                if let Some(ok) = self.hose_first(id, target, command_pos) {
+                    any |= ok;
+                    continue;
                 }
             }
             let found = self

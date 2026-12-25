@@ -168,6 +168,11 @@ impl CommandDef {
         self.flag("SetRestrictions", consts, "RESTRICT_BURNING")
     }
 
+    /// `SetNeedsConnectedHose`: a `CFN_…`, 0 when it does not matter.
+    pub fn connected_hose(&self) -> i64 {
+        self.setting_int("SetNeedsConnectedHose").unwrap_or(0)
+    }
+
     /// Runs on the caller itself, no target to pick.
     pub fn self_execute(&self, consts: &mut Constants) -> bool {
         self.flag("SetRestrictions", consts, "RESTRICT_SELFEXECUTE")
@@ -3012,7 +3017,9 @@ impl ScriptWorld<'_> {
                 Value::Bool(true)
             }
             // a pump has room for four hoses
-            "IsConnectorFree" => Value::Bool(self.hoses_on(vid as i64) < 4),
+            "IsConnectorFree" => {
+                Value::Bool(self.hoses_on(vid as i64) < crate::app::street::CONNECTORS as i64)
+            }
             "IsUsingConnector" => {
                 let p = args.first().map_or(-1, |v| v.handle_id());
                 Value::Bool(

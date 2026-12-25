@@ -51,7 +51,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Casualties: doctor treats, stretcher team lifts, ambulance takes them to hospital, through the game's (or mod's) own scripts | ✅ |
 | Freeplay events, start budget, clock and scores from the game's own `Specs/fp_params_endless.xml` | ✅ |
 | Police: suspects walk off or run from officers; arrest, release, bring to the car, drive to the station | ✅ |
-| Fire hoses on hydrants and pump vehicles, drawn on the ground | ✅ |
+| Fire hoses on hydrants and pump vehicles, drawn on the ground; right-click a fire with a loose hose and it is connected to the nearest one first | ✅ |
 | Car accidents: free the trapped driver with the shears | ✅ |
 | Passers-by and traffic from the map's own spawners and routes (base game and mods) | ✅ |
 | Units keep to the streets, on the right-hand lane, and drive around parked vehicles | ✅ |
