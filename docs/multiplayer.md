@@ -1,6 +1,7 @@
 # Multiplayer: the plan
 
-Nothing of this is built yet. Goal: 2 to 4 friends, each at home, play the
+Built so far: the first half of step 1 (see there); there is no network yet.
+Goal: 2 to 4 friends, each at home, play the
 endless game (or challenge) of the base game or any mod together, over the
 internet. No missions together at first, and no playing against each other.
 
@@ -103,6 +104,12 @@ stay the same: run the full mission and alarm checks after each step.
 
 1. **Orders and players** (points 1 to 3), no network yet. Test: `play.rs`
    gives orders as player 1 and player 2 in one game.
+   *Done:* `players.rs`. Every order is an `Order` and goes through
+   `carry_out`; `as_player` lends the game to another player; owners are in
+   `MissionState::owners`, and scripts can ask for them. `play.rs` knows
+   `as 1 <step>` and `owner <unit>`.
+   *Not yet:* alarming and buying as a message (`order_unit` works for any
+   player), help windows and comments per player, the trial of `iroh`.
    Next to it a small trial of `iroh`: two programs that exchange a line
    from two different homes.
 2. **Watching along.** Join code, `Hello`, snapshot, `Moves`, `Changes`. A guest
