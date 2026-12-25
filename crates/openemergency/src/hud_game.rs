@@ -833,6 +833,16 @@ impl App {
                     }
                 }
             }
+            // whom the police look for, and where else something is going on
+            let (wanted, places) =
+                self.street
+                    .on_the_map(&self.persons, &self.vehicles, &self.fires);
+            for (all, icon) in [(wanted, "fleeing"), (places, "point")] {
+                for at in all {
+                    let path = format!("UI/Game/radar/e3gui_radar_map_{icon}_nos3tc.tga");
+                    dot(&path, to_map(at.x, at.y), 10.0);
+                }
+            }
             // what the camera sees
             let (forward, right) = self.camera.ground_axes();
             let reach = self.camera.distance * 0.55;

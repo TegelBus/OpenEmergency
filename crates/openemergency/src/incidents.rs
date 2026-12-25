@@ -43,6 +43,45 @@ pub struct Incident {
     pub lost: bool,
 }
 
+impl street::Street {
+    /// For the small map: culprits who are still free, and the places of
+    /// incidents that nothing else on the map points to.
+    pub fn on_the_map(
+        &self,
+        persons: &[Person],
+        vehicles: &[Vehicle],
+        fires: &crate::fire::Fires,
+    ) -> (Vec<V2>, Vec<V2>) {
+        let (mut wanted, mut places) = (Vec::new(), Vec::new());
+        for i in &self.incidents {
+            let car = |id: Option<u32>| vehicles.iter().find(|v| Some(v.id) == id);
+            let of = |all: &[u32]| {
+                let all: Vec<&Person> = persons.iter().filter(|p| all.contains(&p.id)).collect();
+                all
+            };
+            let culprits = of(&i.culprits);
+            let free = culprits.iter().filter(|p| {
+                p.arrested_by.is_none() && !p.is_down() && !p.hidden && !p.health.dead()
+            });
+            let before = wanted.len();
+            wanted.extend(free.map(|p| car(p.in_vehicle).map_or(p.position, |v| v.position)));
+            // the car of a thief
+            if let Some(v) = car(i.car).filter(|v| v.stolen) {
+                wanted.push(v.position);
+            }
+            let hurt = |p: &&Person| p.health.injured;
+            let shown = wanted.len() > before
+                || i.fires.iter().any(|f| fires.is_burning(*f as i64))
+                || !culprits.is_empty()
+                || of(&i.patients).iter().any(hurt);
+            if !shown {
+                places.push(i.place());
+            }
+        }
+        (wanted, places)
+    }
+}
+
 impl Incident {
     pub(super) fn new(tag: &str, at: V2) -> Incident {
         Incident {
