@@ -194,6 +194,10 @@ pub struct App {
     player: u8,
     /// The others who play along.
     seats: Vec<players::Seat>,
+    /// True while another player sits in the seat for a moment.
+    borrowed_seat: bool,
+    /// Supervisor lines spoken while a seat was borrowed.
+    seat_comments: Vec<(String, String)>,
     /// An order is being given.
     ordering: bool,
     personnel: Vec<UnitEntry>,
@@ -411,6 +415,8 @@ impl App {
             selected_persons: Vec::new(),
             player: 0,
             seats: Vec::new(),
+            borrowed_seat: false,
+            seat_comments: Vec::new(),
             ordering: false,
             personnel: Vec::new(),
             person_assets: HashMap::new(),
@@ -1644,6 +1650,11 @@ impl App {
 
     /// Order a unit from the menu to drive to `dest`.
     fn order_unit(&mut self, index: usize, dest: Vec3) {
+        self.order_unit_with(index, dest, None);
+    }
+
+    /// Order a unit from the menu with an optional custom crew list.
+    fn order_unit_with(&mut self, index: usize, dest: Vec3, crew: Option<Vec<String>>) {
         let Some(world) = self.world.clone() else {
             return;
         };
@@ -1704,7 +1715,7 @@ impl App {
             heading,
         );
         self.next_id += 1;
-        v.crew = self.crew_of(&unit);
+        v.crew = crew.unwrap_or_else(|| self.crew_of(&unit));
         v.from_base = self.has_base().then(|| unit.key.clone());
         v.transports = unit.loadspace.map_or(0, |s| s.max(0) as usize);
         v.capacity = unit
@@ -1969,6 +1980,10 @@ impl App {
             person.in_vehicle = Some(vehicle);
             person.place(&world.map);
             let id = person.id;
+            let owner = self.owner_of(vehicle);
+            if owner != 0 {
+                self.state.owners.insert(id, owner);
+            }
             self.persons.push(person);
             self.bring_dog(id);
         }
@@ -3303,6 +3318,11 @@ impl App {
                 Person::new(self.next_id, &entry.id, &entry.name, asset, spot, heading);
             self.next_id += 1;
             person.place(&world.map);
+            let pid = person.id;
+            let owner = self.owner_of(vehicle);
+            if owner != 0 {
+                self.state.owners.insert(pid, owner);
+            }
             self.persons.push(person);
             out += 1;
         }
@@ -3365,11 +3385,6 @@ impl App {
         ));
     }
 
-    fn selected_vehicle(&mut self) -> Option<&mut Vehicle> {
-        let id = self.selected?;
-        self.vehicles.iter_mut().find(|v| v.id == id)
-    }
-
     fn send_selected(&mut self, dest: Vec3) {
         let Some(world) = self.world.clone() else {
             return;
@@ -3394,20 +3409,30 @@ impl App {
         }
     }
 
-    fn send_home(&mut self) {
+    fn send_vehicle_home(&mut self, id: u32) -> bool {
         let Some(world) = self.world.clone() else {
-            return;
+            return false;
         };
-        let Some(v) = self.selected_vehicle() else {
-            return;
+        let Some(v) = self
+            .vehicles
+            .iter_mut()
+            .find(|v| v.id == id && v.selectable)
+        else {
+            return false;
         };
-        let here = v.position;
-        if let Some(exit) = units::exit_point(world.nav_for(v.asset.mover), here) {
-            if v.drive_to(world.nav_for(v.asset.mover), exit) {
-                v.leaving = true;
-            }
+        let nav = world.nav_for(v.asset.mover);
+        let ok = units::exit_point(nav, v.position).is_some_and(|exit| v.drive_to(nav, exit));
+        if ok {
+            v.leaving = true;
         }
-        self.selected = None;
+        self.deselect(id);
+        ok
+    }
+
+    fn send_home(&mut self) {
+        if let Some(id) = self.selected_vehicle_id() {
+            self.call(players::CallFor::Home(id));
+        }
     }
 
     /// Routes take into account what was moved. Only possible while nobody
@@ -4632,8 +4657,8 @@ impl App {
             return;
         }
         if ui.input(|i| i.key_pressed(Key::B)) {
-            if let Some(v) = self.selected_vehicle() {
-                v.blue_lights = !v.blue_lights;
+            if let Some(id) = self.selected_vehicle_id() {
+                self.call(players::CallFor::BlueLights(id));
             }
         }
         if ui.input(|i| i.key_pressed(Key::Delete)) {
@@ -4658,7 +4683,7 @@ impl App {
         }
         if ui.input(|i| i.key_pressed(Key::U)) {
             if let Some(id) = self.selected_vehicle_id() {
-                self.unload(id);
+                self.call(players::CallFor::Unload(id));
             }
         }
         if self.box_select(ui, response, rect, aspect) {
@@ -4715,15 +4740,19 @@ impl App {
                 };
                 if let Some(index) = self.placing.take() {
                     let unit = self.catalog[index].clone();
+                    let crew = Some(self.crew_of(&unit));
                     let n = match self.has_base() {
                         true => self.send_count.min(self.at_base(&unit) as usize),
                         false => self.send_count.max(1),
                     };
-                    for _ in 0..n {
-                        self.order_unit(index, p);
+                    for _ in 0..n.max(1) {
+                        self.call(players::CallFor::Send {
+                            unit: unit.key.clone(),
+                            crew: crew.clone(),
+                            to: p,
+                        });
                     }
                     if n == 0 {
-                        self.toast(format!("No {} at the base: buy one first", unit.name));
                         self.placing = Some(index);
                     }
                     self.send_count = 1;
@@ -4961,19 +4990,17 @@ impl App {
                             .clicked();
                     });
             });
-        if let Some(v) = self.selected_vehicle() {
-            if toggle {
-                v.blue_lights = !v.blue_lights;
-            }
-            if stop {
-                v.stop();
-            }
+        if toggle {
+            self.call(players::CallFor::BlueLights(id));
+        }
+        if stop {
+            self.call(players::CallFor::Stop(id));
         }
         if home {
-            self.send_home();
+            self.call(players::CallFor::Home(id));
         }
         if unload {
-            self.unload(id);
+            self.call(players::CallFor::Unload(id));
         }
     }
 

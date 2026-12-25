@@ -162,6 +162,13 @@ impl App {
 
     /// The supervisor says something, after what is being said already.
     pub(super) fn comment(&mut self, id: &str, text: String) {
+        if self.borrowed_seat {
+            self.seat_comments.push((id.to_string(), text));
+            return;
+        }
+        for s in &mut self.seats {
+            s.comments.push((id.to_string(), text.clone()));
+        }
         let clip = self.clip_of(id);
         let same = |c: &Comment| c.text == text;
         let now = self.supervisor.now.as_ref().is_some_and(|n| same(&n.0));

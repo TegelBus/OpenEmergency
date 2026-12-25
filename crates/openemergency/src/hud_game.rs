@@ -670,12 +670,7 @@ impl App {
             } else if let Some(n) = c.strip_prefix("seat").and_then(|r| r.parse::<usize>().ok()) {
                 // a passenger: let that one get out
                 if let Some((pid, _)) = seats.get(n) {
-                    if let Some(p) = self.persons.iter_mut().find(|p| p.id == *pid) {
-                        p.actions.push(
-                            crate::actions::Push::NewList,
-                            crate::actions::Action::LeaveCar,
-                        );
-                    }
+                    self.call(super::players::CallFor::StepOut(*pid));
                 }
             }
         }

@@ -1,6 +1,6 @@
 # Multiplayer: the plan
 
-Built so far: the first half of step 1 (see there); there is no network yet.
+Built so far: step 1 is complete (see below); step 2 (live watching over `iroh`) comes next.
 Goal: 2 to 4 friends, each at home, play the
 endless game (or challenge) of the base game or any mod together, over the
 internet. No missions together at first, and no playing against each other.
@@ -23,10 +23,17 @@ one small difference would let the games drift apart.
   routers and falls back to a relay server when that fails. Nobody has to
   open ports.
 - The host gets a **join code** to send to friends. Guests paste it.
-- To find out in step 1: what the public relays allow and whether a project
-  like this may rely on them, how large the program gets, and whether the
-  code can be short enough to type. Fallback: `quinn` with a relay we would
-  have to run ourselves (costs money, somebody must look after it).
+- Tried in step 1 (`iroh` 1.7.0 on Rust 1.101):
+  - `Endpoint::bind(presets::N0)` comes online in ~0.5 s and connects two
+    processes — both directly and strictly through `*.relay.n0.iroh.link` over
+    the internet — in ~0.2 s, for reliable streams as well as QUIC datagrams.
+  - A standalone `iroh` binary is ~12 MB stripped (~16 MB unstripped).
+  - `n0.computer`'s public relays are free for development, prototyping and
+    hobby projects (no uptime guarantee, and they track the latest stable
+    `iroh` release; self-hosting `iroh-relay` remains possible later).
+  - The join code only needs the 32-byte `EndpointId` (64 hex or 52 base32
+    characters), because `presets::N0` publishes relay and direct addresses
+    through DNS discovery.
 - Players connected directly can see each other's IP address. Say so in the
   menu, before the code is shown.
 - One background thread does the network; it talks to the game over
@@ -104,14 +111,14 @@ stay the same: run the full mission and alarm checks after each step.
 
 1. **Orders and players** (points 1 to 3), no network yet. Test: `play.rs`
    gives orders as player 1 and player 2 in one game.
-   *Done:* `players.rs`. Every order is an `Order` and goes through
-   `carry_out`; `as_player` lends the game to another player; owners are in
-   `MissionState::owners`, and scripts can ask for them. `play.rs` knows
-   `as 1 <step>` and `owner <unit>`.
-   *Not yet:* alarming and buying as a message (`order_unit` works for any
-   player), help windows and comments per player, the trial of `iroh`.
-   Next to it a small trial of `iroh`: two programs that exchange a line
-   from two different homes.
+   *Done:* `players.rs`. Every unit order is an `Order` (`carry_out`) and
+   every base or vehicle-panel action is a `Call` (`answer_call`: buying,
+   selling, sending units with their crew, sending home, getting out, blue
+   lights and stopping). `as_player` gives each player their own selection,
+   unit groups, crew choices, camera, notes, help windows and supervisor
+   comments; ordered vehicles and their crews (including rescue dogs) belong
+   to the player who called them (`MissionState::owners`). `iroh` 1.7 was
+   tested end-to-end over both direct UDP and the public internet relay.
 2. **Watching along.** Join code, `Hello`, snapshot, `Moves`, `Changes`. A guest
    sees the host's city live. Test: two games on one PC, compare the
    positions of all units after five minutes, also with delay and lost

@@ -556,7 +556,7 @@ impl App {
             }
             "out" => {
                 let Some(v) = me else { return "nobody".into() };
-                self.unload(v);
+                self.call(players::CallFor::Unload(v));
                 self.play_step(3.0);
                 self.play_one("crew", "")
             }
@@ -729,8 +729,17 @@ impl App {
             // send what was chosen with `menu` to the rallying point
             "rally" => match (self.placing.take(), self.rally()) {
                 (Some(i), Some(to)) => {
-                    self.order_unit(i, to);
-                    format!("{to}")
+                    let key = self.catalog[i].key.clone();
+                    let ok = self.call(players::CallFor::Send {
+                        unit: key,
+                        crew: None,
+                        to,
+                    });
+                    if ok {
+                        format!("{to}")
+                    } else {
+                        "no".into()
+                    }
                 }
                 _ => "no".into(),
             },
@@ -738,10 +747,29 @@ impl App {
             "send" => match (self.play_find(rest), self.placing) {
                 (Some((_, to)), Some(i)) if self.may_send(to) => {
                     self.placing = None;
-                    self.order_unit(i, to);
-                    String::new()
+                    let key = self.catalog[i].key.clone();
+                    let ok = self.call(players::CallFor::Send {
+                        unit: key,
+                        crew: None,
+                        to,
+                    });
+                    if ok {
+                        String::new()
+                    } else {
+                        "no".into()
+                    }
                 }
                 _ => "no".into(),
+            },
+            "buy" => self
+                .call(players::CallFor::Buy(rest.to_string()))
+                .to_string(),
+            "sell" => self
+                .call(players::CallFor::Sell(rest.to_string()))
+                .to_string(),
+            "dismiss" => match me {
+                Some(id) => self.call(players::CallFor::Home(id)).to_string(),
+                None => "nobody".into(),
             },
             "answer" => {
                 self.answer(rest == "yes");
@@ -976,8 +1004,7 @@ impl App {
                 unit.is_some_and(|u| self.take_along(&u, who)).to_string()
             }
             "menu" => {
-                let named = |u: &UnitEntry| u.name.eq_ignore_ascii_case(rest);
-                self.placing = self.catalog.iter().position(named);
+                self.placing = self.find_unit(rest);
                 if rest.starts_with("btn") {
                     self.hud.menu = Some(rest.to_string());
                 }

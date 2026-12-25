@@ -192,18 +192,23 @@ impl App {
             });
         self.send_count = count;
         if send {
-            if let (Some(i), Some(to)) = (self.placing.take(), self.rally()) {
+            if let (Some(_), Some(to)) = (self.placing.take(), self.rally()) {
+                let crew = Some(self.crew_of(&unit));
                 for _ in 0..count {
-                    self.order_unit(i, to);
+                    self.call(players::CallFor::Send {
+                        unit: unit.key.clone(),
+                        crew: crew.clone(),
+                        to,
+                    });
                 }
                 self.send_count = 1;
             }
         }
         if buy {
-            self.buy(&unit);
+            self.call(players::CallFor::Buy(unit.key.clone()));
         }
         if sell {
-            self.sell(&unit);
+            self.call(players::CallFor::Sell(unit.key.clone()));
         }
         if let Some(n) = out {
             let mut crew = crew;
