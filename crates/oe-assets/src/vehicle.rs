@@ -80,6 +80,8 @@ pub struct VehicleAsset {
     pub flags: i32,
     /// Patients or prisoners that fit in, when the prototype says so.
     pub transports: i32,
+    /// Seats, when the prototype says so.
+    pub seats: i32,
     pub mover: Mover,
 }
 
@@ -290,6 +292,7 @@ pub fn load_vehicle(
         task_type: proto.int("TaskType").unwrap_or(0),
         flags: proto.int("Flags").unwrap_or(0),
         transports: proto.int("NumTransports").unwrap_or(0),
+        seats: proto.int("NumPassengers").unwrap_or(0),
         mover: Mover::of(proto.int("TerrainClass").unwrap_or(0)),
         name,
         parts: b.parts,
@@ -310,6 +313,8 @@ pub struct UnitEntry {
     /// Display name, e.g. "ITW".
     pub name: String,
     pub prototype: String,
+    /// Crew with the most training looks (and can do) like this.
+    pub trained: String,
     pub price: Option<i32>,
     pub speed: Option<f32>,
     pub icon: Option<Arc<Texture>>,
@@ -418,6 +423,7 @@ fn scan_units(vfs: &Vfs, prefix: &str, icons: &[&str], mission: Option<i32>) -> 
                 name
             },
             prototype: params.prototype,
+            trained: params.trained,
             price: params.price,
             speed: params.speed,
             icon,

@@ -163,6 +163,8 @@ impl App {
             p.pace = pace;
             p.pause = 0.0;
             p.danger = danger;
+            // without a weapon: BEHAVIOUR_GANGSTER_CIVILUNARMED
+            p.script.behaviour = danger.map_or(5, |d| d.behaviour());
             if armed {
                 p.equipment = pistol.unwrap_or(0);
             }
@@ -548,6 +550,15 @@ impl App {
                 i.line = self.nearest_line("escapepath", at);
                 Some(at)
             }
+            Kind::Homicide => {
+                let victim = self.somebody()?;
+                self.strike_down(victim);
+                let v = self.person_mut(victim)?;
+                v.health.life = 0.0;
+                v.victim = true;
+                i.repairs.push(victim);
+                place(self, victim)
+            }
             Kind::GasExplosion => {
                 let marks = self.marked("gasexplosion");
                 let at = match self.any_of(&marks) {
@@ -815,7 +826,11 @@ impl App {
         let Some(p) = self.persons.iter().find(|p| p.id == id) else {
             return false;
         };
-        let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none() && p.held <= 0.0;
+        let free = p.on_foot()
+            && !p.is_down()
+            && p.arrested_by.is_none()
+            && p.held <= 0.0
+            && p.actions.is_idle();
         if !free {
             return false;
         }
@@ -881,6 +896,7 @@ impl App {
                     }
                 }
             }
+            Kind::Homicide => self.murderers(i),
             Kind::CarTheft => self.car_thief(e, i),
             Kind::Rowdy | Kind::RabidDog | Kind::Amok => {
                 for id in i.culprits.clone() {
@@ -937,7 +953,11 @@ impl App {
             return;
         };
         let still = p.danger.is_some_and(|d| d.reach <= 0.0);
-        let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none() && p.held <= 0.0;
+        let free = p.on_foot()
+            && !p.is_down()
+            && p.arrested_by.is_none()
+            && p.held <= 0.0
+            && p.actions.is_idle();
         if still || !free || p.is_moving() || p.reload > 0.4 {
             return;
         }
@@ -1069,7 +1089,11 @@ impl App {
             return;
         };
         let (at, moving) = (p.position, p.is_moving());
-        let free = p.on_foot() && !p.is_down() && p.arrested_by.is_none() && p.held <= 0.0;
+        let free = p.on_foot()
+            && !p.is_down()
+            && p.arrested_by.is_none()
+            && p.held <= 0.0
+            && p.actions.is_idle();
         if !free {
             return;
         }
@@ -1257,6 +1281,38 @@ impl App {
             self.throw_molotov(to.unwrap_or(at));
             if self.fires.is_burning(o as i64) {
                 i.fires.push(o);
+            }
+        }
+    }
+
+    /// Once the body has been looked at it is known who did it.
+    fn murderers(&mut self, i: &mut Incident) {
+        if i.step == 0 {
+            // the body went away with somebody: then nobody finds out
+            i.repairs.retain(|v| {
+                self.persons
+                    .iter()
+                    .any(|p| p.id == *v && p.in_vehicle.is_none())
+            });
+            if !i.repairs.is_empty() {
+                return;
+            }
+            i.step = 1;
+            i.wait = 3.0;
+            let most = 1 + (self.random() * 2.0) as usize;
+            for _ in 0..most {
+                let near = (0..6).find_map(|_| self.walkable_near(i.place(), 2500.0));
+                let Some(id) = near.and_then(|at| self.new_gangster(at)) else {
+                    continue;
+                };
+                self.culprit(id, Some(Danger::new(Weapon::Fists, false, 0.0)), 0.8);
+                i.culprits.push(id);
+            }
+            return;
+        }
+        for id in i.culprits.clone() {
+            if i.wait <= 0.0 && self.flee(id, i.line) {
+                self.escape(i, id);
             }
         }
     }

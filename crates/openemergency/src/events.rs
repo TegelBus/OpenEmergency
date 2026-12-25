@@ -43,6 +43,8 @@ pub enum Kind {
     /// Somebody who shoots at everybody.
     Amok,
     Murderer,
+    /// Somebody was murdered: who did it shows from the body.
+    Homicide,
     GasExplosion,
     Earthquake,
     TrafficLights,
@@ -92,7 +94,7 @@ const KNOWN: [Known; 43] = [
     ("EFPRunningAmok", "ScoreRunningAmok", Kind::Amok, "ID_FREEPLAY_EVENT_RUNNINGAMOK", "17"),
     ("EFPSniper", "ScoreSniper", Kind::Amok, "ID_FREEPLAY_EVENT_SNIPER", "17"),
     ("EFPBecomingMurderer", "ScoreBecomingMurderer", Kind::Murderer, "ID_FREEPLAY_EVENT_MURDER", "16"),
-    ("EFPHomicide", "ScoreHomicide", Kind::Murderer, "ID_FREEPLAY_EVENT_MURDER", "16"),
+    ("EFPHomicide", "ScoreHomicide", Kind::Homicide, "ID_FREEPLAYDELUXE_EVENT_MURDER_VICTIM", "16"),
     ("EFPGasExplosion", "ScoreGasExplosion", Kind::GasExplosion, "ID_FREEPLAY_EVENT_EXPLOSION", "01"),
     ("EFPEarthquake", "ScoreEarthquake", Kind::Earthquake, "ID_FREEPLAY_EVENT_EARTHQUAKE", "02"),
     ("EFPHail", "ScoreHail", Kind::Earthquake, "ID_FREEPLAY_EVENT_HAIL", "02"),

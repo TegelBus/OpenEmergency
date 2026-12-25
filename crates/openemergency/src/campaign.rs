@@ -801,6 +801,7 @@ impl App {
             | Action::Pull(t)
             | Action::Repair(t)
             | Action::Shoot(t)
+            | Action::CheckVictim(t)
             | Action::HeliFollow(t)
             | Action::LiftWithRope(t)
             | Action::LoadUp(t)
@@ -813,7 +814,9 @@ impl App {
                 me.and_then(|p| p.in_vehicle).map_or(-1, |v| v as i64),
             )],
             Action::GetEquipment(v, e) => vec![thing(*v), Value::Int(*e)],
-            Action::Use(t) | Action::Cool(t) | Action::TurnBase(t) => vec![Value::Int(*t)],
+            Action::Evacuate(t) | Action::Use(t) | Action::Cool(t) | Action::TurnBase(t) => {
+                vec![Value::Int(*t)]
+            }
             Action::Extinguish(t, e) | Action::CannonExtinguish(t, e) => {
                 vec![Value::Int(*t), Value::Float(*e as f64)]
             }

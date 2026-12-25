@@ -654,16 +654,10 @@ impl ScriptWorld<'_> {
         *self.next_id += 1;
         let mut v = Vehicle::new(id, name, asset, 100.0, glam::Vec2::ZERO, 0.0);
         v.name = name.to_string();
-        v.capacity = 6;
-        v.transports = self.patient_places(v.asset.task_type as i64);
+        v.fit_out(self.consts);
         v.update_transform(&self.world.map);
         self.vehicles.push(v);
         Value::handle("Vehicle", id as i64)
-    }
-
-    /// Patients a vehicle without unit data can take: one in an ambulance.
-    pub fn patient_places(&mut self, task_type: i64) -> usize {
-        self.consts.patient_places(task_type)
     }
 
     /// A vehicle that stands in the map as scenery: still a vehicle.
@@ -1053,7 +1047,7 @@ impl ScriptWorld<'_> {
     fn exists_injured(&self) -> bool {
         self.persons
             .iter()
-            .any(|p| p.health.injured && !p.health.dead() && p.on_foot())
+            .any(|p| (p.health.injured && !p.health.dead() || p.victim) && p.on_foot())
     }
 
     fn carried(&self, carrier: u32) -> Option<&Person> {
@@ -1503,9 +1497,10 @@ impl Host for ScriptWorld<'_> {
                     .iter()
                     .any(|v| v.boat_transporter() && v.boat_gone),
             ),
-            ("Game", "IsHomicideEventRunning") | ("Game", "ExistsPickableAnimal") => {
-                Value::Bool(false)
+            ("Game", "IsHomicideEventRunning") => {
+                Value::Bool(self.persons.iter().any(|p| p.victim))
             }
+            ("Game", "ExistsPickableAnimal") => Value::Bool(false),
             ("Game", "ExistsInstalledJumppad") => {
                 let mut all = self.things.list.iter();
                 Value::Bool(all.any(|t| t.is_jumppad() && !t.gone && t.on.is_none()))
@@ -2460,6 +2455,58 @@ impl Host for ScriptWorld<'_> {
                 let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
                 return Ok(self.push(id, args, Action::Arrest(t)));
             }
+            "PushActionPutInBase" => return Ok(self.push(id, args, Action::PutInBase)),
+            "PushActionCheckVictim" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::CheckVictim(t)));
+            }
+            "PushActionEvacuate" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id());
+                let t = if self.position_of(t).is_some() { t } else { -1 };
+                return Ok(self.push(id, args, Action::Evacuate(t)));
+            }
+            "PushActionJump" | "PushActionThrowStone" | "PushActionThrowMolotov" => {
+                let Some(at) = args.get(1).and_then(vec2) else {
+                    return Ok(Value::Void);
+                };
+                let a = match name {
+                    "PushActionJump" => Action::JumpIn(at),
+                    "PushActionThrowStone" => Action::ThrowStone(at),
+                    _ => Action::ThrowMolotov(at),
+                };
+                return Ok(self.push(id, args, a));
+            }
+            "PushActionRedirectCar" => return Ok(self.push(id, args, Action::RedirectCar)),
+            // whoever lies on the stretcher
+            "PushActionUnfastenPerson" => return Ok(self.push(id, args, Action::UnloadPerson)),
+            "PushActionUnloadTransEvac" => {
+                let Ent::Vehicle(i) = ent else {
+                    return Ok(Value::Void);
+                };
+                let vid = self.vehicles[i].id;
+                for p in self.persons.iter_mut().filter(|p| p.rides_in(vid)) {
+                    p.actions.push(Push::Append, Action::LeaveCar);
+                }
+                return Ok(Value::Void);
+            }
+            // straight up (or down) at so many centimetres a second
+            "PushActionAppear" | "PushActionLiftDown" => {
+                let Some(mut to) = self.position_of(id) else {
+                    return Ok(Value::Void);
+                };
+                let n = |i: usize| args.get(i).map_or(0.0, |v| v.as_float()) as f32;
+                let speed = if name == "PushActionAppear" {
+                    let water = self.world.map.water_at(to.x, to.y);
+                    to.z = water.unwrap_or_else(|| self.world.map.height_at(to.x, to.y));
+                    n(1)
+                } else {
+                    to.z = n(1);
+                    n(2)
+                };
+                let speed = speed / 100.0;
+                let like = None;
+                return Ok(self.push(id, args, Action::Glide { to, like, speed }));
+            }
             "PushActionRelease" => return Ok(self.push(id, args, Action::Release)),
             "PushActionUseEquipment" => {
                 // on a spot instead of on something: a road block
@@ -2985,6 +3032,7 @@ impl ScriptWorld<'_> {
             "GetArrested" => Value::handle("Person", self.arrested(self.persons[i].id)),
             "GetArrestedID" => Value::Int(self.arrested(self.persons[i].id)),
             "IsLinkedWithPerson" => Value::Bool(self.arrested(self.persons[i].id) >= 0),
+            "IsVictim" => Value::Bool(self.persons[i].victim),
             "IsArrested" => Value::Bool(self.persons[i].arrested_by.is_some()),
             "GetGender" => Value::Int(self.persons[i].asset.gender as i64),
             "GetPersonType" => Value::Int(self.person_type(i)),

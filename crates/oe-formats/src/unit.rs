@@ -14,6 +14,8 @@ use crate::modinfo::decode_text;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UnitParams {
     pub prototype: String,
+    /// The prototype of the highest `level`: with the most training.
+    pub trained: String,
     pub price: Option<i32>,
     /// Top speed as written in the file (km/h-like units).
     pub speed: Option<f32>,
@@ -79,8 +81,20 @@ fn section(text: &str, name: &str) -> Option<UnitParams> {
             personnel.push((id, count));
         }
     }
+    let prototype = attr_in(block, "prototype", "name")?;
+    let tags = crate::emitter::xml_tags(block);
+    let trained = tags
+        .iter()
+        .filter(|t| t.name.eq_ignore_ascii_case("prototype"))
+        .filter_map(|t| {
+            let level: i32 = t.attrs.get("level")?.trim().parse().ok()?;
+            Some((level, t.attrs.get("name")?.clone()))
+        })
+        .max_by_key(|t| t.0)
+        .map_or_else(|| prototype.clone(), |t| t.1);
     Some(UnitParams {
-        prototype: attr_in(block, "prototype", "name")?,
+        prototype,
+        trained,
         price: attr_in(block, "price", "value").and_then(|v| v.trim().parse().ok()),
         speed: attr_in(block, "speed", "value").and_then(|v| v.trim().parse().ok()),
         count: attr_in(block, "count", "value").and_then(|v| v.trim().parse().ok()),
@@ -138,6 +152,20 @@ mod tests {
         assert_eq!(f.prototype, "mod:Prototypes/Vehicles/Ambulance/itw2.e4p");
         assert_eq!(f.speed, Some(120.0));
         assert_eq!(f.count, Some(6));
+    }
+
+    #[test]
+    fn knows_the_best_trained() {
+        let xml = r#"<unit id="PROFILER"><freeplay><missions value="1"><prototypes>
+            <prototype name="a.e4p" level="0" />
+            <prototype name="c.e4p" level="2" />
+            <prototype name="b.e4p" level="1" />
+        </prototypes></missions></freeplay></unit>"#;
+        let f = UnitDef::parse(xml.as_bytes()).unwrap().freeplay.unwrap();
+        assert_eq!(
+            (f.prototype.as_str(), f.trained.as_str()),
+            ("a.e4p", "c.e4p")
+        );
     }
 
     #[test]

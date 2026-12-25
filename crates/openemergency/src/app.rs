@@ -31,6 +31,8 @@ mod campaign;
 pub mod crane;
 #[path = "crew_panel.rs"]
 mod crew_panel;
+#[path = "deeds.rs"]
+mod deeds;
 #[path = "dozer.rs"]
 mod dozer;
 #[path = "fleet.rs"]
@@ -1135,6 +1137,11 @@ impl App {
             println!("units to order: {}", list.join(", "));
         }
         self.personnel = personnel_catalog(&vfs);
+        if self.mode().deluxe {
+            for u in &mut self.personnel {
+                u.prototype = u.trained.clone();
+            }
+        }
         for u in &self.personnel {
             if let Some(icon) = &u.icon {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -1557,11 +1564,10 @@ impl App {
                     v.commands = c.clone();
                 }
                 v.selectable = !v.commands.is_empty();
-                v.capacity = 6;
-                v.transports = self
-                    .consts
-                    .as_mut()
-                    .map_or(0, |c| c.patient_places(v.asset.task_type as i64));
+                if let Some(c) = self.consts.as_mut() {
+                    v.fit_out(c);
+                }
+                v.garage = v.selectable.then_some((pos, 0.0));
                 if obj.route.is_some() && !v.flies {
                     street::put_on_route(&mut v, obj.route.as_deref(), &world);
                 }
@@ -2269,6 +2275,18 @@ impl App {
                     }
                 }
                 Action::UsePath(p) => self.follow_path(id, *p, None),
+                Action::Evacuate(h) => {
+                    let me = self.vehicles[vi].position;
+                    self.evacuate(me, *h);
+                }
+                Action::RedirectCar => {
+                    // another way to where it was going
+                    self.state.followers.remove(&id);
+                    if let Some(to) = v.path.last().copied() {
+                        v.drive_to(world.nav_for(v.asset.mover), to);
+                    }
+                }
+                Action::UnloadPerson => self.put_down(vi, None),
                 Action::Disappear(_) => self.vehicles[vi].hidden = true,
                 Action::LightOn(on) => self.vehicles[vi].light_on = *on,
                 Action::ExecuteCommand(cmd, target, child) => {
@@ -2281,6 +2299,7 @@ impl App {
         }
         // persons
         let mut exits: HashMap<u32, usize> = HashMap::new();
+        let mut put_in = Vec::new();
         for pi in 0..self.persons.len() {
             if std::mem::take(&mut self.persons[pi].actions.interrupted) {
                 self.persons[pi].busy_anim = None;
@@ -2357,6 +2376,9 @@ impl App {
                 Some(Action::HaltVehicles(radius)) => self.halt_vehicles(pi, radius),
                 Some(Action::Redirect) => self.redirect(pi),
                 Some(Action::Shoot(t)) => self.shoot(pi, t),
+                Some(Action::CheckVictim(t)) => self.examine(pi, t),
+                Some(Action::ThrowStone(at)) => self.hurl(pi, at, foes::Weapon::Stones),
+                Some(Action::ThrowMolotov(at)) => self.hurl(pi, at, foes::Weapon::Molotov),
                 Some(Action::SwitchAnim(a)) => {
                     // it stays in that pose until the next thing it does
                     a != "none" && a != "idle" && self.persons[pi].actions.elapsed < 1.0
@@ -2376,6 +2398,7 @@ impl App {
                 ) => !self.persons[pi].is_moving(),
                 Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
                 Some(Action::Dive(_)) => self.persons[pi].dive.is_none(),
+                Some(Action::JumpIn(_)) => self.persons[pi].jump.is_none(),
                 Some(Action::UsePath(_)) => {
                     !self.state.followers.contains_key(&self.persons[pi].id)
                 }
@@ -2571,6 +2594,12 @@ impl App {
                 Action::StopUseCannon => self.fires.stop_spray(pid),
                 Action::ShowHide(hide) => self.persons[pi].hidden = *hide,
                 Action::Release => self.release(pid),
+                Action::PutInBase => put_in.push(pid),
+                Action::JumpIn(to) => self.jump_in(pi, *to),
+                Action::Evacuate(h) => {
+                    let me = self.persons[pi].position;
+                    self.evacuate(me, *h);
+                }
                 Action::PutInCar(vid) => self.load_patient(pid, *vid),
                 Action::UnloadPerson => {
                     let (spot, heading) = (self.persons[pi].position, self.persons[pi].heading);
@@ -2622,6 +2651,9 @@ impl App {
                 _ => {}
             }
             self.persons[pi].actions.current = Some(next);
+        }
+        for by in put_in {
+            self.put_in_base(by);
         }
         self.carry_along(&world);
         // persons inside vehicles ride along
@@ -2977,6 +3009,7 @@ impl App {
             }
         }
         self.deliver(&gone);
+        self.back_in_the_garage(dt);
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
         self.vehicles.retain(|v| !gone.contains(&v.id));
@@ -3272,6 +3305,11 @@ impl App {
                 arrested += 1;
             }
         }
+        self.handed_in(saved, arrested);
+    }
+
+    /// So many patients are in hospital, so many suspects behind bars.
+    fn handed_in(&mut self, saved: usize, arrested: usize) {
         if saved > 0 {
             self.rescued += saved;
             if !self.in_mission() {

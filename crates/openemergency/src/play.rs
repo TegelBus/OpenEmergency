@@ -462,6 +462,18 @@ impl App {
                 let at = target.map_or(Vec3::ZERO, |t| t.1);
                 self.run_command(name, target.map(|t| t.0), at).to_string()
             }
+            // the same, by the first one that knows this command
+            "any" => {
+                let name = rest.split(' ').next().unwrap_or_default();
+                let all = self.vehicles.iter().map(|v| v.id);
+                let all: Vec<u32> = all.chain(self.persons.iter().map(|p| p.id)).collect();
+                let knows = |id: &&u32| self.unit_commands(**id).iter().any(|c| c == name);
+                let Some(id) = all.iter().find(knows).copied() else {
+                    return "nobody knows that".into();
+                };
+                let who = self.play_one("sel", &id.to_string());
+                format!("{} {who}", self.play_one("cmd", rest))
+            }
             "click" => match self.play_find(rest) {
                 Some((id, at)) => self.default_command(id, at).to_string(),
                 None => "not found".into(),

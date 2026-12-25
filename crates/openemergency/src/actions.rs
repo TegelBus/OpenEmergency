@@ -122,6 +122,18 @@ pub enum Action {
     /// Bulldozer: bucket up (true) or down, and push something flat.
     MoveBucket(bool),
     Flatten(u32),
+    /// Hand in whoever came along, at the police station or hospital.
+    PutInBase,
+    /// Look at a murder victim.
+    CheckVictim(u32),
+    /// Get everybody out of this house, or away from here (-1).
+    Evacuate(i64),
+    /// Off something, into the water.
+    JumpIn(Vec2),
+    ThrowStone(Vec2),
+    ThrowMolotov(Vec2),
+    /// Another way to the same place.
+    RedirectCar,
     /// Only tells the mission script that it is this far.
     Tag(String),
     /// A thing moves in a straight line to a place, turning like another
@@ -298,6 +310,13 @@ impl Action {
             Action::CraneDrop(_) => "EActionDropWithCrane",
             Action::MoveBucket(_) => "EActionMoveBucket",
             Action::Flatten(_) => "EActionPlanate",
+            Action::PutInBase => "EActionPutInBase",
+            Action::CheckVictim(_) => "EActionCheckVictim",
+            Action::Evacuate(_) => "EActionEvacuate",
+            Action::JumpIn(_) => "EActionJump",
+            Action::ThrowStone(_) => "EActionThrowStone",
+            Action::ThrowMolotov(_) => "EActionThrowMolotov",
+            Action::RedirectCar => "EActionRedirectCar",
             Action::Tag(_) => "EActionTag",
             Action::Glide { .. } => "EActionMoveToPoint",
             Action::Disappear(_) => "EActionDisappear",

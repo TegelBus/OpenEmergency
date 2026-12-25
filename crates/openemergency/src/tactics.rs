@@ -285,7 +285,7 @@ impl App {
         t.held = if done { 60.0 } else { 1.0 };
         t.pause = t.held;
         if done {
-            t.script.behaviour = 0;
+            t.script.behaviour = if t.role == 3 { 5 } else { 0 };
         }
         let p = &mut self.persons[pi];
         p.heading = (at - me).y.atan2((at - me).x);

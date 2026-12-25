@@ -94,6 +94,9 @@ pub struct Vehicle {
     pub wreck: bool,
     /// Belongs to the base of the player: the key of its unit.
     pub from_base: Option<String>,
+    /// Belongs to the map: where it stands when it is not needed, and the
+    /// seconds it has been back there without a crew.
+    pub garage: Option<(Vec2, f32)>,
     /// A thief drives it.
     pub stolen: bool,
     /// Seconds spent waiting (traffic) or cleared (wreck).
@@ -251,6 +254,7 @@ impl Vehicle {
             script_speed: None,
             wreck: false,
             from_base: None,
+            garage: None,
             stolen: false,
             waiting: 0.0,
             held: 0.0,
@@ -336,6 +340,15 @@ impl Vehicle {
             }
             _ => false,
         }
+    }
+
+    /// Room for crew and patients as the prototype has it; enough of it when
+    /// that says nothing.
+    pub fn fit_out(&mut self, consts: &mut crate::script_host::Constants) {
+        let of = |n: i32, other: usize| if n > 0 { n as usize } else { other };
+        self.capacity = of(self.asset.seats, 6);
+        let beds = consts.patient_places(self.asset.task_type as i64);
+        self.transports = of(self.asset.transports, beds);
     }
 
     pub fn stop(&mut self) {

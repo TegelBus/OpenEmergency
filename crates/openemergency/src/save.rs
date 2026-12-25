@@ -108,6 +108,8 @@ struct SavedVehicle {
     boat_gone: bool,
     #[serde(default)]
     from_base: Option<String>,
+    #[serde(default)]
+    garage: Option<[f32; 2]>,
     installed: bool,
     /// Map object of the house the ladder stands at.
     #[serde(default)]
@@ -156,6 +158,8 @@ struct SavedPerson {
     arrested_by: Option<u32>,
     hose: Option<u32>,
     trapped_in: Option<u32>,
+    #[serde(default)]
+    victim: bool,
     #[serde(default)]
     drowning: bool,
     #[serde(default)]
@@ -270,6 +274,7 @@ impl App {
             bucket_down: v.bucket.as_ref().is_some_and(|b| b.down),
             boat_gone: v.boat_gone,
             from_base: v.from_base.clone(),
+            garage: v.garage.map(|g| g.0.to_array()),
             installed: v.installed,
             install_target: v.install_target.and_then(object_of),
             cannon: v.cannon,
@@ -320,6 +325,7 @@ impl App {
             arrested_by: p.arrested_by,
             hose: p.hose,
             trapped_in: p.trapped_in,
+            victim: p.victim,
             drowning: p.drowning,
             in_water: p.in_water,
             swim_from: p.swim_from,
@@ -510,6 +516,7 @@ impl App {
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
             v.from_base = s.from_base;
+            v.garage = s.garage.map(|g| (V2::from_array(g), 0.0));
             v.hangs = s.hangs;
             v.rope = s.rope;
             if let (Some(c), Some([yaw, pitch, out, drop])) = (&mut v.crane, s.crane) {
@@ -582,6 +589,7 @@ impl App {
             p.arrested_by = s.arrested_by;
             p.hose = s.hose;
             p.trapped_in = s.trapped_in;
+            p.victim = s.victim;
             p.drowning = s.drowning;
             p.in_water = s.in_water;
             p.swim_from = s.swim_from;

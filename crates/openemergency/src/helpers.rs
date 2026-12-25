@@ -348,6 +348,12 @@ impl App {
             }
             p.jump = None;
             p.busy_anim = None;
+            if world.map.water_at(p.position.x, p.position.y).is_some() {
+                p.drowning = true;
+                p.health.injure(700.0);
+                p.place(&world.map);
+                continue;
+            }
             p.ambient = true;
             let away = V2::from_angle(p.heading) * 330.0;
             let to = world.nav_person.near_road(p.position + away);

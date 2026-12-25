@@ -55,7 +55,7 @@ impl Weapon {
         }
     }
 
-    fn animation(self) -> &'static str {
+    pub(super) fn animation(self) -> &'static str {
         match self {
             Weapon::Gun => "pistolshoot",
             Weapon::Fists => "fistfight01",
@@ -64,7 +64,7 @@ impl Weapon {
         }
     }
 
-    fn sound(self, n: usize) -> &'static str {
+    pub(super) fn sound(self, n: usize) -> &'static str {
         match self {
             Weapon::Gun => "mod:Audio/FX/equipment/Shot01.wav",
             Weapon::Fists => [
@@ -88,6 +88,20 @@ impl Danger {
             everybody,
             reach,
             power: weapon.power(),
+        }
+    }
+
+    /// What `GetBehaviour` says about a gangster like this.
+    pub fn behaviour(&self) -> i64 {
+        match (self.weapon, self.everybody) {
+            (Weapon::Gun, true) => 0,
+            (Weapon::Gun, false) if self.reach > 0.0 => 1,
+            (Weapon::Gun, false) => 2,
+            (Weapon::Stones, _) => 6,
+            (Weapon::Fists, _) if self.reach > 0.0 => 7,
+            (Weapon::Fists, _) => 5,
+            (Weapon::Molotov, _) => 9,
+            (Weapon::Teeth, _) => 10,
         }
     }
 

@@ -89,6 +89,8 @@ pub struct Person {
     pub arrested_by: Option<u32>,
     /// The hydrant or vehicle this person's fire hose is connected to.
     pub hose: Option<u32>,
+    /// Murdered, and nobody has looked at the body yet.
+    pub victim: bool,
     /// Trapped in this crashed vehicle.
     pub trapped_in: Option<u32>,
     /// In the water and unable to get out.
@@ -273,6 +275,7 @@ impl Person {
             aiming: false,
             role,
             arrested_by: None,
+            victim: false,
             hose: None,
             trapped_in: None,
             drowning: false,
