@@ -28,10 +28,6 @@ pub const CANNON_RANGE: f32 = 1500.0;
 /// The cannon on a ladder reaches further, from up there.
 pub const LADDER_CANNON_RANGE: f32 = 2600.0;
 
-/// `SetMedicalLifeGain(2.5)` and the like: engine steps in a second. An
-/// estimate: it gives treatment times of about ten seconds.
-const STEPS_PER_SECOND: f32 = 20.0;
-
 /// Id used for "the ground where the player clicked".
 pub const FLOOR_ID: i64 = 0;
 
@@ -158,6 +154,13 @@ impl CommandDef {
             .setting(setting)
             .and_then(|a| a.first())
             .is_some_and(|v| v.as_int() & bit != 0)
+    }
+
+    /// One of the commands to take equipment from a vehicle.
+    pub fn takes_gear(&self, consts: &mut Constants) -> bool {
+        let group = self.instance.setting("SetGroupID");
+        let group = group.and_then(|a| a.first()).map(|v| v.as_int());
+        group.is_some() && group == consts.get("CGROUP_GETEQUIPMENT")
     }
 
     /// Only for what burns: `Extinguish`.
@@ -456,14 +459,24 @@ pub struct Requests {
     /// Calm or exciting, 0 to 1.
     pub music_level: Option<f32>,
     pub messages: Vec<String>,
+    /// Close the vehicle menu.
+    pub close_menu: bool,
+    /// A film over the whole screen.
+    pub film: Option<String>,
+    /// A film on a texture of the map: texture, film, over and over.
+    /// The number of the mission to go on with.
+    pub mission: Option<i64>,
+    pub texture_film: Option<(String, String, bool)>,
+    /// What the supervisor says, by id.
+    pub comments: Vec<String>,
     /// `Game::AddToGroup(object, group)`
     pub groups: Vec<(i64, usize)>,
     /// `Game::ShowHelpTextWindow`
     pub help: Vec<String>,
     /// (command, caller, target, child)
     pub execute: Vec<(String, i64, i64, i64)>,
-    pub select: Vec<i64>,
-    pub deselect: Vec<i64>,
+    /// Who gets selected, or no longer, in this order.
+    pub select: Vec<(i64, bool)>,
     pub sounds: Vec<crate::audio::SoundRequest>,
     /// `Game::ShowEvent`: id, text, place.
     pub events: Vec<(i64, String, glam::Vec2)>,
@@ -558,7 +571,46 @@ fn vec2(v: &Value) -> Option<Vec2> {
     }
 }
 
-fn vec3_value(v: Vec3) -> Value {
+/// The functions of C's `math.h` and the like, which scripts can use too.
+fn arithmetic(name: &str, args: &[Value]) -> Option<Value> {
+    let n = |i: usize| match args.get(i) {
+        Some(Value::Str(s)) => leading_number(s),
+        v => v.map_or(0.0, |v| v.as_float()),
+    };
+    let (a, b) = (n(0), n(1));
+    Some(Value::Float(match name {
+        "abs" | "atoi" => return Some(Value::Int(if name == "abs" { a.abs() } else { a } as i64)),
+        "atof" => a,
+        "fabs" => a.abs(),
+        "sqrt" => a.max(0.0).sqrt(),
+        "pow" => a.powf(b),
+        "exp" => a.exp(),
+        "log" => a.ln(),
+        "log10" => a.log10(),
+        "sin" => a.sin(),
+        "cos" => a.cos(),
+        "tan" => a.tan(),
+        "asin" => a.asin(),
+        "acos" => a.acos(),
+        "atan" => a.atan(),
+        "atan2" => a.atan2(b),
+        "floor" => a.floor(),
+        "ceil" => a.ceil(),
+        "fmod" if b != 0.0 => a % b,
+        _ => return None,
+    }))
+}
+
+/// The number a text begins with, like C's `atof`.
+fn leading_number(s: &str) -> f64 {
+    let s = s.trim_start();
+    let all = (0..=s.len()).rev().filter(|i| s.is_char_boundary(*i));
+    all.filter_map(|i| s[..i].parse().ok())
+        .next()
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn vec3_value(v: Vec3) -> Value {
     Value::Vec3([v.x as f64, v.y as f64, v.z as f64])
 }
 
@@ -792,6 +844,15 @@ impl ScriptWorld<'_> {
     pub fn house_of(&self, id: i64) -> Option<usize> {
         let i = usize::try_from(id - crate::fire::OBJECT_ID_BASE as i64).ok()?;
         self.world.houses.iter().position(|h| h.object == i)
+    }
+
+    /// The house one can go inside in which this object stands.
+    fn house_around(&self, id: i64, at: Vec3) -> Option<usize> {
+        self.world.houses.iter().position(|h| {
+            crate::fire::OBJECT_ID_BASE as i64 + h.object as i64 != id
+                && h.footprint.contains(at.truncate(), 0.0)
+                && (h.height[0] - 50.0..=h.height[1] + 50.0).contains(&at.z)
+        })
     }
 
     fn house_id(&self, house: usize) -> i64 {
@@ -1362,6 +1423,9 @@ impl Host for ScriptWorld<'_> {
                 Value::Float(d)
             }
             // matrices are nine numbers, row by row
+            ("Math", n) if arithmetic(n, args).is_some() => {
+                arithmetic(n, args).unwrap_or(Value::Void)
+            }
             ("Math", "RotateVector") => {
                 if let Some(m) = args.get(3).and_then(matrix_of) {
                     let v: Vec<f64> = args[..3].iter().map(|a| a.as_float()).collect();
@@ -2016,7 +2080,11 @@ impl Host for ScriptWorld<'_> {
                 };
                 return Ok(Value::handle("GameObject", h));
             }
-            "GetParentHouseID" => return Ok(Value::Int(-1)),
+            "GetParentHouseID" => {
+                let at = self.position_of(id).filter(|_| matches!(ent, Ent::Object));
+                let house = at.and_then(|p| self.house_around(id, p));
+                return Ok(Value::Int(house.map_or(-1, |h| self.house_id(h))));
+            }
             "IsFlagSet" => {
                 let flag = args.first().map_or(0, |v| v.as_int());
                 return Ok(Value::Bool(self.has_flag(id, flag)));
@@ -2528,7 +2596,10 @@ impl Host for ScriptWorld<'_> {
             }
             "PushActionMoveWithHose" => return Ok(self.push_move(id, args)),
             "PushActionCheckFreeConnector" => return Ok(self.push(id, args, Action::Wait(0.0))),
-            "PushActionAskPerson" => return Ok(self.push(id, args, Action::Wait(2.0))),
+            "PushActionAskPerson" => {
+                let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
+                return Ok(self.push(id, args, Action::Ask(t)));
+            }
             "PushActionRepair" | "PushActionPickUp" => {
                 let t = args.get(1).map_or(-1, |v| v.handle_id()).max(0) as u32;
                 let a = if name == "PushActionRepair" {
@@ -2561,11 +2632,11 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::Unsupported(n.to_string())));
             }
             "Select" => {
-                self.requests.select.push(id);
+                self.requests.select.push((id, true));
                 return Ok(Value::Void);
             }
             "Deselect" => {
-                self.requests.deselect.push(id);
+                self.requests.select.push((id, false));
                 return Ok(Value::Void);
             }
             "IsSelected" => return Ok(Value::Bool(self.selected.contains(&id))),
@@ -3110,15 +3181,13 @@ impl ScriptWorld<'_> {
                 self.persons[i].health.life = args.first().map_or(0.0, |v| v.as_float()) as f32;
                 Value::Void
             }
-            // scripts give these per engine step, we keep them per second
+            // both in a second
             "SetMedicalLifeGain" => {
-                self.persons[i].health.gain =
-                    args.first().map_or(0.0, |v| v.as_float()) as f32 * STEPS_PER_SECOND;
+                self.persons[i].health.gain = args.first().map_or(0.0, |v| v.as_float()) as f32;
                 Value::Void
             }
             "SetInjuredLifeDrain" => {
-                self.persons[i].health.drain =
-                    args.first().map_or(0.0, |v| v.as_float()) as f32 * STEPS_PER_SECOND;
+                self.persons[i].health.drain = args.first().map_or(0.0, |v| v.as_float()) as f32;
                 Value::Void
             }
             "IsCarried" => Value::Bool(self.persons[i].carried_by.is_some()),

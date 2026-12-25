@@ -87,6 +87,7 @@ impl App {
             self.label("ID_STATIC_SEATS", "On board"),
             self.label("ID_STATIC_POTENTIAL_CREW", "Can come along"),
         );
+        let mut send = false;
         let (mut out, mut add, mut count) = (None, None, self.send_count.clamp(1, MOST));
         let ctx = ui.ctx().clone();
         let face = |ui: &mut egui::Ui, id: &str, on: bool| {
@@ -161,9 +162,12 @@ impl App {
                             ui.label(can_come);
                             ui.horizontal_wrapped(|ui| {
                                 for (id, _) in &unit.personnel {
-                                    if face(ui, &id.to_uppercase(), free > 0).clicked() {
+                                    let r = face(ui, &id.to_uppercase(), free > 0);
+                                    if r.clicked() {
                                         add = Some(id.clone());
                                     }
+                                    let what = format!("crew:{}", id.to_lowercase());
+                                    self.attention(ui, r.rect, &what);
                                 }
                             });
                         }
@@ -177,10 +181,24 @@ impl App {
                             if ui.small_button("+").clicked() {
                                 count = (count + 1).min(MOST);
                             }
+                            if !base {
+                                ui.add_space(12.0);
+                                let r = ui.button("Send to the rallying point");
+                                send = r.clicked();
+                                self.attention(ui, r.rect, "send");
+                            }
                         });
                     });
             });
         self.send_count = count;
+        if send {
+            if let (Some(i), Some(to)) = (self.placing.take(), self.rally()) {
+                for _ in 0..count {
+                    self.order_unit(i, to);
+                }
+                self.send_count = 1;
+            }
+        }
         if buy {
             self.buy(&unit);
         }

@@ -5,7 +5,7 @@
 //! (parent × local, local from the animation) and putting each vertex
 //! through the matrices of its bones, weighted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
@@ -42,6 +42,10 @@ pub struct PersonAsset {
     bind: Vec<Mat4>,
     /// the model's own animations first, then the shared ones
     sets: Vec<Arc<AnimationSet>>,
+    /// Animations that play once and stay at their end, lower case.
+    once: Arc<HashSet<String>>,
+    /// What they do when there is nothing to do (`defanim`).
+    pub idle: String,
     /// Height of the bind pose.
     pub height: f32,
     /// Commands from the prototype (script object names).
@@ -120,6 +124,12 @@ pub fn load_person(
             &mut person.children,
         );
     }
+    let idle = proto.root.child("defanim");
+    let idle = idle.and_then(|d| d.attr_str("name")).unwrap_or_default();
+    person.idle = match person.has_animation(idle) {
+        true => idle.to_lowercase(),
+        false => "idle".into(),
+    };
     person.prototype = prototype.to_string();
     person.name = name;
     person.commands = proto.commands();
@@ -251,6 +261,8 @@ fn with_bones(
         influences,
         bind,
         sets,
+        once: played_once(vfs),
+        idle: "idle".into(),
         height: 0.0,
         commands: Vec::new(),
         role: 0,
@@ -339,7 +351,29 @@ fn blend(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
     Mat4::from_scale_rotation_translation(sa.lerp(sb, t), ra.slerp(rb, t), ta.lerp(tb, t))
 }
 
+/// `mode="0"` in the game's list of animations.
+fn played_once(vfs: &Vfs) -> Arc<HashSet<String>> {
+    let text = vfs.read("Specs/animationinfo.xml").unwrap_or_default();
+    let text = oe_formats::modinfo::decode_text(&text);
+    let value = |tag: &str, key: &str| {
+        let at = tag.find(&format!("{key}=\""))? + key.len() + 2;
+        tag[at..].split('"').next().map(str::to_lowercase)
+    };
+    let all = text.split("<animation ").skip(1);
+    let once = all.filter(|t| value(t, "mode").as_deref() == Some("0"));
+    Arc::new(once.filter_map(|t| value(t, "name")).collect())
+}
+
 impl PersonAsset {
+    pub fn plays_once(&self, name: &str) -> bool {
+        self.once.contains(name)
+    }
+
+    /// How long an animation takes, in seconds.
+    pub fn length(&self, name: &str) -> Option<f32> {
+        Some(self.animation(name)?.duration_ms() as f32 / 1000.0)
+    }
+
     pub fn animation(&self, name: &str) -> Option<&Animation> {
         self.sets.iter().find_map(|s| s.get(name))
     }

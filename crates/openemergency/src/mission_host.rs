@@ -128,7 +128,8 @@ impl ScriptWorld<'_> {
                 self.mission.bars = false;
                 let from = self.mission.view.unwrap_or(*self.view);
                 match self.mission.before.take() {
-                    Some(to) if yes(args, 0) => {
+                    // the player goes on from here, unless the script says so
+                    Some(to) if !args.is_empty() && yes(args, 0) => {
                         let takes = args.get(1).map_or(1.5, |v| v.as_float()) as f32;
                         self.mission.fly(from, to, takes);
                     }
@@ -145,7 +146,7 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             ("Mission", "PlayComment") => {
-                self.requests.messages.push(text(args, 0));
+                self.requests.comments.push(text(args, 0));
                 Value::Void
             }
             ("Mission", "GetDefaultCommentForEfficiency") => {
@@ -483,11 +484,15 @@ impl ScriptWorld<'_> {
                 self.requests.music_level = Some(float(args, 0));
                 Value::Void
             }
-            ("Audio", "SetVolume" | "UpdatePos" | "PlayVideo") => Value::Void,
+            ("Audio", "SetVolume" | "UpdatePos") => Value::Void,
 
-            ("Mission", "IsCommentPlaying") => Value::Bool(false),
-            ("Game", "EnableMultiSelection") => Value::Void,
+            ("Mission", "IsCommentPlaying") => Value::Bool(self.mission.opened.comment),
+            ("Game", "EnableMultiSelection") => {
+                self.mission.lesson.one_at_a_time = !yes(args, 0);
+                Value::Void
+            }
             ("Camera", n) if n.starts_with("DisableCamera") || n.starts_with("EnableCamera") => {
+                self.mission.lesson.hold_camera(n);
                 Value::Void
             }
             // the lessons of the first missions look at what is open
@@ -510,26 +515,82 @@ impl ScriptWorld<'_> {
                 let c = self.mission.opened.command.as_deref();
                 Value::Bool(c.is_some_and(|c| c.eq_ignore_ascii_case(&text(args, 0))))
             }
-            ("ScriptInterface", "ShowTutorialInstruction") => {
-                self.requests.messages.push(text(args, 0));
+            ("ScriptInterface", "GetNumVehicleCrewMembersAdded") => {
+                Value::Int(self.mission.opened.crew)
+            }
+            ("ScriptInterface", "IsEquipmentMenuOpen") => {
+                Value::Bool(self.mission.opened.equipment)
+            }
+            ("ScriptInterface", "GetOrderTargetMode") => {
+                Value::Bool(self.mission.opened.placing.is_some())
+            }
+            ("ScriptInterface", "IsObjectivesWindowOpen") => {
+                Value::Bool(!self.mission.lesson.goals_hidden)
+            }
+            ("ScriptInterface", "NoticeIsHidden") => {
+                Value::Bool(self.mission.lesson.question.is_none())
+            }
+            ("ScriptInterface", "DidUserHitOK") => {
+                Value::Bool(self.mission.lesson.answer == Some(true))
+            }
+            (
+                "ScriptInterface",
+                "IsTutorialMessageOpen" | "IsMessageTickerOpen" | "IsNoticeOpen",
+            ) => Value::Bool(self.mission.opened.comment),
+            ("ScriptInterface", "CloseAllVehicleBrowsers") => {
+                self.requests.close_menu = true;
                 Value::Void
             }
-            ("ScriptInterface", "GetNumVehicleCrewMembersAdded") => Value::Int(0),
-            ("ScriptInterface", "IsEquipmentMenuOpen") => Value::Bool(false),
-            ("ScriptInterface", n)
-                if [
-                    "Blink",
-                    "Enable",
-                    "Hide",
-                    "Close",
-                    "Set",
-                    "ShowBriefing",
-                    "Lock",
-                    "Unlock",
-                ]
-                .iter()
-                .any(|p| n.starts_with(p)) =>
-            {
+            ("ScriptInterface", "ShowTutorialMessage" | "ShowBriefing") => {
+                self.requests.comments.push(text(args, 0));
+                Value::Void
+            }
+            // it is not known what else there is: nothing the game needs
+            ("ScriptInterface", n) => {
+                let on = yes(args, 1);
+                // `true` and `false` are 1 and 0 here
+                let first = match args.first() {
+                    Some(Value::Bool(b)) => (*b as i32).to_string(),
+                    Some(Value::Int(i)) => i.to_string(),
+                    _ => text(args, 0),
+                };
+                if n == "ShowTutorialInstruction" {
+                    // the number of its sound comes back
+                    self.mission.lesson.command(n, &first, on);
+                    return Some(Value::Int(-1));
+                }
+                let known = ["Enable", "Disable", "Hide", "Show", "Close", "Open", "Set"];
+                if self.mission.lesson.command(n, &first, on).is_none()
+                    && !known.iter().any(|k| n.starts_with(k))
+                    && !n.starts_with("Unlock")
+                {
+                    return None;
+                }
+                Value::Void
+            }
+            ("Game", "SetMapBoundsBlockCamera") => {
+                self.mission.lesson.past_borders = !yes(args, 0);
+                Value::Void
+            }
+            ("Game", "SetObjectsSelectable") => {
+                self.mission.lesson.hands_off = !yes(args, 0);
+                Value::Void
+            }
+            ("Game", "ScheduleMissionStart") => {
+                self.requests.mission = args.first().map(|v| v.as_int());
+                Value::Void
+            }
+            ("Audio", "PlayTextureVideo") => {
+                let film = (text(args, 0), text(args, 1), yes(args, 2));
+                self.requests.texture_film = Some(film);
+                Value::Void
+            }
+            ("Audio", "StopTextureVideo") => {
+                self.requests.texture_film = Some((text(args, 0), String::new(), false));
+                Value::Void
+            }
+            ("Audio", "PlayVideo") => {
+                self.requests.film = Some(text(args, 0));
                 Value::Void
             }
             _ => return None,
@@ -984,7 +1045,7 @@ impl ScriptWorld<'_> {
             }
             "PushActionInterruptAnim" => {
                 let a = crate::names::intern(&text(args, 1));
-                self.push(id, args, Action::SwitchAnim(a))
+                self.push(id, args, Action::PlayAnim(a, float(args, 2)))
             }
             "PushActionNOP" => self.push(id, args, Action::Wait(0.0)),
             "PushActionLinkPerson" => {
@@ -1065,6 +1126,7 @@ impl ScriptWorld<'_> {
                         && !["none", "idle"].contains(&a.to_lowercase().as_str());
                     if name != "SetAnimationTime" {
                         self.persons[i].busy_anim = on.then(|| crate::names::intern(&a));
+                        self.persons[i].posed = self.persons[i].busy_anim;
                     }
                 }
                 Value::Void

@@ -206,6 +206,7 @@ impl App {
         if misses {
             return;
         }
+        let me = self.persons[i].id;
         if let Some(t) = self.person_mut(target) {
             if t.health.hurt(danger.power) {
                 t.stop();
@@ -213,6 +214,24 @@ impl App {
                 t.busy_anim = None;
             }
         }
+        self.has_hit(me, target);
+    }
+
+    /// `OnHit`: somebody or something was hit by a shot, a stone or a fist.
+    pub(super) fn has_hit(&mut self, shooter: u32, target: u32) {
+        if !self.hears("OnHit") {
+            return;
+        }
+        let person = self.persons.iter().find(|p| p.id == target);
+        let vehicle = || self.vehicles.iter().find(|v| v.id == target);
+        let at = person
+            .map(|p| p.center())
+            .or_else(|| Some(vehicle()?.transform.w_axis.truncate()))
+            .or_else(|| Some(self.things.get(target as i64)?.center()))
+            .unwrap_or_default();
+        let point = oe_script::Value::Vec3([at.x, at.y, at.z].map(f64::from));
+        let args = vec![self.handle(shooter), self.handle(target), point];
+        self.mission_call(at, "OnHit", args);
     }
 
     /// Flames where a bottle of petrol breaks.

@@ -73,6 +73,7 @@ pub fn normalize(path: &str) -> String {
     let p = path.trim();
     let p = match p.get(..4) {
         Some(prefix) if prefix.eq_ignore_ascii_case("mod:") => &p[4..],
+        _ if p.get(..5).is_some_and(|b| b.eq_ignore_ascii_case("base:")) => &p[5..],
         _ => p,
     };
     let mut out = p.replace('\\', "/").to_lowercase();

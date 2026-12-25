@@ -83,6 +83,8 @@ pub struct Person {
     pub basket_exit: Option<Vec2>,
     /// What it holds: equipment number and model.
     pub in_hand: (i64, Option<Arc<oe_assets::ModelAsset>>),
+    /// What a script lets them do: once, if it is something one does once.
+    pub posed: Option<&'static str>,
     /// Taking aim with a rifle.
     pub aiming: bool,
     /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 drowning, 5 animal.
@@ -146,6 +148,9 @@ pub struct ScriptState {
     pub children: std::collections::HashMap<String, bool>,
 }
 
+/// `EQUIP_RIFLE`
+const RIFLE: i64 = 128;
+
 /// Full health; scripts use the same scale (`GetLife() < 500`).
 pub const MAX_LIFE: f32 = 1000.0;
 
@@ -174,7 +179,7 @@ impl Default for Health {
             life: MAX_LIFE,
             injured: false,
             drain: 2.0,
-            gain: 60.0,
+            gain: 10.0,
             classified: false,
             healing: false,
             energy: MAX_LIFE,
@@ -246,7 +251,6 @@ impl Person {
             id,
             unit: unit.to_string(),
             title: title.to_string(),
-            asset,
             position,
             heading,
             path: Vec::new(),
@@ -263,7 +267,13 @@ impl Person {
             in_vehicle: None,
             actions: Default::default(),
             commands: Vec::new(),
-            equipment: 0,
+            // sharpshooters never let go of their rifle
+            equipment: if asset.idle.contains("rifle") {
+                RIFLE
+            } else {
+                0
+            },
+            asset,
             busy_anim: None,
             health: Health::default(),
             carried_by: None,
@@ -274,6 +284,7 @@ impl Person {
             ledge: None,
             basket_exit: None,
             in_hand: (0, None),
+            posed: None,
             aiming: false,
             role,
             arrested_by: None,
@@ -536,6 +547,7 @@ impl Person {
         }
         let moving = self.is_moving() && self.held <= 0.0;
         let equipped = self.equipment != 0;
+        let rifle = self.equipment == RIFLE;
         self.dive = self
             .dive
             .map(|(t, long)| (t + dt, long))
@@ -568,9 +580,13 @@ impl Person {
             _ if self.pulls && self.busy_anim.is_none() => "idleheavyobj",
             (false, _, _) => match self.busy_anim {
                 Some(a) => a,
+                None if rifle && self.aiming => "targetrifle",
+                None if rifle => "idlerifle",
                 None if equipped => "idleequipped",
-                None => "idle",
+                None => crate::names::intern(&self.asset.idle),
             },
+            (true, true, true) if rifle => "runrifle",
+            (true, false, true) if rifle => "walkrifle",
             (true, true, true) => "runequipped",
             (true, true, false) => "run",
             (true, false, true) => "walkequipped",
@@ -638,7 +654,8 @@ impl Person {
             self.asset
                 .animation(if self.moving { "walk" } else { "idle" })
         });
-        let pose = self.asset.pose(anim, self.anim_time, true);
+        let once = self.posed == Some(self.anim) && self.asset.plays_once(self.anim);
+        let pose = self.asset.pose(anim, self.anim_time, !once);
         scene.skinned.push(SkinnedModel {
             model: self.asset.model.clone(),
             surfaces: self.asset.skin(&pose),

@@ -502,7 +502,14 @@ impl App {
             Some(t) if !t.trim().is_empty() => t.clone(),
             _ => format!("{}!", self.event_title(&event.title)),
         };
-        self.toast(format!("{said} {more}"));
+        if self.clip_of(&event.start).is_some() {
+            self.comment(&event.start, said);
+            if !more.is_empty() {
+                self.toast(more);
+            }
+        } else {
+            self.toast(format!("{said} {more}"));
+        }
         self.incident_marker = Some((at, self.sim_time));
         Some(at)
     }
@@ -972,6 +979,11 @@ impl App {
         }
         p.busy_anim = None;
         p.work = 0.0;
+        // to walk along with somebody is an action of its own in the original
+        let link = Action::Arrest(target);
+        if self.may_begin(pid, "EActionLinkPerson", &link) != campaign::Verdict::Go {
+            return false;
+        }
         if let Some(t) = self.person_mut(target) {
             t.arrested_by = Some(pid);
             // on their feet, whatever they were at
@@ -983,6 +995,7 @@ impl App {
             t.danger = None;
             t.equipment = 0;
         }
+        self.has_done(pid, "EActionLinkPerson", &link);
         false
     }
 

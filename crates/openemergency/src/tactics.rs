@@ -176,6 +176,10 @@ impl App {
             .or_else(|| {
                 let v = self.vehicles.iter().find(|v| v.id == target)?;
                 (!v.wreck).then_some(v.position)
+            })
+            .or_else(|| {
+                let t = self.things.get(target as i64).filter(|t| !t.gone)?;
+                Some(t.center().truncate())
             });
         let p = &mut self.persons[pi];
         let Some(at) = at.filter(|a| a.distance(me) < SHOT_RANGE) else {
@@ -188,6 +192,9 @@ impl App {
             return true;
         }
         p.busy_anim = None;
+        let (id, from) = (p.id, p.center());
+        self.sound_at(foes::Weapon::Gun.sound(0), from);
+        self.has_hit(id, target);
         if let Some(t) = self.persons.iter_mut().find(|p| p.id == target) {
             t.stop();
             t.ambient = false;
@@ -393,19 +400,25 @@ impl App {
     }
 
     /// The mission's goals, top left.
-    pub(super) fn objectives_list(&self, ui: &egui::Ui, rect: Rect) {
-        let shown: Vec<_> = self.objectives.iter().filter(|o| !o.0.is_empty()).collect();
+    pub(super) fn objectives_list(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let shown = self.objectives.iter().filter(|o| !o.0.is_empty()).cloned();
         let events = self.street.incidents.iter();
         let events = events.filter_map(|i| self.street.params.any_event(&i.tag));
         let events: Vec<_> = events
             .map(|e| (self.event_title(&e.title), false))
             .collect();
-        if shown.is_empty() && events.is_empty() {
+        let shown: Vec<_> = shown.into_iter().chain(events).collect();
+        if shown.is_empty() && !self.state.lesson.on {
+            return;
+        }
+        let open = shown.iter().filter(|o| !o.1).count();
+        self.goals_button(ui, rect, open);
+        if self.state.lesson.goals_hidden {
             return;
         }
         let painter = ui.painter();
         let mut y = rect.top() + 56.0;
-        for (text, done) in shown.into_iter().chain(&events) {
+        for (text, done) in &shown {
             let color = if *done {
                 Color32::from_rgb(120, 220, 130)
             } else {

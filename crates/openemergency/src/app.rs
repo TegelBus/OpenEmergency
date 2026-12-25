@@ -14,7 +14,7 @@ use oe_assets::{
     TextureCache, UnitEntry, VehicleAsset, WorldAsset,
 };
 use oe_vfs::{GameInstall, InstalledMod, Vfs};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[path = "aerial.rs"]
 mod aerial;
@@ -38,6 +38,8 @@ mod crossings;
 mod deeds;
 #[path = "dozer.rs"]
 mod dozer;
+#[path = "film.rs"]
+mod film;
 #[path = "fleet.rs"]
 mod fleet;
 #[path = "foes.rs"]
@@ -50,6 +52,8 @@ pub mod houses;
 mod hud_game;
 #[path = "incidents.rs"]
 mod incidents;
+#[path = "lessons.rs"]
+mod lessons;
 #[path = "play.rs"]
 mod play;
 #[path = "rope.rs"]
@@ -193,6 +197,8 @@ pub struct App {
     lamps: crate::daylight::Lamps,
     lightning: crate::daylight::Lightning,
     test_look: Option<V2>,
+    /// The camera a test puts down itself.
+    test_view: Option<RtsCamera>,
     /// Patients brought to hospital.
     rescued: usize,
     street: street::Street,
@@ -264,6 +270,18 @@ pub struct App {
     /// Where the last incident was reported, and when.
     incident_marker: Option<(V2, f32)>,
     toast: Option<(String, f32)>,
+    supervisor: film::Supervisor,
+    /// A film on a texture of the world, by the texture's file name.
+    projection: Option<(String, film::Player)>,
+    projected: Option<(String, Arc<oe_formats::mpeg::Picture>)>,
+    /// A film over the whole screen.
+    scene: Option<film::Player>,
+    /// The same mission once more: no film before it.
+    again: bool,
+    /// The view on the rallying point.
+    home_view: Option<RtsCamera>,
+    /// The moving background of the menu, if the game has one.
+    backdrop: Option<Option<film::Player>>,
     /// What a passer-by just said.
     said: Option<talk::Said>,
     test_spawn: Vec<String>,
@@ -359,6 +377,7 @@ impl App {
             lamps: Default::default(),
             lightning: Default::default(),
             test_look: None,
+            test_view: None,
             rescued: 0,
             street: Default::default(),
             objectives: Vec::new(),
@@ -417,6 +436,13 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             incident_marker: None,
             toast: None,
+            supervisor: Default::default(),
+            projection: None,
+            projected: None,
+            scene: None,
+            again: false,
+            home_view: None,
+            backdrop: None,
             said: None,
             test_spawn: args.spawn.clone(),
             test_sim: args.sim_seconds,
@@ -482,6 +508,8 @@ impl App {
                 format!("Maps/{map}.e4m")
             };
             app.start_loading(&cc.egui_ctx, &path, map);
+        } else if let Some(film) = args.screen.as_ref().and_then(|s| s.strip_prefix("film:")) {
+            app.show_film(film);
         } else if let Some(screen) = &args.screen {
             app.screen = match screen.as_str() {
                 "freeplay" => Screen::Freeplay,
@@ -542,6 +570,7 @@ impl App {
             .collect();
         self.texts = Arc::new(campaign::load_texts(&vfs));
         self.vfs = Some(Arc::new(vfs));
+        self.backdrop = None;
     }
 
     fn active_mod_label(&self) -> String {
@@ -596,6 +625,7 @@ impl App {
         self.freeplay = self.round.is_some() || map_path.to_lowercase().contains("freeplay");
         self.incident_marker = None;
         self.said = None;
+        self.supervisor.silence();
         let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
         let picture = loading_picture(ctx, &vfs, map_path);
         let (tx, rx) = channel();
@@ -648,6 +678,7 @@ impl App {
                         self.camera = crate::mission::View::from(c).camera(&world.map);
                     }
                 }
+                self.home_view = Some(self.camera);
                 if let Some([x, y, d, yaw, pitch]) = self.start_camera.take() {
                     self.camera.target = Vec3::new(x, y, world.map.height_at(x, y));
                     self.camera.distance = d;
@@ -667,7 +698,13 @@ impl App {
                 self.start_session(ctx);
                 if let Some(save) = self.pending_save.take() {
                     self.restore(*save);
+                } else if self.screenshot.is_none() {
+                    let film = self.run.as_ref().map(|r| r.info.video.clone());
+                    if let Some(f) = film.filter(|f| !f.is_empty() && !self.again) {
+                        self.show_film(&f);
+                    }
                 }
+                self.again = false;
                 self.test_run();
                 if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
                     if let Some(world) = &self.world {
@@ -734,6 +771,7 @@ impl App {
 
     fn menu_screen(&mut self, ui: &mut egui::Ui) {
         let rect = Self::menu_background(ui);
+        self.menu_film(ui, rect);
         let ctx = ui.ctx().clone();
         let has_game = self.vfs.is_some();
         ui.scope_builder(
@@ -1001,7 +1039,7 @@ impl App {
         let game = self.game.as_ref().map(|g| g.root.display().to_string());
         let error = self.game_error.clone();
         let mut choose = false;
-        let mut original = false;
+        let (mut original, mut intro) = (false, false);
         let mut viewer = false;
         let mut fog = self.fog;
         let mut shadows = self.shadows;
@@ -1049,6 +1087,9 @@ impl App {
                     egui::Button::new("Start the original Emergency 4"),
                 )
                 .clicked();
+            intro = ui
+                .add_enabled(game.is_some(), egui::Button::new("Watch the intro"))
+                .clicked();
             viewer = ui
                 .add_enabled(
                     game.is_some(),
@@ -1064,6 +1105,9 @@ impl App {
         }
         if original {
             self.launch_original();
+        }
+        if intro {
+            self.show_film("Video/intro.mpg");
         }
         if viewer {
             self.open_viewer(StartupArgs::default());
@@ -1376,6 +1420,7 @@ impl App {
                     self.camera.target = Vec3::new(at.x, at.y, z);
                     self.camera.distance = 1100.0;
                 }
+                self.camera = self.test_view.unwrap_or(self.camera);
                 if self.test_stage > 0 {
                     // close to the patient
                     if let Some(p) = self.persons.iter().rev().find(|p| p.is_down()) {
@@ -1402,7 +1447,12 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        let text = self.text(&text.into());
+        let id = text.into();
+        let text = self.text(&id);
+        if self.clip_of(&id).is_some() {
+            self.comment(&id, text);
+            return;
+        }
         // long enough to read it
         let time = 3.5 + text.len() as f32 / 22.0;
         self.toast = Some((text, time));
@@ -1775,6 +1825,33 @@ impl App {
         for m in requests.messages {
             self.toast(m);
         }
+        if requests.close_menu {
+            self.hud.menu = None;
+            // units that are there already need no more orders
+            if self.state.coming.is_empty() && self.state.lesson.on {
+                self.placing = self.placing.filter(|_| self.state.opened.placing.is_some());
+            }
+        }
+        let next = requests.mission.and_then(|n| {
+            let m = self.campaign.iter().find(|m| i64::from(m.index) == n)?;
+            Some((m.map.clone(), self.mission_title(m)))
+        });
+        if let Some((map, title)) = next {
+            let ctx = self.ctx.clone();
+            self.start_loading(&ctx, &map, &title);
+        }
+        if let Some((texture, film, looped)) = requests.texture_film {
+            self.film_on(&texture, &film, looped);
+        }
+        if let Some(f) = requests.film {
+            self.show_film(&f);
+        }
+        for id in requests.comments {
+            let text = self.text(&id);
+            if text != id {
+                self.comment(&id, text);
+            }
+        }
         if let Some(vfs) = self.vfs.clone() {
             for s in requests.sounds {
                 self.audio.request(&vfs, s);
@@ -1819,10 +1896,9 @@ impl App {
                 self.groups[g].push(id as u32);
             }
         }
-        for id in requests.deselect {
-            self.selected_persons.retain(|p| *p as i64 != id);
-            if self.selected.is_some_and(|v| v as i64 == id) {
-                self.selected = None;
+        for (id, on) in requests.select {
+            if let Ok(id) = u32::try_from(id) {
+                self.select_also(id, on);
             }
         }
         if depth > 8 {
@@ -2005,6 +2081,24 @@ impl App {
         .map(|x| x.1)
     }
 
+    /// Take one unit into the selection, or out of it.
+    fn select_also(&mut self, id: u32, on: bool) {
+        self.selected_persons.retain(|p| *p != id);
+        self.group.retain(|v| *v != id);
+        if self.selected == Some(id) {
+            self.selected = self.group.pop();
+        }
+        if !on {
+            return;
+        }
+        if self.persons.iter().any(|p| p.id == id && p.on_foot()) {
+            self.selected_persons.push(id);
+        } else if self.vehicles.iter().any(|v| v.id == id) {
+            self.group.extend(self.selected);
+            self.selected = Some(id);
+        }
+    }
+
     fn selected_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.selected.into_iter().collect();
         ids.extend(
@@ -2123,6 +2217,9 @@ impl App {
                 v.follow = None;
             }
             v.actions.elapsed += dt;
+            let id = v.id;
+            self.broken_off(id, |app| &mut app.vehicles[vi].actions);
+            let v = &mut self.vehicles[vi];
             if let Some(Action::Extinguish(target, energy)) = v.actions.current.clone() {
                 let vid = v.id;
                 let from = v.transform.transform_point3(Vec3::new(0.0, 0.0, 260.0));
@@ -2362,6 +2459,8 @@ impl App {
                 self.persons[pi].stop();
             }
             self.persons[pi].actions.elapsed += dt;
+            let id = self.persons[pi].id;
+            self.broken_off(id, |app| &mut app.persons[pi].actions);
             if let Some(Action::Extinguish(target, energy)) =
                 self.persons[pi].actions.current.clone()
             {
@@ -2437,7 +2536,22 @@ impl App {
                 Some(Action::ThrowMolotov(at)) => self.hurl(pi, at, foes::Weapon::Molotov),
                 Some(Action::SwitchAnim(a)) => {
                     // it stays in that pose until the next thing it does
-                    a != "none" && a != "idle" && self.persons[pi].actions.elapsed < 1.0
+                    let p = &self.persons[pi];
+                    let once = p.asset.plays_once(a);
+                    let long = p.asset.length(a).filter(|_| once).unwrap_or(1.0);
+                    a != "none" && a != "idle" && p.actions.elapsed < long
+                }
+                Some(Action::PlayAnim(a, time)) => {
+                    let p = &mut self.persons[pi];
+                    let long = match time > 0.0 {
+                        true => time,
+                        false => p.asset.length(a).unwrap_or(1.0),
+                    };
+                    let busy = p.actions.elapsed < long;
+                    if !busy {
+                        p.busy_anim = None;
+                    }
+                    busy
                 }
                 _ => false,
             };
@@ -2453,6 +2567,13 @@ impl App {
                     | Action::LeaveHouse,
                 ) => !self.persons[pi].is_moving(),
                 Some(Action::Wait(t)) => self.persons[pi].actions.elapsed >= *t,
+                Some(Action::Ask(t)) => {
+                    let (t, done) = (*t, self.persons[pi].actions.elapsed >= 2.0);
+                    if done {
+                        self.speak(t);
+                    }
+                    done
+                }
                 Some(Action::Dive(_)) => self.persons[pi].dive.is_none(),
                 Some(Action::JumpIn(_)) => self.persons[pi].jump.is_none(),
                 Some(Action::UsePath(_)) => {
@@ -2530,8 +2651,14 @@ impl App {
                     }
                 }
                 Action::Move(to) => {
+                    // a spot in a house one can look into: through its door
+                    let h = self.open_houses.iter().copied().find(|h| {
+                        let h = world.houses.get(*h);
+                        h.is_some_and(|h| h.contains(*to) && h.ground_entrance().is_some())
+                    });
+                    let h = h.filter(|h| !self.locks.houses.contains(h));
                     let p = &mut self.persons[pi];
-                    if p.in_vehicle.is_none() {
+                    if p.in_vehicle.is_none() && (h.is_none() || !p.walk_into(&world, *to, h)) {
                         p.walk_to(&world, *to);
                     }
                 }
@@ -2626,6 +2753,11 @@ impl App {
                 }
                 Action::SwitchAnim(a) => {
                     self.persons[pi].busy_anim = Some(*a).filter(|a| *a != "none" && *a != "idle");
+                    self.persons[pi].posed = self.persons[pi].busy_anim;
+                }
+                Action::PlayAnim(a, time) => {
+                    self.persons[pi].busy_anim = Some(*a);
+                    self.persons[pi].posed = (*time <= 0.0).then_some(*a);
                 }
                 Action::UsePath(p) => self.follow_path(pid, *p, None),
                 Action::Disappear(_) => self.persons[pi].hidden = true,
@@ -3091,6 +3223,11 @@ impl App {
                 self.toast = None;
             }
         }
+        if self.screenshot.is_some() {
+            // tests go faster than the clock
+            self.supervisor_step(dt);
+            self.projection_step(dt);
+        }
         self.mission_step(dt);
     }
 
@@ -3401,6 +3538,7 @@ impl App {
                 continue;
             }
             l.elapsed += step;
+            self.broken_off(id, |app| &mut app.dummies[i].actions);
             loop {
                 let l = &mut self.dummies[i].actions;
                 let stopped = std::mem::take(&mut l.interrupted);
@@ -3733,7 +3871,9 @@ impl App {
         if let Some(w) = &self.world {
             scene.lightmaps = w.lightmaps.clone();
         }
+        scene.film = self.projected.clone();
         scene.panes = self.lamps.panes.clone();
+        scene.veils = self.lamps.veils.clone();
         let signals = &self.street.signals.lamps;
         scene.signals = signals.panes.clone();
         signals.draw(self.sim_time, &mut scene.pools, &mut scene.coronas);
@@ -3918,7 +4058,9 @@ impl App {
         }
 
         let bars = self.cut_scene_bars(ui, rect);
-        if !bars && !waits {
+        if !bars && !waits && self.state.lesson.no_hud {
+            self.lesson_windows(ui, rect);
+        } else if !bars && !waits {
             if self.draw_hud(ui, rect) {
                 // the original HUD; keys for groups still work
                 self.group_keys(ui);
@@ -3935,6 +4077,7 @@ impl App {
             self.draw_target_menu(ui, rect);
             self.help_window(ui, rect);
             self.objectives_list(ui, rect);
+            self.lesson_windows(ui, rect);
 
             let hint = if let Some(i) = self.placing {
                 format!(
@@ -3952,6 +4095,7 @@ impl App {
             } else {
                 "Order units below · click a vehicle to select it · WASD / arrows: move · Q/E: rotate · scroll: zoom · Esc: menu".to_string()
             };
+            let hint = if self.state.lesson.on { "" } else { &hint };
             painter.text(
                 rect.center_top() + Vec2::new(0.0, 18.0),
                 Align2::CENTER_TOP,
@@ -3961,6 +4105,12 @@ impl App {
             );
         }
         self.speech(ui, rect, dt);
+        if self.screenshot.is_none() {
+            let dt = if self.paused { 0.0 } else { dt };
+            self.supervisor_step(dt);
+            self.projection_step(dt);
+        }
+        self.supervisor_window(ui, rect);
         if let Some((t, _)) = &self.toast {
             let galley = painter.layout(t.clone(), FontId::proportional(15.0), WARN, 620.0);
             let size = galley.size();
@@ -4038,6 +4188,9 @@ impl App {
                 self.camera.target.y = p.y;
             }
         }
+        if ui.input(|i| i.key_pressed(Key::Home)) {
+            self.look_home();
+        }
         if ui.input(|i| i.key_pressed(Key::F5)) {
             self.quick_save();
         }
@@ -4093,9 +4246,16 @@ impl App {
             }
             return;
         }
-        if response.clicked() {
-            if let Some(index) = self.placing.take() {
-                if let Some(p) = units::pick_ground(&world.map, origin, dir) {
+        // the lessons say what the original does: the right button sends
+        let send = response.clicked()
+            || (response.secondary_clicked() && self.state.lesson.on && self.placing.is_some());
+        if send {
+            if self.placing.is_some() {
+                let p = units::pick_ground(&world.map, origin, dir);
+                let Some(p) = p.filter(|p| self.may_send(*p)) else {
+                    return;
+                };
+                if let Some(index) = self.placing.take() {
                     let unit = self.catalog[index].clone();
                     let n = match self.has_base() {
                         true => self.send_count.min(self.at_base(&unit) as usize),
@@ -4110,8 +4270,10 @@ impl App {
                     }
                     self.send_count = 1;
                 }
-            } else {
-                let shift = ui.input(|i| i.modifiers.shift);
+            } else if !self.state.lesson.hands_off {
+                // Ctrl like in the original, Shift like everywhere else
+                let shift = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl)
+                    && !self.state.lesson.one_at_a_time;
                 if !shift {
                     self.group.clear();
                 }
@@ -4120,19 +4282,25 @@ impl App {
                     Some(((v.center() - origin).dot(dir), id))
                 });
                 let person = persons::pick_person(&self.persons, origin, dir);
+                // one of ours that a lesson says is not to be touched
+                let person = person.filter(|p| {
+                    let p = self.persons.iter().find(|x| x.id == p.1);
+                    p.is_none_or(|p| p.selectable || p.asset.role == 1)
+                });
                 match (person, vehicle) {
                     (Some(p), v) if v.is_none_or(|v| p.0 <= v.0 + 60.0) => {
                         self.speak(p.1);
                         if shift {
-                            if let Some(i) = self.selected_persons.iter().position(|x| *x == p.1) {
-                                self.selected_persons.remove(i);
-                            } else {
-                                self.selected_persons.push(p.1);
-                            }
+                            let on = !self.selected_persons.contains(&p.1);
+                            self.select_also(p.1, on);
                         } else {
                             self.selected_persons = vec![p.1];
+                            self.selected = None;
                         }
-                        self.selected = None;
+                    }
+                    (_, Some(v)) if shift => {
+                        let on = !self.selected_ids().contains(&v.1);
+                        self.select_also(v.1, on);
                     }
                     (_, Some(v)) => {
                         self.selected = Some(v.1);
@@ -4719,6 +4887,9 @@ impl App {
                 i.focused,
             )
         });
+        let lesson = &self.state.lesson;
+        let (no_moving, no_zoom, no_turning) =
+            (lesson.no_moving, lesson.no_zoom, lesson.no_turning);
         let cam = &mut self.camera;
         let (forward, right) = cam.ground_axes();
         let speed = cam.distance * 1.1 * dt;
@@ -4753,7 +4924,11 @@ impl App {
                 }
             }
         }
+        if no_moving {
+            mv = Vec3::ZERO;
+        }
         cam.target += mv * speed;
+        let (yaw, pitch) = (cam.yaw, cam.pitch);
         if keys[4] {
             cam.yaw += 1.6 * dt;
         }
@@ -4766,25 +4941,27 @@ impl App {
         if keys[7] {
             cam.pitch -= 0.8 * dt;
         }
-        if response.dragged_by(egui::PointerButton::Secondary) {
+        // left-drag draws the selection box
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+        {
             let d = response.drag_delta();
             cam.yaw -= d.x * 0.006;
             cam.pitch += d.y * 0.004;
         }
-        // left-drag draws the selection box; the middle button moves the map
-        if response.dragged_by(egui::PointerButton::Middle) {
-            let d = response.drag_delta();
-            let scale = cam.distance * 0.0012;
-            cam.target += right * (-d.x * scale) + forward * (d.y * scale);
+        if no_turning {
+            (cam.yaw, cam.pitch) = (yaw, pitch);
         }
-        if response.hovered() && scroll != 0.0 {
+        if response.hovered() && scroll != 0.0 && !no_zoom {
             cam.distance *= (-scroll * 0.0018).exp();
         }
         cam.pitch = cam.pitch.clamp(0.35, 1.5);
         cam.distance = cam
             .distance
             .clamp(RtsCamera::MIN_DISTANCE, RtsCamera::MAX_DISTANCE);
-        cam.stay_within(world.map.bounds(), rect.width() / rect.height().max(1.0));
+        if !self.state.lesson.past_borders {
+            cam.stay_within(world.map.bounds(), rect.width() / rect.height().max(1.0));
+        }
         let ground = world.map.height_at(cam.target.x, cam.target.y);
         cam.target.z += (ground - cam.target.z) * (dt * 8.0).min(1.0);
     }
@@ -5017,19 +5194,23 @@ impl eframe::App for App {
         self.poll_loading(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| match self.screen {
-                Screen::Menu => self.menu_screen(ui),
-                Screen::Freeplay => self.freeplay_screen(ui),
-                Screen::Campaign => self.campaign_screen(ui),
-                Screen::Saves => self.saves_screen(ui),
-                Screen::Mods => self.mods_screen(ui),
-                Screen::Options => self.options_screen(ui),
-                Screen::Loading => self.loading_screen(ui),
-                Screen::InGame => self.game_screen(ui),
-                Screen::Viewer => {
-                    let back = self.viewer.as_mut().is_some_and(|v| v.show(ui));
-                    if back {
-                        self.screen = Screen::Options;
+            .show(ui, |ui| {
+                let film = self.scene_screen(ui);
+                match self.screen {
+                    _ if film => {}
+                    Screen::Menu => self.menu_screen(ui),
+                    Screen::Freeplay => self.freeplay_screen(ui),
+                    Screen::Campaign => self.campaign_screen(ui),
+                    Screen::Saves => self.saves_screen(ui),
+                    Screen::Mods => self.mods_screen(ui),
+                    Screen::Options => self.options_screen(ui),
+                    Screen::Loading => self.loading_screen(ui),
+                    Screen::InGame => self.game_screen(ui),
+                    Screen::Viewer => {
+                        let back = self.viewer.as_mut().is_some_and(|v| v.show(ui));
+                        if back {
+                            self.screen = Screen::Options;
+                        }
                     }
                 }
             });

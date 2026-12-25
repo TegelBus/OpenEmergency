@@ -241,13 +241,13 @@ impl App {
     /// Somebody looks around from the door; false when done.
     pub(super) fn scout_house(&mut self, pi: usize, house: usize) -> bool {
         let p = &mut self.persons[pi];
-        if p.actions.elapsed < SCOUT {
-            p.busy_anim = Some("observe");
-            return true;
+        let busy = p.actions.elapsed < SCOUT;
+        p.busy_anim = busy.then_some("observe");
+        // the player sees what is inside while they still look around
+        if p.actions.elapsed >= SCOUT * 0.5 {
+            self.open_houses.insert(house);
         }
-        p.busy_anim = None;
-        self.open_houses.insert(house);
-        false
+        busy
     }
 
     /// Somebody looks for mines; false when done.

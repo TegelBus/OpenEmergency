@@ -22,6 +22,10 @@ pub struct CampaignMission {
     pub map: String,
     pub script: String,
     pub tutorial: bool,
+    /// The film before it.
+    pub video: String,
+    /// The last one: the end of the game comes after it.
+    pub last: bool,
 }
 
 /// Everything the game says, by id.
@@ -53,6 +57,8 @@ pub fn read_campaign(text: &str) -> Vec<CampaignMission> {
             map: plain(&get("map")),
             script: plain(&get("script")),
             tutorial: number("tutorial") != 0,
+            video: plain(&get("video")),
+            last: number("final") != 0,
         });
     }
     all.sort_by_key(|m| (!m.tutorial, m.order));
@@ -311,7 +317,7 @@ impl App {
         r
     }
 
-    fn handle(&self, id: u32) -> Value {
+    pub(super) fn handle(&self, id: u32) -> Value {
         let class = if self.vehicles.iter().any(|v| v.id == id) {
             "Vehicle"
         } else if self.persons.iter().any(|p| p.id == id) {
@@ -330,8 +336,17 @@ impl App {
             return;
         }
         self.state.opened.menu = self.hud.menu.clone();
+        if let Some(m) = &self.hud.menu {
+            // found it
+            let blink = &mut self.state.lesson.blink;
+            blink.retain(|b| !m.to_lowercase().contains(b.as_str()));
+        }
         self.state.opened.placing = self.placing.map(|i| self.catalog[i].id.clone());
         self.state.opened.command = self.targeting.clone();
+        self.state.opened.comment = self.supervisor.speaks();
+        self.state.opened.equipment = self.hud.equipment;
+        let unit = self.placing.map(|i| self.catalog[i].clone());
+        self.state.opened.crew = unit.map_or(0, |u| self.crew_of(&u).len() as i64);
         self.state.update(dt);
         self.state.count_people(&self.persons);
         self.change_areas();
@@ -426,20 +441,11 @@ impl App {
 
     /// The units ordered from headquarters that got where they were sent.
     fn arrivals(&mut self) {
-        let mut there = Vec::new();
-        let vehicles = &self.vehicles;
-        self.state.coming.retain(|id| {
-            let Some(v) = vehicles.iter().find(|v| v.id == *id) else {
-                return false;
-            };
-            let on_the_way = v.is_moving() || v.flight.is_some();
-            if !on_the_way {
-                there.push(*id);
-            }
-            on_the_way
-        });
-        let events = there.into_iter().map(Event::Arrived);
-        self.state.events.extend(events);
+        // they are there as soon as they come onto the map
+        let new = std::mem::take(&mut self.state.coming);
+        self.state
+            .events
+            .extend(new.into_iter().map(Event::Arrived));
     }
 
     /// What started to burn, and what is about to explode.
@@ -841,6 +847,7 @@ impl App {
             | Action::LiftWithRope(t)
             | Action::LoadUp(t)
             | Action::Negotiate(t)
+            | Action::Ask(t)
             | Action::EnterBasket(t)
             | Action::CraneLift(t)
             | Action::Flatten(t) => vec![thing(*t)],
@@ -876,6 +883,8 @@ impl App {
             }
             Action::Glide { speed, .. } => vec![Value::Float(*speed as f64)],
             Action::Tag(t) => vec![Value::str(t)],
+            // -2 stands for the ground around, instead of a house
+            Action::ScoutArea => vec![Value::Int(-2)],
             _ => Vec::new(),
         };
         p.resize(5, Value::Int(0));
@@ -908,10 +917,21 @@ impl App {
         if let Action::Tag(t) = a {
             self.state.events.push(Event::Tag(t.clone()));
         }
+        // finding a way is something of its own in the original
+        if matches!(a, Action::Move(_) | Action::MoveToObject(_)) {
+            match self.may_begin(id, "EActionFindPath", a) {
+                Verdict::Go => self.has_done(id, "EActionFindPath", a),
+                no => return no,
+            }
+        }
+        self.may_begin(id, a.name(), a)
+    }
+
+    pub(super) fn may_begin(&mut self, id: u32, name: &str, a: &Action) -> Verdict {
         if !self.hears("OnPreAction") {
             return Verdict::Go;
         }
-        let args = vec![Value::str(a.name()), self.callback(id, a)];
+        let args = vec![Value::str(name), self.callback(id, a)];
         match self.mission_call(Vec3::ZERO, "OnPreAction", args) {
             Some(Value::Int(1)) => Verdict::Skip,
             Some(Value::Int(2)) => Verdict::Clear,
@@ -921,20 +941,42 @@ impl App {
 
     /// `OnPostAction`: this action is done.
     pub(super) fn has_ended(&mut self, id: u32, a: &Action) {
+        self.has_done(id, a.name(), a);
+    }
+
+    pub(super) fn has_done(&mut self, id: u32, name: &str, a: &Action) {
         if self.hears("OnPostAction") {
-            let args = vec![Value::str(a.name()), self.callback(id, a)];
+            let args = vec![Value::str(name), self.callback(id, a)];
             self.mission_call(Vec3::ZERO, "OnPostAction", args);
         }
     }
 
-    /// `OnCheckCommand`: may this command be given?
-    pub(super) fn may_command(&mut self, cmd: &str, caller: i64, target: i64, at: Vec3) -> bool {
-        if !self.hears("OnCheckCommand") {
-            return true;
+    /// `OnAbortAction`: actions that something else came in the way of.
+    pub(super) fn broken_off(
+        &mut self,
+        id: u32,
+        list: impl Fn(&mut App) -> &mut crate::actions::ActionList,
+    ) {
+        for a in std::mem::take(&mut list(self).aborted) {
+            if self.hears("OnAbortAction") {
+                let args = vec![Value::str(a.name()), self.callback(id, &a)];
+                self.mission_call(Vec3::ZERO, "OnAbortAction", args);
+            }
         }
-        let args = self.command_args(cmd, caller, target);
-        self.mission_call(at, "OnCheckCommand", args)
-            .is_none_or(|v| v.truthy() || matches!(v, Value::Void))
+    }
+
+    /// `OnCheckCommand`: may this command be given? And `OnPreCommand`: it is.
+    pub(super) fn may_command(&mut self, cmd: &str, caller: i64, target: i64, at: Vec3) -> bool {
+        ["OnCheckCommand", "OnPreCommand"]
+            .into_iter()
+            .all(|method| {
+                if !self.hears(method) {
+                    return true;
+                }
+                let args = self.command_args(cmd, caller, target);
+                self.mission_call(at, method, args)
+                    .is_none_or(|v| v.truthy() || matches!(v, Value::Void))
+            })
     }
 
     pub(super) fn after_command(&mut self, cmd: &str, caller: i64, target: i64, at: Vec3) {
@@ -995,11 +1037,16 @@ impl App {
         };
         let rating = rating.map_or(1.0, |v| v.as_float()) as f32;
         let efficiency = if won { total * rating } else { 0.0 };
+        self.supervisor.silence();
         let (mut reason, mut comment) = (String::new(), String::new());
         let say = |app: &mut App, method: &str, args| {
             let id = app.mission_call(Vec3::ZERO, method, args)?.as_str();
             // scripts answer UNKNOWN when they don't know either
-            app.texts.get(&id).cloned()
+            let text = app.texts.get(&id).cloned()?;
+            if app.clip_of(&id).is_some() {
+                app.comment(&id, text.clone());
+            }
+            Some(text)
         };
         if won {
             let scoring = Value::new_struct(
@@ -1046,6 +1093,8 @@ impl App {
 
     /// Injured persons, the dead and so on as the map has them.
     pub(super) fn person_as_placed(p: &mut Person, start: &oe_formats::e4m::PersonStart) {
+        p.health.drain = start.drain;
+        p.health.gain = start.gain;
         match start.state {
             1 | 2 => p.health.injure(start.life.clamp(MAX_LIFE * 0.05, MAX_LIFE)),
             3 => {
@@ -1170,10 +1219,14 @@ impl App {
                 r.briefing = false;
             }
         } else if again {
+            self.again = true;
             self.start_loading(&ctx, &map, &title);
         } else if let (true, Some(next)) = (onward, next) {
             self.start_round(&ctx, next);
         } else if menu {
+            if run.info.last && run.outcome.as_ref().is_some_and(|o| o.won) {
+                self.show_film("Video/outro.mpg");
+            }
             self.run = None;
             self.screen = Screen::Campaign;
         }

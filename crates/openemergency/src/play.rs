@@ -3,6 +3,8 @@
 //!
 //! - `sel <what>` selects a unit, `add <what>` one more, `out` lets a crew
 //!   get out, `crew` selects everybody on foot nearby;
+//! - `cam <x>,<y>,<far>,<turn>` moves the camera by that much; the picture
+//!   at the end is taken from there,
 //! - `cmd <command> [<what>]` gives an order, `click <what>` is a right
 //!   click there, `ground <x>,<y>` one on the ground, from the selection;
 //! - `wait <seconds>`, `list` shows the orders there are, `state [<what>]`
@@ -71,6 +73,13 @@ impl App {
             let id = i.object.or(i.repairs.first().copied());
             let [x, y] = i.at;
             return Some((id.map_or(FLOOR_ID, i64::from), Vec3::new(x, y, 0.0)));
+        }
+        // whoever needs a doctor most nearby
+        if what == "patient" {
+            let hurt = self.persons.iter().filter(|p| p.is_down() && p.role != 2);
+            let far = |p: &&Person| p.position.distance(from);
+            let p = hurt.min_by(|a, b| far(a).total_cmp(&far(b)))?;
+            return Some((p.id as i64, p.center()));
         }
         let what = what.to_lowercase();
         let named = |n: &str| n.eq_ignore_ascii_case(&what);
@@ -141,6 +150,20 @@ impl App {
                 v.actions.current_name(), v.actions.queue.len(),
                 inside.join(","), lit(&v.script.children), v.energy, v.wreck,
                 v.next, v.path.len(), v.path.get(v.next).map(|p| p.round()), v.held, v.squeeze, v.installed
+            );
+        }
+        let object = usize::try_from(id - crate::fire::OBJECT_ID_BASE as i64);
+        let houses = self.world.as_ref().map_or(&[][..], |w| &w.houses[..]);
+        let at = houses.iter().position(|h| object == Ok(h.object));
+        if let Some((n, h)) = at.map(|n| (n, &houses[n])) {
+            let door = |d: &oe_assets::house::HouseDoor| (d.child, d.entrance, d.center.round());
+            return format!(
+                "house {id} open {} locked {} accessible {} entrance {:?} doors {:?}",
+                self.open_houses.contains(&n),
+                self.locks.houses.contains(&n),
+                h.accessible,
+                h.entrance,
+                h.doors.iter().map(door).collect::<Vec<_>>()
             );
         }
         if let Some(p) = self.persons.iter().find(|p| p.id as i64 == id) {
@@ -411,6 +434,9 @@ impl App {
             if let Some((t, _)) = self.toast.take() {
                 println!("  [{t}]");
             }
+            for t in self.supervisor.heard() {
+                println!("  supervisor: [{t}]");
+            }
         }
     }
 
@@ -422,6 +448,12 @@ impl App {
                 String::new()
             }
             "sel" | "add" => {
+                if rest == "none" {
+                    self.selected = None;
+                    self.selected_persons.clear();
+                    self.group.clear();
+                    return String::new();
+                }
                 let Some((id, _)) = self.play_find(rest) else {
                     return "not found".into();
                 };
@@ -555,6 +587,57 @@ impl App {
                 }
             }
             "round" => self.round_state(),
+            // send what was chosen with `menu` to the rallying point
+            "rally" => match (self.placing.take(), self.rally()) {
+                (Some(i), Some(to)) => {
+                    self.order_unit(i, to);
+                    format!("{to}")
+                }
+                _ => "no".into(),
+            },
+            // … or to a place
+            "send" => match (self.play_find(rest), self.placing) {
+                (Some((_, to)), Some(i)) if self.may_send(to) => {
+                    self.placing = None;
+                    self.order_unit(i, to);
+                    String::new()
+                }
+                _ => "no".into(),
+            },
+            "answer" => {
+                self.answer(rest == "yes");
+                String::new()
+            }
+            "goals" => {
+                let l = &mut self.state.lesson;
+                l.goals_hidden = !l.goals_hidden && !l.goals_locked;
+                String::new()
+            }
+            "home" => {
+                self.look_home();
+                String::new()
+            }
+            // press a button of the bar: `bar cmd:Aim`
+            "bar" => {
+                self.slot_clicked(rest);
+                String::new()
+            }
+            // move the camera: ground x, y, height, turn
+            "cam" => {
+                let n: Vec<f32> = rest
+                    .split(',')
+                    .filter_map(|n| n.trim().parse().ok())
+                    .collect();
+                if let [x, y, far, turn] = n[..] {
+                    self.camera.target += Vec3::new(x, y, 0.0);
+                    self.camera.distance += far;
+                    self.camera.yaw += turn.to_radians();
+                    self.test_view = Some(self.camera);
+                }
+                let c = &self.camera;
+                let (far, yaw) = (c.distance, c.yaw.to_degrees());
+                format!("at {} from {far:.0} cm, turned {yaw:.0}", c.target.round())
+            }
             "save" => {
                 self.save_game(rest);
                 format!("as {rest}")
@@ -677,6 +760,9 @@ impl App {
             "menu" => {
                 let named = |u: &UnitEntry| u.name.eq_ignore_ascii_case(rest);
                 self.placing = self.catalog.iter().position(named);
+                if rest.starts_with("btn") {
+                    self.hud.menu = Some(rest.to_string());
+                }
                 String::new()
             }
             "order" => {

@@ -59,7 +59,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Road blocks: fetch, set up, pick up again; traffic stops and turns around | ✅ |
 | Vehicles are damaged by fire and can be repaired | ✅ |
 | Officers can hold up passers-by and cars, redirect traffic and send people away | ✅ |
-| Weapons: draw, holster, shoot; flash grenade; negotiating | ✅ (grenade and negotiating not tried in play yet) |
+| Weapons: draw, holster, shoot; flash grenade; negotiating | ✅ |
 | Tow truck: load wrecks and broken-down vehicles, unload them | ✅ |
 | Vertex animations: turning rotors, support legs | ✅ |
 | Helicopters: fly, follow, land on free ground | ✅ |
@@ -77,6 +77,8 @@ extinguishers, with the game's own flame and smoke effects.
 | Rescue dogs, jump pads, dragging things out of the way | ✅ |
 | Crane (lift and put down wrecks and containers), bulldozer on its truck (flatten, carry) | ✅ |
 | Divers, drowning people | ✅ |
+| Films (MPEG-1): before the missions, on screens in the world, and the supervisor who talks to you (a mod's clips too) | ✅ |
+| The training (tutorial), from the first click to the last shot | ✅ |
 | Flotsam, cars that fell into the water, breaking open doors | ⏳ |
 | Sound: the map's ambience, sirens (also a mod's own siren scripts), radio calls, alarm sounds; volume in Options | 🚧 only tested with made-up sound files |
 | 112 Egmond's own stretcher, with its scripts and models | ✅ |

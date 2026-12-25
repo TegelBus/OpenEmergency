@@ -35,6 +35,8 @@ pub struct HudState {
     /// The vehicle menu of this department is open (instead of commands).
     pub menu: Option<String>,
     pub page: usize,
+    /// The equipment somebody can take is shown instead of the commands.
+    pub equipment: bool,
     /// The group button is down: 1–6 store the selection.
     pub group_store: bool,
     /// Radar filters: fires, injured, persons, vehicles.
@@ -224,7 +226,18 @@ impl App {
                 ));
             }
         } else {
-            for (name, icon) in self.available_commands() {
+            // what can be taken from a vehicle is behind a button of its own
+            let (gear, all): (Vec<_>, Vec<_>) = self
+                .available_commands()
+                .into_iter()
+                .partition(|(name, _)| self.takes_gear(name));
+            self.hud.equipment &= !gear.is_empty();
+            if !gear.is_empty() {
+                let tex = self.command_icon(&ctx, "get");
+                slots.push(("cmd:GetEquipment".into(), tex, self.hud.equipment));
+            }
+            let open = self.hud.equipment;
+            for (name, icon) in if open { gear } else { all } {
                 let tex = self.command_icon(&ctx, &icon);
                 let on = self.targeting.as_deref() == Some(name.as_str());
                 slots.push((format!("cmd:{name}"), tex, on));
@@ -252,6 +265,7 @@ impl App {
         let groups_filled: Vec<bool> = self.groups.iter().map(|g| !g.is_empty()).collect();
         let catalog_names: Vec<String> = self.catalog.iter().map(|u| u.name.clone()).collect();
         let icon_content = &self.icon_content;
+        let closed = &self.state.lesson.closed;
         let clicks = hud::draw_any(
             modern,
             ui,
@@ -294,7 +308,13 @@ impl App {
                 match id {
                     "btnFireDept" | "btnPolice" | "btnAmbulance" | "btnTHW" => {
                         st.on = menu.as_deref() == Some(id);
-                        st.disabled = !has_dept.contains(&id);
+                        let name = match id {
+                            "btnFireDept" => "fire",
+                            "btnPolice" => "police",
+                            "btnAmbulance" => "ambulance",
+                            _ => "tec",
+                        };
+                        st.disabled = !has_dept.contains(&id) || closed.contains(name);
                     }
                     "btnGroup" => st.on = self.hud.group_store,
                     "btnSpeed0" => st.on = speed == 0,
@@ -340,6 +360,13 @@ impl App {
                 st
             },
         );
+        let shown: Vec<String> = slots
+            .iter()
+            .skip(page * 20)
+            .take(20)
+            .map(|s| s.0.clone())
+            .collect();
+        self.attention_in_bar(ui, d, place, &shown);
         // mouse wheel over the buttons: next / previous page
         if clicks.hovered.iter().any(|h| h.starts_with("button")) && pages > 1 {
             let wheel = ui.input(|i| i.smooth_scroll_delta.y);
@@ -394,7 +421,15 @@ impl App {
         }
     }
 
-    fn slot_clicked(&mut self, key: &str) {
+    /// Is this a command to take equipment from a vehicle?
+    fn takes_gear(&mut self, name: &str) -> bool {
+        match (&self.commands, &mut self.consts) {
+            (Some(c), Some(k)) => c.get(name).is_some_and(|d| d.takes_gear(k)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn slot_clicked(&mut self, key: &str) {
         if let Some(i) = key
             .strip_prefix("unit:")
             .and_then(|n| n.parse::<usize>().ok())
@@ -406,8 +441,14 @@ impl App {
             };
             return;
         }
+        if key == "cmd:GetEquipment" {
+            self.hud.equipment = !self.hud.equipment;
+            self.hud.page = 0;
+            return;
+        }
         if let Some(name) = key.strip_prefix("cmd:") {
             let name = name.to_string();
+            self.hud.equipment = false;
             let self_exec = match (&self.commands, &mut self.consts) {
                 (Some(c), Some(k)) => c.get(&name).is_some_and(|d| d.self_execute(k)),
                 _ => false,

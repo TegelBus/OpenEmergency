@@ -162,6 +162,124 @@ pub struct Opened {
     pub placing: Option<String>,
     /// The command waiting for a target.
     pub command: Option<String>,
+    /// The supervisor is speaking.
+    pub comment: bool,
+    /// How many people sit in the vehicle about to be ordered.
+    pub crew: i64,
+    /// The commands to take equipment are shown.
+    pub equipment: bool,
+}
+
+/// What a script that teaches the game shows and forbids.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lesson {
+    pub on: bool,
+    /// Id of the text that says what to do.
+    pub instruction: Option<String>,
+    /// Buttons that draw attention: `fire`, `goals`, `unit:rw`, `cmd:aim`…
+    pub blink: BTreeSet<String>,
+    /// Departments that can't be opened.
+    pub closed: BTreeSet<String>,
+    /// The list of goals is folded in, and has to stay as it is.
+    pub goals_hidden: bool,
+    pub goals_locked: bool,
+    /// A question with two answers, and what the answer was.
+    pub question: Option<String>,
+    pub answer: Option<bool>,
+    pub no_moving: bool,
+    pub no_zoom: bool,
+    pub no_turning: bool,
+    /// Nothing can be selected.
+    pub hands_off: bool,
+    pub one_at_a_time: bool,
+    pub no_hud: bool,
+    /// The camera may leave the map.
+    pub past_borders: bool,
+}
+
+impl Lesson {
+    /// Draw attention to a button, or stop doing that.
+    pub fn blink(&mut self, what: String, on: bool) {
+        if on {
+            self.blink.insert(what);
+        } else {
+            self.blink.remove(&what);
+        }
+    }
+
+    /// Only this one of its kind, or none (`-1` in scripts).
+    fn blink_only(&mut self, kind: &str, name: &str) {
+        self.blink.retain(|b| !b.starts_with(kind));
+        if !matches!(name, "" | "-1") {
+            self.blink.insert(format!("{kind}{}", name.to_lowercase()));
+        }
+    }
+
+    /// `ScriptInterface::…` that changes what is on screen; `None` when it is
+    /// not about that.
+    pub fn command(&mut self, name: &str, first: &str, on: bool) -> Option<()> {
+        let key = |kind: &str| format!("{kind}{}", first.to_lowercase());
+        let yes = first != "0";
+        match name {
+            "EnableTutorialMode" => {
+                self.on = true;
+                self.goals_hidden = true;
+            }
+            "DisableTutorialMode" => *self = Lesson::default(),
+            "ShowTutorialInstruction" => self.instruction = Some(first.to_string()),
+            "CloseTutorialInstruction" => self.instruction = None,
+            "BlinkNavigatorObjectivesButton" => self.blink("goals".into(), yes),
+            "BlinkNavigatorFireDepartmentButton" => self.blink("fire".into(), yes),
+            "BlinkNavigatorAmbulanceButton" => self.blink("ambulance".into(), yes),
+            "BlinkNavigatorPoliceButton" => self.blink("police".into(), yes),
+            "BlinkNavigatorTechnicalServiceButton" | "BlinkNavigatorTHWButton" => {
+                self.blink("tec".into(), yes)
+            }
+            "BlinkFireDepartmentVehicle" | "BlinkAmbulanceVehicle" | "BlinkPoliceVehicle" => {
+                self.blink(key("unit:"), on)
+            }
+            "BlinkCrewButton" => self.blink(key("crew:"), on),
+            "BlinkSendVehicleButton" => self.blink("send".into(), yes),
+            "BlinkSendVehicleTargetButton" => self.blink("target".into(), yes),
+            "BlinkActionButton" => self.blink_only("cmd:", first),
+            "BlinkEquipmentButton" => self.blink_only("equ:", first),
+            "EnableNavigatorFireDepartmentButton" => self.close("fire", !yes),
+            "EnableNavigatorAmbulanceButton" => self.close("ambulance", !yes),
+            "EnableNavigatorPoliceButton" => self.close("police", !yes),
+            "EnableNavigatorTechnicalServiceButton" => self.close("tec", !yes),
+            "LockObjectivesWindow" => self.goals_locked = true,
+            "UnlockObjectivesWindow" => self.goals_locked = false,
+            "ShowNotice" => {
+                self.question = Some(first.to_string());
+                self.answer = None;
+            }
+            "HideNavigator" | "HideInterface" => self.no_hud = true,
+            "ShowNavigator" | "ShowInterface" => self.no_hud = false,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn close(&mut self, department: &str, closed: bool) {
+        if closed {
+            self.closed.insert(department.to_string());
+        } else {
+            self.closed.remove(department);
+        }
+    }
+
+    /// `Camera::EnableCamera…` and `Camera::DisableCamera…`
+    pub fn hold_camera(&mut self, name: &str) {
+        let no = name.starts_with("Disable");
+        if name.ends_with("XYMovement") {
+            self.no_moving = no;
+        } else if name.ends_with("ZMovement") {
+            self.no_zoom = no;
+        } else if name.ends_with("Rotation") {
+            self.no_turning = no;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -207,9 +325,10 @@ pub struct MissionState {
     /// Paths to run away along.
     pub escape: BTreeMap<u32, usize>,
     pub fleeing: BTreeSet<u32>,
+    pub lesson: Lesson,
     #[serde(skip)]
     pub opened: Opened,
-    /// Units on their way after being ordered.
+    /// Units that were just ordered.
     pub coming: Vec<u32>,
     /// Things that contaminate whoever comes this near.
     pub poison: BTreeMap<i64, f32>,

@@ -163,12 +163,16 @@ pub struct Ring {
 /// Everything that changes from frame to frame.
 #[derive(Clone, Default)]
 pub struct FrameScene {
+    /// The picture of a film, and the file name of the texture it is on.
+    pub film: Option<(String, Arc<oe_formats::mpeg::Picture>)>,
     pub dynamic: Vec<DynamicModel>,
     pub skinned: Vec<SkinnedModel>,
     pub coronas: Vec<Corona>,
     pub pools: Vec<Pool>,
     /// Lit windows: colour and corners.
     pub panes: Arc<Vec<(Vec3, Vec<Vec3>)>>,
+    /// Sheets that make what is below them lighter.
+    pub veils: Arc<Vec<(Vec3, Vec<Vec3>)>>,
     /// The same of traffic lights, which change all the time.
     pub signals: Arc<Vec<(Vec3, Vec<Vec3>)>>,
     /// Pictures for the pools, by file name.
@@ -232,6 +236,10 @@ pub struct WorldRenderer {
     /// per model: (transform, bounding sphere) of each instance
     instances: Vec<Vec<(Mat4, Vec4, oe_assets::house::Show, usize)>>,
     /// model textures, shared between surfaces and models
+    /// Textures of models by file name, for films.
+    by_name: HashMap<String, glow::Texture>,
+    /// The picture of a film that is on its texture now.
+    shown: Option<Arc<oe_formats::mpeg::Picture>>,
     textures: HashMap<usize, glow::Texture>,
     /// GPU copies of dynamic models, keyed by the asset's address (the Arc
     /// is kept so the address stays unique)
@@ -247,7 +255,7 @@ pub struct WorldRenderer {
     lamplight: Option<LightMap>,
     lamplight_tried: bool,
     /// Lit windows, and the list they were made from.
-    panes: [Option<(usize, Option<Mesh>)>; 2],
+    panes: [Option<(usize, Option<Mesh>)>; 3],
     post: Option<crate::post::PostFx>,
     post_tried: bool,
     anisotropy: Option<f32>,
@@ -908,6 +916,8 @@ impl WorldRenderer {
             water: None,
             instances: Vec::new(),
             textures: HashMap::new(),
+            by_name: HashMap::new(),
+            shown: None,
             dynamic: HashMap::new(),
             scratch: None,
             particle_textures: Vec::new(),
@@ -916,7 +926,7 @@ impl WorldRenderer {
             shadow_tried: false,
             lamplight: None,
             lamplight_tried: false,
-            panes: [None, None],
+            panes: [None, None, None],
             post: None,
             post_tried: false,
             anisotropy,
@@ -952,6 +962,7 @@ impl WorldRenderer {
         for (m, _) in self.decals.drain(..) {
             delete_mesh(gl, &m);
         }
+        self.by_name.clear();
         for (_, t) in self.textures.drain() {
             gl.delete_texture(t);
         }
@@ -969,12 +980,12 @@ impl WorldRenderer {
             .any(|e| e.contains("texture_compression_s3tc"));
 
         // Terrain: every grid cell that overlaps the map border.
-        let b = world.map.bounds();
+        let b = world.map.shown();
         let mut tile_textures: HashMap<usize, glow::Texture> = HashMap::new();
         for row in 0..GRID {
             for col in 0..GRID {
                 let cb = GroundTexture::cell_bounds(col, row);
-                if cb[2] < b[0] || cb[0] > b[3] || cb[3] < b[1] || cb[1] > b[4] {
+                if cb[2] < b[0] || cb[0] > b[2] || cb[3] < b[1] || cb[1] > b[3] {
                     continue;
                 }
                 let (v, i) = terrain_cell_mesh(world, col, row);
@@ -1033,11 +1044,14 @@ impl WorldRenderer {
             };
             let texture = s.texture.as_ref().and_then(|t| {
                 let key = Arc::as_ptr(t) as usize;
+                let name = s.texture_name.rsplit(['/', '\\']).next();
+                let name = name.unwrap_or_default().to_lowercase();
                 if let Some(gt) = self.textures.get(&key) {
                     return Some(*gt);
                 }
                 let gt = upload_rgba(gl, t, glow::REPEAT, self.anisotropy)?;
                 self.textures.insert(key, gt);
+                self.by_name.insert(name, gt);
                 Some(gt)
             });
             out.push(GpuSurface {
@@ -1047,6 +1061,32 @@ impl WorldRenderer {
             });
         }
         out
+    }
+
+    /// Put the picture of a film on its texture.
+    unsafe fn show_picture(&mut self, gl: &glow::Context, scene: &FrameScene) {
+        let Some((name, p)) = &scene.film else { return };
+        let Some(texture) = self.by_name.get(name) else {
+            return;
+        };
+        if self.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, p)) {
+            return;
+        }
+        gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            p.width as i32,
+            p.height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&p.rgba)),
+        );
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        self.shown = Some(p.clone());
     }
 
     unsafe fn ensure_dynamic(&mut self, gl: &glow::Context, scene: &FrameScene) {
@@ -1322,11 +1362,16 @@ impl WorldRenderer {
         gl.polygon_offset(-2.0, -4.0);
         // black panes are to be seen through
         gl.enable(glow::BLEND);
-        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_COLOR);
+        match kind {
+            2 => gl.blend_func(glow::DST_COLOR, glow::ONE),
+            _ => gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_COLOR),
+        }
+        gl.depth_mask(kind != 2);
         gl.bind_vertex_array(Some(m.vao));
         gl.draw_elements(glow::TRIANGLES, m.count, glow::UNSIGNED_INT, 0);
         gl.disable(glow::BLEND);
         gl.disable(glow::POLYGON_OFFSET_FILL);
+        gl.depth_mask(true);
     }
 
     pub fn paint(
@@ -1343,6 +1388,7 @@ impl WorldRenderer {
                 self.ready = true;
             }
             self.ensure_dynamic(gl, scene);
+            self.show_picture(gl, scene);
             if opts.shadows && !self.shadow_tried {
                 self.shadow_tried = true;
                 self.shadow = create_shadow_map(gl, 2048);
@@ -1576,11 +1622,18 @@ impl WorldRenderer {
             }
 
             // objects and vehicles
+            // like the original: what has two sides is modelled twice
+            gl.enable(glow::CULL_FACE);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
             self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
+            gl.disable(glow::CULL_FACE);
 
             let glow = if enhanced { 1.3 } else { 1.0 };
             self.draw_panes(gl, 0, &scene.panes, glow);
             self.draw_panes(gl, 1, &scene.signals, glow);
+            let veil = if enhanced { 2.2 } else { 1.0 };
+            self.draw_panes(gl, 2, &scene.veils, veil);
             gl.uniform_1_f32(loc("u_glow").as_ref(), glow);
 
             // water, blended over everything below it

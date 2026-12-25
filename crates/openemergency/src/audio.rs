@@ -133,6 +133,8 @@ fn decode(data: Arc<[u8]>) -> Result<impl Source<Item = f32> + Send, String> {
     let len = data.len() as u64;
     let hint = if data.starts_with(b"OggS") {
         "ogg"
+    } else if data.first() == Some(&0xff) {
+        "mp2"
     } else {
         "wav"
     };
@@ -247,6 +249,18 @@ impl Audio {
         };
         self.samples.insert(clean, data.clone());
         data
+    }
+
+    /// The sound of a film (MPEG layer II). Dropping it stops it.
+    pub fn film(&mut self, data: Arc<[u8]>) -> Option<Sink> {
+        if !self.open() {
+            return None;
+        }
+        let source = decode(data).map_err(|e| eprintln!("film: {e}")).ok()?;
+        let sink = Sink::connect_new(self.stream.as_ref()?.mixer());
+        sink.set_volume(self.volume);
+        sink.append(source);
+        Some(sink)
     }
 
     fn new_id(&mut self) -> i64 {

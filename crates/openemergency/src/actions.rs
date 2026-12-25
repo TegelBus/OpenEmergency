@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
+    /// Ask somebody what they know.
+    Ask(u32),
     /// Go to a point.
     Move(Vec2),
     /// Lay a pontoon bridge at this place of the map.
@@ -71,6 +73,8 @@ pub enum Action {
     /// Animation for a moment; "none" goes back to normal.
     #[serde(with = "crate::names")]
     SwitchAnim(crate::names::Name),
+    /// One that others go on after: for so many seconds, or once.
+    PlayAnim(#[serde(with = "crate::names")] crate::names::Name, f32),
     /// Draw (true) or put away the pistol.
     EquipWeapon(bool),
     Aim(bool),
@@ -176,6 +180,8 @@ pub struct ActionList {
     /// Set when the current action was replaced and the unit must stop
     /// what it was doing.
     pub interrupted: bool,
+    /// What was broken off, for the scripts to hear about.
+    pub aborted: Vec<Action>,
 }
 
 impl ActionList {
@@ -196,9 +202,7 @@ impl ActionList {
         match mode {
             Push::NewList => {
                 self.queue.clear();
-                if self.current.take().is_some() {
-                    self.interrupted = true;
-                }
+                self.break_off();
                 self.queue.push_back(action);
             }
             Push::Append => self.queue.push_back(action),
@@ -211,9 +215,7 @@ impl ActionList {
                 .queue
                 .insert(self.queue.len().saturating_sub(1), action),
             Push::ReplaceFirst => {
-                if self.current.take().is_some() {
-                    self.interrupted = true;
-                }
+                self.break_off();
                 self.queue.push_front(action);
             }
         }
@@ -221,8 +223,13 @@ impl ActionList {
 
     pub fn clear(&mut self) {
         self.queue.clear();
-        if self.current.take().is_some() {
+        self.break_off();
+    }
+
+    fn break_off(&mut self) {
+        if let Some(a) = self.current.take() {
             self.interrupted = true;
+            self.aborted.push(a);
         }
     }
 
@@ -257,6 +264,7 @@ impl Action {
             Action::EnterCar(_) => "EActionEnterCar",
             Action::LeaveCar => "EActionLeaveCar",
             Action::Wait(_) => "EActionWait",
+            Action::Ask(_) => "EActionAskPerson",
             Action::TurnTo(_) | Action::TurnToObject(_) => "EActionTurnTo",
             Action::ReturnToBase => "EActionReturnToBase",
             Action::LightOn(_) => "EActionLightOn",
@@ -282,11 +290,12 @@ impl Action {
             Action::ScoutHouse(_) => "EActionScout",
             Action::LetDownEngineer => "EActionLetDownEngineer",
             Action::LiftWithRope(_) => "EActionLiftWithRope",
-            Action::ScoutArea => "EActionScoutArea",
+            Action::ScoutArea => "EActionScout",
             Action::Use(_) => "EActionUse",
             Action::Repair(_) => "EActionRepair",
             Action::Halt(_) => "EActionHalt",
             Action::SwitchAnim(_) => "EActionSwitchAnim",
+            Action::PlayAnim(..) => "EActionInterruptAnim",
             Action::EquipWeapon(_) => "EActionEquipWeapon",
             Action::Aim(_) => "EActionPrepareAim",
             Action::Shoot(_) => "EActionShoot",

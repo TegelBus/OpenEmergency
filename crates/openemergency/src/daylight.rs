@@ -166,6 +166,19 @@ pub struct Lamps {
     coronas: Vec<Burning<Corona>>,
     /// Lit windows: colour and corners.
     pub panes: Arc<Vec<(Vec3, Vec<Vec3>)>>,
+    /// Sheets over a room, that make all below them lighter.
+    pub veils: Arc<Vec<(Vec3, Vec<Vec3>)>>,
+}
+
+type Panes = Arc<Vec<(Vec3, Vec<Vec3>)>>;
+
+/// The sheets that lie over a whole room, and the other panes.
+fn apart(panes: Vec<(Vec3, Vec<Vec3>)>) -> (Panes, Panes) {
+    let (veils, panes) = panes.into_iter().partition(|(_, p)| {
+        let n = (p[1] - p[0]).cross(p[2] - p[0]);
+        n.z.abs() > 0.9 * n.length() && n.length() > 100_000.0
+    });
+    (Arc::new(veils), Arc::new(panes))
 }
 
 impl Lamps {
@@ -221,7 +234,7 @@ impl Lamps {
             }
             self.put_on(world, lamp, &mut panes);
         }
-        self.panes = Arc::new(panes);
+        (self.veils, self.panes) = apart(panes);
     }
 
     /// Exactly those that `on` says.
@@ -231,7 +244,7 @@ impl Lamps {
         for lamp in world.lamps.iter().filter(|l| on(l)) {
             lamps.put_on(world, lamp, &mut panes);
         }
-        lamps.panes = Arc::new(panes);
+        (lamps.veils, lamps.panes) = apart(panes);
         lamps
     }
 

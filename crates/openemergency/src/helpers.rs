@@ -268,8 +268,15 @@ impl App {
         let Some(world) = self.world.clone() else {
             return;
         };
-        for t in &mut self.things.list {
+        let mut full = Vec::new();
+        for t in self.things.list.iter_mut().filter(|t| t.blown < 1.0) {
             t.blown = (t.blown + dt / BLOW_UP).min(1.0);
+            if t.blown >= 1.0 {
+                full.push(t.id);
+            }
+        }
+        for id in full {
+            self.has_done(id, "EActionJumppadBlowup", &Action::Wait(0.0));
         }
         let pads: Vec<(Vec3, Vec3)> = self
             .things

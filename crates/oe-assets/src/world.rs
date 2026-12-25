@@ -783,11 +783,11 @@ pub fn load_world(
     progress(0.92, "Preparing ground");
     let mut ground_mips = HashMap::new();
     if let Some(g) = &ground {
-        let b = map.bounds();
+        let b = map.shown();
         for row in 0..oe_formats::eft::GRID {
             for col in 0..oe_formats::eft::GRID {
                 let cb = GroundTexture::cell_bounds(col, row);
-                if cb[2] < b[0] || cb[0] > b[3] || cb[3] < b[1] || cb[1] > b[4] {
+                if cb[2] < b[0] || cb[0] > b[2] || cb[3] < b[1] || cb[1] > b[3] {
                     continue;
                 }
                 if let Some(t) = g.tile_at(col, row) {

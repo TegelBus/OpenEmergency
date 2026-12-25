@@ -73,6 +73,9 @@ pub fn decode_texture(data: &[u8], name: &str) -> Result<Texture, String> {
     if data.starts_with(b"DDS ") {
         return decode_dds(data);
     }
+    if name.to_lowercase().ends_with(".tex") {
+        return decode_tex(data);
+    }
     let format = image::guess_format(data).ok().or_else(|| {
         let ext = name.rsplit('.').next()?.to_lowercase();
         image::ImageFormat::from_extension(ext)
@@ -85,6 +88,29 @@ pub fn decode_texture(data: &[u8], name: &str) -> Result<Texture, String> {
     .to_rgba8();
     let (w, h) = img.dimensions();
     Ok(Texture::new(w, h, img.into_raw()))
+}
+
+/// Width, height, a short header with the bits per pixel, and the picture
+/// from the top left, blue first.
+fn decode_tex(data: &[u8]) -> Result<Texture, String> {
+    const HEADER: usize = 19;
+    let [w0, w1, h0, h1, ..] = data else {
+        return Err("empty texture".into());
+    };
+    let (width, height) = (
+        u16::from_le_bytes([*w0, *w1]),
+        u16::from_le_bytes([*h0, *h1]),
+    );
+    let bytes = data.get(11).map_or(0, |b| *b as usize / 8);
+    let count = width as usize * height as usize;
+    let body = data.get(HEADER..HEADER + count * bytes);
+    let body = body.filter(|b| !b.is_empty() && (bytes == 3 || bytes == 4));
+    let body = body.ok_or("not a texture this program knows")?;
+    let rgba = body
+        .chunks_exact(bytes)
+        .flat_map(|p| [p[2], p[1], p[0], if bytes == 4 { p[3] } else { 255 }])
+        .collect();
+    Ok(Texture::new(width as u32, height as u32, rgba))
 }
 
 fn u32_at(d: &[u8], o: usize) -> u32 {
