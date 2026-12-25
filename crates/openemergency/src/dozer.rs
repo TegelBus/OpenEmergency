@@ -228,9 +228,7 @@ impl App {
         v.speed = 0.0;
         // the lists are in use: it goes with the next step
         v.leaving = true;
-        if self.selected == Some(id) {
-            self.selected = Some(target);
-        }
+        self.select_instead(id, target);
         false
     }
 

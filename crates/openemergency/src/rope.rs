@@ -140,7 +140,9 @@ impl App {
                         p.patient = Some(who) == load;
                     }
                 }
-                self.selected_persons.retain(|p| Some(*p) != load);
+                if let Some(load) = load {
+                    self.deselect(load);
+                }
             }
             self.vehicles[vi].rope = (!done).then_some(r);
         }

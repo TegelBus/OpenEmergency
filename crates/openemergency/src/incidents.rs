@@ -598,7 +598,7 @@ impl App {
                 i.open().then_some(at)
             }
             Kind::Earthquake => {
-                let at = self.camera.target.truncate();
+                let at = self.an_eye();
                 let quake = e.tag == "EFPEarthquake";
                 let sound = match quake {
                     true => "earthquake.wav",

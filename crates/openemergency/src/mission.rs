@@ -333,6 +333,12 @@ pub struct MissionState {
     /// Until the fire plane has water again, seconds.
     #[serde(default)]
     pub plane_wait: f32,
+    /// Whose units are whose; those not in here are the host's.
+    #[serde(default)]
+    pub owners: BTreeMap<u32, u8>,
+    /// More than one player.
+    #[serde(default)]
+    pub together: bool,
     /// A mission of the campaign, not free play.
     pub running: bool,
     pub timers: Vec<Timer>,

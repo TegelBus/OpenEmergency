@@ -65,6 +65,8 @@ mod lessons;
 mod news;
 #[path = "play.rs"]
 mod play;
+#[path = "players.rs"]
+pub mod players;
 #[path = "rarities.rs"]
 mod rarities;
 #[path = "rope.rs"]
@@ -188,6 +190,12 @@ pub struct App {
     selected: Option<u32>,
     persons: Vec<Person>,
     selected_persons: Vec<u32>,
+    /// Who sits here, or whose order is carried out right now.
+    player: u8,
+    /// The others who play along.
+    seats: Vec<players::Seat>,
+    /// An order is being given.
+    ordering: bool,
     personnel: Vec<UnitEntry>,
     person_assets: HashMap<String, Option<Arc<PersonAsset>>>,
     animations: oe_assets::person::AnimationCache,
@@ -401,6 +409,9 @@ impl App {
             selected: None,
             persons: Vec::new(),
             selected_persons: Vec::new(),
+            player: 0,
+            seats: Vec::new(),
+            ordering: false,
             personnel: Vec::new(),
             person_assets: HashMap::new(),
             animations: Default::default(),
@@ -1367,6 +1378,7 @@ impl App {
     fn start_session(&mut self, ctx: &egui::Context) {
         self.vehicles.clear();
         self.selected = None;
+        self.seats.clear();
         self.persons.clear();
         self.selected_persons.clear();
         self.person_assets.clear();
@@ -1716,6 +1728,9 @@ impl App {
         self.selected = Some(v.id);
         self.selected_persons.clear();
         let vid = v.id;
+        if self.player != 0 {
+            self.state.owners.insert(vid, self.player);
+        }
         self.vehicles.push(v);
         self.create_crew(vid);
         if self.in_mission() {
@@ -2033,10 +2048,7 @@ impl App {
             return None;
         };
         let mut requests = Requests::default();
-        let mut selected: Vec<i64> = self.selected_persons.iter().map(|&i| i as i64).collect();
-        if let Some(v) = self.selected {
-            selected.push(v as i64);
-        }
+        let selected = self.selected_by_all();
         let mut fires = std::mem::replace(&mut self.fires, crate::fire::Fires::empty());
         let view = self.view();
         let texts = self.texts.clone();
@@ -2161,7 +2173,7 @@ impl App {
         }
         for (id, on) in requests.select {
             if let Ok(id) = u32::try_from(id) {
-                self.select_also(id, on);
+                self.script_selects(id, on);
             }
         }
         if depth > 8 {
@@ -2481,103 +2493,6 @@ impl App {
         );
         ids.extend(self.selected_persons.iter().copied());
         ids
-    }
-
-    /// Carry out `command` for every selected unit that has it.
-    fn run_command(&mut self, command: &str, target: Option<i64>, command_pos: Vec3) -> bool {
-        let mut done = false;
-        for id in self.selected_ids() {
-            if !self
-                .unit_commands(id)
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(command))
-            {
-                continue;
-            }
-            let caller = id as i64;
-            let target = target.unwrap_or(caller);
-            let child = self.clicked_door(target);
-            let ok = self
-                .with_scripts(command_pos, |c, w| {
-                    let engine = c
-                        .get(command)
-                        .is_some_and(|d| d.engine_allows(caller, w) && d.engine_target(target, w));
-                    if !engine || !c.check_possible(command, caller, w) {
-                        return false;
-                    }
-                    c.check_target(command, caller, target, child, w)
-                })
-                .unwrap_or(false)
-                && self.may_command(command, caller, target, command_pos);
-            if !ok && self.hose_first(id, target, command_pos).unwrap_or(false) {
-                done = true;
-                continue;
-            }
-            if ok {
-                self.with_scripts(command_pos, |c, w| {
-                    c.push_actions(command, caller, target, child, w)
-                });
-                self.after_command(command, caller, target, command_pos);
-            }
-            done |= ok;
-        }
-        done
-    }
-
-    /// Right-click: each selected unit does the best command for the target.
-    fn default_command(&mut self, target: i64, command_pos: Vec3) -> bool {
-        let mut any = false;
-        let child = self.clicked_door(target);
-        for id in self.selected_ids() {
-            let names = match &self.commands {
-                Some(c) => script_host::by_priority(c, &self.unit_commands(id)),
-                None => return false,
-            };
-            if names.is_empty() {
-                continue;
-            }
-            let caller = id as i64;
-            // who can put out the fire does that; the door is for going in
-            let burns = self.fires.is_burning(target) && child == 0;
-            if burns {
-                // nobody walks into a burning house with a loose hose
-                if let Some(ok) = self.hose_first(id, target, command_pos) {
-                    any |= ok;
-                    continue;
-                }
-            }
-            let found = self
-                .with_scripts(command_pos, |c, w| {
-                    let mut fits = c.fitting(&names, caller, target, child, w);
-                    // less than nothing: only when it is asked for
-                    fits.retain(|f| f.0 >= 0);
-                    if burns {
-                        fits.sort_by_key(|f| !c.get(&f.1).is_some_and(|d| d.for_fires(w.consts)));
-                    }
-                    let (rank, first) = fits.first()?;
-                    // with the shears in hand a wreck is for cutting open,
-                    // not for the extinguisher it has on board
-                    let held = w.equipment_of(caller);
-                    let work = match held != 0 && c.get(first)?.takes_gear(w.consts) {
-                        true => fits.iter().find(|f| {
-                            f.0 == *rank && c.get(&f.1).is_some_and(|d| d.works_with(held))
-                        }),
-                        false => None,
-                    };
-                    Some(work.map_or(first, |f| &f.1).clone())
-                })
-                .flatten();
-            let Some(name) = found else { continue };
-            let name = &name;
-            if self.may_command(name, caller, target, command_pos) {
-                self.with_scripts(command_pos, |c, w| {
-                    c.push_actions(name, caller, target, child, w)
-                });
-                self.after_command(name, caller, target, command_pos);
-                any = true;
-            }
-        }
-        any
     }
 
     /// Step every unit's action list.
@@ -3161,7 +3076,7 @@ impl App {
                             self.persons[pi].outdoors();
                             self.persons[pi].stop();
                             self.persons[pi].in_water = false;
-                            self.selected_persons.retain(|x| *x != pid);
+                            self.deselect(pid);
                         }
                     }
                 }
@@ -3615,7 +3530,7 @@ impl App {
                 self.use_door(vid, crate::vdoors::PERSON, from);
                 self.persons[pi].in_vehicle = Some(vid);
                 self.persons[pi].task = Task::Idle;
-                self.selected_persons.retain(|id| *id != pid);
+                self.deselect(pid);
             } else {
                 self.persons[pi].task = Task::Idle;
             }
@@ -3655,11 +3570,10 @@ impl App {
         self.persons
             .retain(|p| !p.in_vehicle.is_some_and(|v| gone.contains(&v)));
         self.vehicles.retain(|v| !gone.contains(&v.id));
-        if self.vehicles.len() != before
-            && !self.vehicles.iter().any(|v| Some(v.id) == self.selected)
-        {
-            self.selected = None;
+        if self.vehicles.len() != before {
+            self.forget_gone_vehicles();
         }
+        self.tidy_seats();
         if let Some((_, age)) = &mut self.order_marker {
             *age += dt;
             if *age > 1.2 {

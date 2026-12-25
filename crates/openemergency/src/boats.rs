@@ -111,9 +111,7 @@ impl App {
         }
         self.vehicles[vi].boat_gone = false;
         self.vehicles[vi].leaving = false;
-        if self.selected == Some(boat) {
-            self.selected = None;
-        }
+        self.deselect(boat);
         // the lists are in use: it goes with the next step
         if let Some(b) = self.vehicles.iter_mut().find(|b| b.id == boat) {
             b.stop();

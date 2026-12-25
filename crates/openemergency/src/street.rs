@@ -1372,7 +1372,7 @@ impl App {
     /// itself: when all is over there, and not before the player's eyes.
     fn clear_wrecks(&mut self, dt: f32) {
         let mut gone = Vec::new();
-        let (eye, sight) = (self.camera.target.truncate(), self.camera.distance + 1500.0);
+        let eyes = self.eyes();
         for v in self.vehicles.iter_mut().filter(|v| v.wreck) {
             if self.persons.iter().any(|p| p.trapped_in == Some(v.id)) {
                 continue;
@@ -1383,7 +1383,9 @@ impl App {
                 continue;
             }
             v.waiting += dt;
-            let seen = v.position.distance(eye) < sight;
+            let seen = eyes
+                .iter()
+                .any(|(e, far)| v.position.distance(*e) < far + 1500.0);
             if v.waiting > if seen { 600.0 } else { 90.0 } {
                 gone.push(v.id);
                 // the base has one less

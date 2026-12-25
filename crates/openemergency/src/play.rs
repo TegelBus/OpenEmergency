@@ -590,6 +590,19 @@ impl App {
                 self.run_command(name, target.map(|t| t.0), at).to_string()
             }
             // the same, by the first one that knows this command
+            // `as 1 cmd …`: a step by somebody else who plays along
+            "as" => {
+                let (who, what) = rest.split_once(' ').unwrap_or((rest, "sel"));
+                let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
+                let said = self.as_player(who.parse().unwrap_or(1), |a| a.play_one(verb, rest));
+                let i = self.seats.iter_mut().find(|s| !s.notes.is_empty());
+                let notes = i.map(|s| std::mem::take(&mut s.notes)).unwrap_or_default();
+                format!("{said} {notes:?}")
+            }
+            "owner" => match self.play_find(rest) {
+                Some((id, _)) => format!("player {}", self.owner_of(id as u32)),
+                None => "not found".into(),
+            },
             "any" => {
                 let name = rest.split(' ').next().unwrap_or_default();
                 let all = self.vehicles.iter().map(|v| v.id);

@@ -1724,7 +1724,7 @@ impl Host for ScriptWorld<'_> {
                 eprintln!("[script] {}", format_printf(args));
                 Value::Void
             }
-            ("Game", "IsMultiplayer") => Value::Bool(false),
+            ("Game", "IsMultiplayer") => Value::Bool(self.mission.together),
             ("Game", "GetCommandPos") => vec3_value(self.command_pos),
             ("Game", "GetGroundHeight") | ("Game", "GetFloorHeight") => {
                 let x = args.first().map_or(0.0, |v| v.as_float()) as f32;
@@ -2384,8 +2384,7 @@ impl Host for ScriptWorld<'_> {
                 return Ok(Value::Void);
             }
             // nothing in this engine to switch
-            "SetPlayerMP"
-            | "SetDisableGangsterSymbol"
+            "SetDisableGangsterSymbol"
             | "EnableAutoTarget"
             | "SetPlacement"
             | "PlaceObjectInRightHand"
@@ -2919,7 +2918,21 @@ impl Host for ScriptWorld<'_> {
             }
             "IsDead" | "IsInjured" if matches!(ent, Ent::Person(_)) => {}
             "IsDead" | "IsInjured" | "IsContaminated" => return Ok(Value::Bool(false)),
-            "GetPlayerMP" => return Ok(Value::Int(0)),
+            "GetPlayerMP" => {
+                let all = &self.mission.owners;
+                let of = u32::try_from(id).ok().and_then(|id| all.get(&id));
+                return Ok(Value::Int(of.map_or(0, |p| i64::from(*p))));
+            }
+            "SetPlayerMP" => {
+                let player = args.first().map_or(0, |v| v.as_int());
+                if let (Ok(id), Ok(player)) = (u32::try_from(id), u8::try_from(player)) {
+                    match player {
+                        0 => self.mission.owners.remove(&id),
+                        _ => self.mission.owners.insert(id, player),
+                    };
+                }
+                return Ok(Value::Void);
+            }
             "GetUserData" => {
                 return Ok(Value::Int(self.script_state(id).map_or(0, |s| s.user_data)))
             }

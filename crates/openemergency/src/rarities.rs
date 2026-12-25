@@ -280,7 +280,7 @@ impl App {
         };
         // where the player looks, and elsewhere where nobody sees it
         let turn = V2::from_angle(self.random() * std::f32::consts::TAU);
-        let at = self.camera.target.truncate() + turn * (3000.0 * self.random().sqrt());
+        let at = self.an_eye() + turn * (3000.0 * self.random().sqrt());
         // they still rise some ten metres
         let up = 200.0 + 900.0 * self.random();
         let at = at.extend(world.map.height_at(at.x, at.y) + up);

@@ -943,9 +943,8 @@ impl App {
             self.dummies.retain(|d| d.id != gone);
             self.state.followers.remove(&gone);
             self.state.bodies.retain(|b| b.id != gone);
-            self.selected_persons.retain(|p| *p != gone);
-            self.group.retain(|p| *p != gone);
-            self.selected = self.selected.filter(|v| *v != gone);
+            self.deselect(gone);
+            self.state.owners.remove(&gone);
         }
     }
 
