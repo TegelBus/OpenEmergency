@@ -17,6 +17,8 @@ use crate::world_renderer::{ParticleBatch, Pool};
 /// Map objects get ids from here on (units count up from 1).
 pub const OBJECT_ID_BASE: u32 = 1_000_000;
 
+/// So much water puts out something that smokes: one hose for ten seconds.
+const SMOTHERED: f32 = 200.0;
 /// How long a burned-out or put-out fire keeps smoking.
 const SMOKE_TIME: f32 = 25.0;
 /// Longest that cooling something lasts, seconds.
@@ -154,6 +156,8 @@ pub struct Fires {
     /// Smoke scripts ask for, by actor id.
     smoking: HashMap<i64, Emitter>,
     smoke_wanted: HashMap<i64, Vec3>,
+    /// The water on what smokes so far.
+    soaked: HashMap<i64, f32>,
     /// Map objects that caught fire, for the mission script.
     pub started: Vec<u32>,
     /// Let the mission script decide about explosions; what is about to
@@ -267,6 +271,7 @@ impl Fires {
             round: round_light(),
             smoking: HashMap::new(),
             smoke_wanted: HashMap::new(),
+            soaked: HashMap::new(),
             started: Vec::new(),
             ask: false,
             ready: Vec::new(),
@@ -292,6 +297,7 @@ impl Fires {
             round: round_light(),
             smoking: HashMap::new(),
             smoke_wanted: HashMap::new(),
+            soaked: HashMap::new(),
             started: Vec::new(),
             ask: false,
             ready: Vec::new(),
@@ -581,10 +587,20 @@ impl Fires {
     /// Water on something that does not burn yet keeps it from catching fire.
     /// False when it is as cool as it gets.
     pub fn cool(&mut self, id: i64, energy: f32, dt: f32) -> bool {
-        let Some(o) = self.object(id) else {
-            return false;
-        };
         let mut hot = false;
+        // something that smokes is hot inside
+        if self.smoke_wanted.contains_key(&id) {
+            let soaked = self.soaked.entry(id).or_default();
+            *soaked += energy * dt;
+            hot = *soaked < SMOTHERED;
+            if !hot {
+                self.soaked.remove(&id);
+                self.smoke_wanted.remove(&id);
+            }
+        }
+        let Some(o) = self.object(id) else {
+            return hot;
+        };
         for i in o.points.clone() {
             let p = &mut self.points[i];
             if !p.active() && !p.burned_out && p.wet < WET_TIME {
@@ -799,6 +815,11 @@ impl Fires {
         }
     }
 
+    /// Everything that smokes and where, to move that along with it.
+    pub fn smoking_things(&mut self) -> impl Iterator<Item = (&i64, &mut Vec3)> {
+        self.smoke_wanted.iter_mut()
+    }
+
     pub fn smokes(&self, id: i64) -> bool {
         self.smoke_wanted.contains_key(&id)
     }
@@ -879,8 +900,24 @@ impl Fires {
             )
         };
         self.effect(vfs, "explosioncar01", at);
+        self.shock(at, radius, force);
+    }
+
+    /// Something without fire points of its own explodes; how far that
+    /// reaches.
+    pub fn explode_at(&mut self, vfs: &Vfs, at: Vec3, material: &str) -> f32 {
+        // like a car of the game
+        const CAR: (f32, f32) = (700.0, 3500.0);
+        let known = self.materials.get(material).filter(|m| m.explode);
+        let (radius, force) = known.map_or(CAR, |m| (m.force_radius.max(100.0), m.force));
+        self.effect(vfs, "explosioncar01", at);
+        self.shock(at, radius, force);
+        radius
+    }
+
+    fn shock(&mut self, at: Vec3, radius: f32, force: f32) {
         for q in &mut self.points {
-            if q.burned_out || q.burning {
+            if q.burned_out || q.burning || q.elsewhere {
                 continue;
             }
             if q.world.distance(at) < radius {

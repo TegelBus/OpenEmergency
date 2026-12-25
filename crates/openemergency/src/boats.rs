@@ -165,14 +165,27 @@ impl App {
             .count();
         let reach = v.half_length() + REACH;
         let elapsed = v.actions.elapsed;
-        let Some(p) = self.persons.iter_mut().find(|p| {
-            p.id == target && p.drowning && p.on_foot() && p.position.distance(at) < reach
-        }) else {
+        let floats = |p: &Person| p.drowning || p.script.flags.contains(&helpers::FLOTSAM);
+        let mut all = self.persons.iter_mut();
+        let Some(p) = all.find(|p| p.id == target && floats(p) && p.on_foot()) else {
             return false;
         };
         if used >= room {
             return false;
         }
+        if p.position.distance(at) >= reach {
+            // drifted off: after them, for a while
+            let (to, world) = (p.position, self.world.clone());
+            let v = &mut self.vehicles[vi];
+            if let Some(world) = world.filter(|_| !v.is_moving()) {
+                let to = world.nav_boat.nearest_free(to).unwrap_or(to);
+                if v.position.distance(to) < 150.0 || !v.drive_to(&world.nav_boat, to) {
+                    return false;
+                }
+            }
+            return elapsed < 60.0;
+        }
+        self.vehicles[vi].stop();
         if elapsed < 3.0 {
             return true;
         }

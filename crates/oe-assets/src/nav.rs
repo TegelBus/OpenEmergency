@@ -5,7 +5,7 @@
 //! road areas are cheaper. Paths are found with A* and then straightened.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use glam::{Mat4, Vec2, Vec3};
 use oe_formats::e4m::Map;
@@ -630,12 +630,63 @@ impl NavGrid {
                 }
             }
         }
+        self.open_banks(areas, &mut cost);
         NavGrid {
             clearance: self.clearance,
             border: self.border,
             tall: self.tall,
             ground: self.ground.clone(),
             ..NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
+        }
+    }
+
+    /// Where a bank is too steep to walk on, the shortest way over it into
+    /// each diving area is opened.
+    fn open_banks(&self, areas: &[Vec<[f32; 3]>], cost: &mut [u8]) {
+        /// Longest climb, in cells.
+        const LONGEST: usize = 24;
+        let w = self.width;
+        for a in areas {
+            let inside = |i: &usize| {
+                let p = self.center(i % w, i / w);
+                cost[*i] != BLOCKED && oe_formats::e4m::inside(a, p.x, p.y)
+            };
+            let start: Vec<usize> = (0..cost.len()).filter(inside).collect();
+            let mut from: HashMap<usize, usize> = start.iter().map(|&i| (i, i)).collect();
+            let (mut edge, mut steps, mut land) = (start, 0, None);
+            // through the water that is open already, then over the bank
+            while land.is_none() && !edge.is_empty() && steps <= LONGEST {
+                let mut next = Vec::new();
+                while let Some(i) = edge.pop() {
+                    let (x, y) = (i % w, i / w);
+                    if self.cost[i] != BLOCKED {
+                        land = Some(i);
+                        break;
+                    }
+                    if x == 0 || y == 0 || x + 1 == w || y + 1 == self.height {
+                        continue;
+                    }
+                    for n in [i - 1, i + 1, i - w, i + w] {
+                        if let std::collections::hash_map::Entry::Vacant(e) = from.entry(n) {
+                            e.insert(i);
+                            if cost[n] == BLOCKED {
+                                next.push(n);
+                            } else {
+                                edge.push(n);
+                            }
+                        }
+                    }
+                }
+                edge = next;
+                steps += 1;
+            }
+            let Some(mut i) = land else { continue };
+            while from[&i] != i {
+                i = from[&i];
+                if cost[i] == BLOCKED {
+                    cost[i] = 10;
+                }
+            }
         }
     }
 

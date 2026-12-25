@@ -822,7 +822,10 @@ impl ScriptWorld<'_> {
                 "CPE_CAR_W_ENCLOSED_PERSON",
                 self.persons.iter().any(|p| p.trapped_in.is_some()),
             ),
-            ("CPE_FREE_HOSE_CONNECTION", !self.hydrants.is_empty()),
+            (
+                "CPE_FREE_HOSE_CONNECTION",
+                !self.hydrants.is_empty() || self.free_pump(),
+            ),
             (
                 "CPE_REPAIRABLE_CAR",
                 self.vehicles
@@ -886,6 +889,16 @@ impl ScriptWorld<'_> {
             .iter()
             .find(|p| p.arrested_by == Some(officer) && p.in_vehicle.is_none())
             .map_or(-1, |p| p.id as i64)
+    }
+
+    /// Is there a fire engine with room for a hose?
+    fn free_pump(&mut self) -> bool {
+        let kind = self.consts.get("VT_FIREFIGHTERS_GTF");
+        self.vehicles.iter().any(|v| {
+            Some(v.asset.task_type as i64) == kind
+                && !v.wreck
+                && self.hoses_on(v.id as i64) < crate::app::street::CONNECTORS as i64
+        })
     }
 
     fn hoses_on(&self, source: i64) -> i64 {
@@ -1126,6 +1139,7 @@ impl ScriptWorld<'_> {
     fn stage_free(&self, stage: usize, road: bool) -> bool {
         let s = &self.world.stages[stage];
         (!road || s.road.is_some())
+            && self.mission.points.get(&s.name).is_none_or(|on| *on)
             && !self
                 .vehicles
                 .iter()
@@ -1344,20 +1358,26 @@ impl ScriptWorld<'_> {
         let shoot = self.consts.get("TARGET_SHOOT");
         let to_shoot = shoot.is_some() && args.get(2).map(|v| v.as_int()) == shoot;
         let known = |w: &Self, t: i64| !matches!(w.find(t), Ent::Object | Ent::None);
+        // numbers of places, not of somebody
+        let mut to = |n: &str| {
+            let want = self.consts.get(n);
+            want.is_some() && want == args.get(2).map(|v| v.as_int())
+        };
+        let (to_site, to_stage) = (to("TARGET_INSTALL_FGRB"), to("TARGET_UNLOAD_TFMB"));
         let action = match args.get(1) {
             Some(v) if to_shoot && known(self, number(v)) => {
                 Some(Action::MoveToShoot(number(v) as u32))
             }
             // somebody by number, not a landing stage
-            Some(Value::Int(t)) if known(self, *t) => Some(Action::MoveToObject(*t as u32)),
+            Some(Value::Int(t)) if !to_site && !to_stage && known(self, *t) => {
+                Some(Action::MoveToObject(*t as u32))
+            }
             Some(v @ Value::Vec3(_)) => vec2(v).map(Action::Move),
             Some(Value::Handle { id: t, .. }) if *t == FLOOR_ID => {
                 Some(Action::Move(self.command_pos.truncate()))
             }
             Some(Value::Handle { id: t, .. }) => Some(Action::MoveToObject(*t as u32)),
-            Some(Value::Int(site))
-                if self.consts.get("TARGET_INSTALL_FGRB") == args.get(2).map(|v| v.as_int()) =>
-            {
+            Some(Value::Int(site)) if to_site => {
                 let site = self.world.map.bridge_sites.get((*site).max(0) as usize);
                 let from = self.position_of(id).unwrap_or_default().truncate();
                 site.and_then(|s| crate::app::bridge::place_of_truck(self.world, s, from))
@@ -2004,11 +2024,12 @@ impl Host for ScriptWorld<'_> {
             }
             "IsBurningInside" => return Ok(Value::Bool(false)),
             "GetNumActiveFireChilds" => {
-                return Ok(Value::Int(if matches!(ent, Ent::Object) {
-                    self.fires.active_points(id) as i64
-                } else {
-                    0
-                }))
+                let burn = match ent {
+                    Ent::Object => self.fires.active_points(id) as i64,
+                    _ => 0,
+                };
+                // what smokes is hot in one place
+                return Ok(Value::Int(burn.max(self.fires.smokes(id) as i64)));
             }
             "IsDestroyed" => {
                 return Ok(Value::Bool(
@@ -3049,10 +3070,11 @@ impl ScriptWorld<'_> {
                 } else {
                     args.get(1).and_then(vec2).unwrap_or_default()
                 };
+                // a transporter finds its way to the nearest one from anywhere
                 let reach = if name == "IsInLandingStage" {
                     600.0
                 } else {
-                    2500.0
+                    f32::MAX
                 };
                 let free = name == "FindLandingStage";
                 let found = self.stage_near(at, reach, road, free);

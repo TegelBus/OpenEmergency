@@ -1823,6 +1823,12 @@ impl App {
                         p.role = role;
                     }
                 }
+                if let Some(b) = obj.person.as_ref().map(|s| s.behaviour as i64) {
+                    p.script.behaviour = b;
+                    if matches!(p.role, 3 | 5) && b != 0 {
+                        p.danger = foes::Danger::of_behaviour(p.role, b);
+                    }
+                }
                 let flight = obj.flight.as_deref().and_then(|n| {
                     let mut all = world.map.paths.iter();
                     all.position(|w| w.name.eq_ignore_ascii_case(n))
@@ -2166,6 +2172,18 @@ impl App {
         if let Some(at) = at {
             self.fires
                 .effect(vfs, "explosioncar01", at.w_axis.truncate());
+        }
+        let made_of = self.vehicles.iter().find(|v| v.id as i64 == id);
+        let made_of = made_of.map(|v| (v.center(), v.asset.material.clone()));
+        if let Some((at, material)) = made_of {
+            let radius = self.fires.explode_at(vfs, at, &material);
+            // whoever stands right next to it
+            for p in self.persons.iter_mut().filter(|p| p.on_foot()) {
+                let near = 1.0 - p.position.distance(at.truncate()) / radius;
+                if near > 0.0 && (p.transform.w_axis.z - at.z).abs() < 400.0 {
+                    p.health.hurt(crate::persons::MAX_LIFE * near);
+                }
+            }
         }
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id as i64 == id) {
             v.energy = 0.0;
@@ -3572,17 +3590,33 @@ impl App {
             }
         }
         let before = self.vehicles.len();
-        let gone: Vec<u32> = self
+        let mut gone: Vec<u32> = self
             .vehicles
             .iter()
             .filter(|v| v.leaving && !v.is_moving() && v.flight.is_none())
             .map(|v| v.id)
             .collect();
+        // and what they have on them
+        let on = |v: &&Vehicle| v.loaded_on.is_some_and(|c| gone.contains(&c));
+        let loads: Vec<u32> = self.vehicles.iter().filter(on).map(|v| v.id).collect();
+        gone.extend(
+            loads
+                .into_iter()
+                .filter(|l| !gone.contains(l))
+                .collect::<Vec<_>>(),
+        );
         for v in &gone {
             let inside = self.persons.iter().filter(|p| p.in_vehicle == Some(*v));
-            let all: Vec<u32> = inside.map(|p| p.id).chain([*v]).collect();
+            let mut all: Vec<u32> = inside.map(|p| p.id).chain([*v]).collect();
+            let thing = self.things.carried(*v).map(|t| t.id);
+            all.extend(thing);
             for id in all {
                 self.mission_left(id);
+            }
+            if let Some(t) = thing {
+                self.fires.smoke(t as i64, None);
+                self.fires.douse(t as i64);
+                self.things.remove(t as i64);
             }
         }
         self.deliver(&gone);

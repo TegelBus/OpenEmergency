@@ -194,6 +194,8 @@ pub struct PersonStart {
     pub gain: f32,
     /// `ROLE_…`: 1 civilian, 2 squad, 3 gangster, 4 drowning, 5 animal.
     pub role: Option<i32>,
+    /// `BEHAVIOUR_…`, one row of numbers per role.
+    pub behaviour: i32,
 }
 
 /// Something that burns or can burn without being part of an object: a pool
@@ -263,14 +265,21 @@ fn find_fire_spots(b: &[u8], start: usize) -> Vec<FireSpot> {
 }
 
 /// What stands behind the rates of a person: `u8`, the path they walk, the
-/// path they flee along (both wstr0, may be empty), `u32`, `u32 role`, 6
-/// bytes, and the name of the group of texts they pick from.
+/// path they flee along (both wstr0, may be empty), `u32`, `u32 role`, `u8`,
+/// `u32 behaviour`, `u8`, and the name of the group of texts they pick from.
+/// Gangsters have 24 bytes more before the behaviour: how far they see, hear
+/// and shoot, how often, and the angle they look at; and an `f32` after it.
 #[derive(Debug, Default)]
 struct Ways {
     walk: Option<String>,
     flight: Option<String>,
     role: Option<i32>,
+    behaviour: i32,
     talk: Option<String>,
+}
+
+fn i32_le(b: &[u8]) -> i32 {
+    b.try_into().map_or(0, i32::from_le_bytes)
 }
 
 fn ways_at(b: &[u8], o: usize) -> Option<Ways> {
@@ -282,11 +291,19 @@ fn ways_at(b: &[u8], o: usize) -> Option<Ways> {
     let (walk, o) = path(o + 1)?;
     let (flight, o) = path(o)?;
     let role = i32::from_le_bytes(b.get(o + 4..o + 8)?.try_into().ok()?);
+    let (sees, more) = if role == 3 { (24, 28) } else { (0, 0) };
+    let at = o + 9 + sees;
+    let behaviour = b.get(at..at + 4).map_or(0, i32_le);
     Some(Ways {
         walk,
         flight,
         role: (1..=5).contains(&role).then_some(role),
-        talk: ascii_at(b, o + 14).map(|t| t.0),
+        behaviour: if (0..64).contains(&behaviour) {
+            behaviour
+        } else {
+            0
+        },
+        talk: ascii_at(b, o + 14 + more).map(|t| t.0),
     })
 }
 
@@ -342,8 +359,9 @@ fn commands_after(b: &[u8], pos: usize) -> Option<Vec<String>> {
 
 /// The flags stored after an object's transform: `u32, f32, u32 n, n u32
 /// child ids, u32`, the name of the idle animation (`u32 len`, ASCII, 0), the
-/// commands (`u32 count`, strings like that one), `i32 -1, u32 0, u32 1`,
-/// again `u32 n` child ids, a byte, and then `u32 flags`.
+/// commands (`u32 count`, strings like that one), `i32 -1`, `u32 n` numbers
+/// (houses have some), `u32 1`, again `u32 n` child ids, a byte, and then
+/// `u32 flags`.
 fn flags_after(b: &[u8], pos: usize) -> Option<(i32, usize)> {
     let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
     let count = |o: usize, max: usize| u32_at(o).filter(|n| *n <= max);
@@ -355,7 +373,8 @@ fn flags_after(b: &[u8], pos: usize) -> Option<(i32, usize)> {
     for _ in 0..commands {
         o += 4 + count(o, 64)? + 1;
     }
-    o += 8;
+    o += 4;
+    o += 4 + 4 * count(o, 1000)?;
     if u32_at(o)? != 1 {
         return None;
     }
@@ -403,6 +422,7 @@ fn start_after(b: &[u8], o: usize, person: bool) -> Option<(Vec<i32>, Option<Per
         poison: rates.map_or(2.0, |r| r[1]),
         gain: rates.map_or(10.0, |r| r[2]),
         role: ways.role,
+        behaviour: ways.behaviour,
     });
     let start = start
         .filter(|p| p.state < 16 && [p.health, p.life].iter().all(|v| (0.0..=1e5).contains(v)));
@@ -574,6 +594,9 @@ impl WaitingPoint {
     /// Kinds: everybody, and a bench to sit on.
     pub const STAND: u32 = 0;
     pub const BENCH: u32 = 8;
+    /// Where a transporter lets its boat into the water, and where boats land.
+    pub const LAUNCH: u32 = 6;
+    pub const LANDING: u32 = 7;
 }
 
 /// Where buses and taxis stop.
@@ -1645,13 +1668,18 @@ mod tests {
             let mut b = vec![1];
             wstr0(&mut b, walk);
             wstr0(&mut b, flight);
-            b.extend_from_slice(&[1, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b.extend_from_slice(&[1, 1, 0, 0, 3, 0, 0, 0, 0]);
+            b.extend_from_slice(&[0; 24]);
+            b.extend_from_slice(&[5, 0, 0, 0]);
+            b.extend_from_slice(&30f32.to_le_bytes());
+            b.push(0);
             b.extend_from_slice(&3u32.to_le_bytes());
             b.extend_from_slice(b"men\0");
             let w = ways_at(&b, 0).unwrap();
             let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
             assert_eq!((w.walk, w.flight), (some(walk), some(flight)));
             assert_eq!((w.role, w.talk.as_deref()), (Some(3), Some("men")));
+            assert_eq!(w.behaviour, 5);
         }
         assert!(ways_at(&[0; 10], 0).is_none());
     }

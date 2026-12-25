@@ -424,8 +424,13 @@ impl ScriptWorld<'_> {
             }
             ("Game", "GetNrObjectsWithFlagSet") => {
                 let flag = int(args, 0);
-                let ids: Vec<i64> = self.dummies.iter().map(|d| d.id as i64).collect();
-                let n = ids.into_iter().filter(|id| self.has_flag(*id, flag));
+                let mut ids: Vec<u32> = self.dummies.iter().map(|d| d.id).collect();
+                ids.extend(self.persons.iter().map(|p| p.id));
+                ids.extend(self.vehicles.iter().map(|v| v.id));
+                ids.extend(self.things.list.iter().filter(|t| !t.gone).map(|t| t.id));
+                ids.sort_unstable();
+                ids.dedup();
+                let n = ids.into_iter().filter(|id| self.has_flag(*id as i64, flag));
                 Value::Int(n.count() as i64)
             }
             ("Game", "HasNamePrefix") => {
@@ -1341,6 +1346,7 @@ impl ScriptWorld<'_> {
             "UpdatePlacement" => Value::Void,
             // vehicles that are scenery
             "GetVehicleType" if self.is_wreck(id) => Value::Int(0),
+            "IsParking" if self.is_wreck(id) => Value::Bool(true),
             "IsCivilCar" if self.is_wreck(id) => Value::Bool(true),
             "GetTransports" | "GetPassengers" if self.is_wreck(id) => {
                 Value::list("PersonList", Vec::new())
@@ -1465,6 +1471,7 @@ impl ScriptWorld<'_> {
                     p.health.injure(life);
                     p.stop();
                     p.actions.clear();
+                    p.was_down = true;
                 }
                 Value::Void
             }
@@ -1472,6 +1479,7 @@ impl ScriptWorld<'_> {
                 if p.health.hurt(float(args, 1)) {
                     p.stop();
                     p.actions.clear();
+                    p.was_down = true;
                 }
                 Value::Void
             }
@@ -1480,6 +1488,8 @@ impl ScriptWorld<'_> {
                 p.health.life = 0.0;
                 p.stop();
                 p.actions.clear();
+                // what the script gives them to do after this stays
+                p.was_down = true;
                 Value::Void
             }
             "ExposeContamination" => {

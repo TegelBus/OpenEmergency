@@ -525,14 +525,21 @@ impl App {
     /// The engine takes the wagon along from now on.
     pub(super) fn couple(&mut self, engine: i64, wagon: i64) {
         let find = |id: i64| self.vehicles.iter().position(|v| v.id as i64 == id);
-        let (Some(e), Some(w)) = (find(engine), find(wagon)) else {
+        let Some(e) = find(engine) else {
             return;
         };
         let (at, ahead) = (self.vehicles[e].position, self.vehicles[e].heading);
-        let (id, from, heading) = {
+        let (id, from, heading) = if let Some(w) = find(wagon) {
             let v = &mut self.vehicles[w];
             v.on_rails = true;
             (v.id, v.position, v.heading)
+        } else if let Some(t) = self.things.get(wagon) {
+            // a part of the map
+            let ahead = t.transform.x_axis;
+            let at = t.transform.w_axis.truncate().truncate();
+            (t.id, at, ahead.y.atan2(ahead.x))
+        } else {
+            return;
         };
         let engine = self.vehicles[e].id;
         let all = &mut self.street.signals.coupled;
@@ -568,6 +575,15 @@ impl App {
     fn pull_wagons(&mut self, world: &WorldAsset) {
         for c in &mut self.street.signals.coupled {
             let Some(e) = self.vehicles.iter().find(|v| v.id == c.engine) else {
+                // it left the map with everything behind it
+                for (id, ..) in c.cars.drain(..) {
+                    self.things.remove(id as i64);
+                    if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+                        v.stop();
+                        v.speed = 0.0;
+                        v.leaving = true;
+                    }
+                }
                 continue;
             };
             let (at, speed) = (e.position, e.speed);
@@ -583,6 +599,18 @@ impl App {
                     v.heading = (-way.y).atan2(-way.x) + turned;
                     v.speed = speed;
                     v.update_transform(&world.map);
+                } else if let Some(t) = self.things.get(*id as i64) {
+                    let heading = (-way.y).atan2(-way.x) + turned;
+                    let was = t.transform;
+                    let turn = heading - was.x_axis.y.atan2(was.x_axis.x);
+                    // as high above the rails as before
+                    let old = was.w_axis.truncate();
+                    let high = old.z - world.map.top_at(old.x, old.y);
+                    let to = p.extend(world.map.top_at(p.x, p.y) + high);
+                    let m = glam::Mat4::from_translation(to)
+                        * glam::Mat4::from_rotation_z(turn)
+                        * glam::Mat4::from_mat3(glam::Mat3::from_mat4(was));
+                    self.things.put(*id as i64, m);
                 }
             }
             if c.trail.len() > 3000 {

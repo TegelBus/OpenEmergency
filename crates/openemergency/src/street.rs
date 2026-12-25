@@ -1690,6 +1690,11 @@ impl App {
     /// Vehicles that smoke get worse, unless somebody does something about it
     /// or they are taken away; in the end they explode.
     pub(super) fn smoulder(&mut self, dt: f32) {
+        for (id, at) in self.fires.smoking_things() {
+            if let Some(t) = self.things.get(*id) {
+                *at = t.center();
+            }
+        }
         for v in self.vehicles.iter_mut() {
             let Some(s) = v.smoke.filter(|s| s.on) else {
                 continue;

@@ -308,8 +308,16 @@ impl App {
             .object(target)
             .filter(|o| o.center.truncate().distance(me) < o.radius + 900.0)
             .map(|o| o.center);
-        let going = !self.persons[pi].is_moving() && near.is_some();
-        let going = going && self.fires.cool(target, 20.0, dt);
+        // a vehicle that smokes gets better by itself then, see `smoulder`
+        let hot = self.vehicles.iter().find(|v| {
+            v.id as i64 == target
+                && v.smoke.is_some_and(|s| s.on)
+                && v.position.distance(me) < v.half_length() + 900.0
+        });
+        let hot = hot.map(|v| v.center());
+        let going = !self.persons[pi].is_moving() && near.or(hot).is_some();
+        let going = going && (hot.is_some() || self.fires.cool(target, 20.0, dt));
+        let near = near.or(hot);
         let Some(to) = near.filter(|_| going) else {
             self.persons[pi].busy_anim = None;
             self.fires.stop_spray(pid);

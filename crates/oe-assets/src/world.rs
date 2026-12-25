@@ -142,8 +142,10 @@ pub struct Scenery {
 }
 
 /// A place on the waterside where boats land.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LandingStage {
+    /// Scripts close it by this name.
+    pub name: String,
     /// Where the boat lies.
     pub water: Vec2,
     /// Where one gets out of it.
@@ -549,7 +551,11 @@ impl Loader<'_> {
         first: usize,
     ) -> Option<House> {
         let info = self.prototype(proto)?;
-        if !info.parts.iter().any(|p| p.group == "Walls") {
+        // some have their walls in the model of the floor, but a door
+        let door = |p: &PartInfo| p.door.is_some_and(|d| d.entrance);
+        let open = proto.to_lowercase().contains("openhouses/");
+        let walls = |p: &PartInfo| p.group == "Walls";
+        if !info.parts.iter().any(|p| walls(p) || open && door(p)) {
             return None;
         }
         let floor = self.models[info.model?].clone();
@@ -828,7 +834,10 @@ pub fn load_world(
             .collect();
         g.put(&all);
     }
-    let stages = landing_stages(&places, &nav, &nav_person, &nav_boat);
+    let mut stages = marked_stages(&map, &nav, &nav_person, &nav_boat);
+    if stages.is_empty() {
+        stages = landing_stages(&places, &nav, &nav_person, &nav_boat);
+    }
 
     progress(0.92, "Preparing ground");
     let mut ground_mips = HashMap::new();
@@ -943,7 +952,35 @@ fn landing_stages(
             let shore = near(person, 500.0)?;
             // on the road, not in a fenced-in corner
             let road = Some(nav.near_road(at)).filter(|p| p.distance(at) < 900.0);
-            Some(LandingStage { water, shore, road })
+            Some(LandingStage {
+                name: String::new(),
+                water,
+                shore,
+                road,
+            })
+        })
+        .collect()
+}
+
+/// The landing stages the map itself points out, looking at the water.
+fn marked_stages(map: &Map, nav: &NavGrid, person: &NavGrid, boat: &NavGrid) -> Vec<LandingStage> {
+    use oe_formats::e4m::WaitingPoint;
+    map.waiting
+        .iter()
+        .filter(|w| [WaitingPoint::LAUNCH, WaitingPoint::LANDING].contains(&w.kind))
+        .filter_map(|w| {
+            let at = Vec2::new(w.position[0], w.position[1]);
+            let out = Vec2::from(w.direction).normalize_or_zero() * w.radius;
+            let near = |g: &NavGrid, p: Vec2| g.nearest_free(p).filter(|q| q.distance(p) < 1500.0);
+            let water = near(boat, at + out)?;
+            let shore = near(person, at - out * 0.5)?;
+            let road = near(nav, at - out * 0.5).filter(|_| w.kind == WaitingPoint::LAUNCH);
+            Some(LandingStage {
+                name: w.name.to_lowercase(),
+                water,
+                shore,
+                road,
+            })
         })
         .collect()
 }

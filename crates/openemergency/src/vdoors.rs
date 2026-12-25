@@ -139,6 +139,7 @@ mod tests {
             center: Vec3::ZERO,
             commands: Vec::new(),
             task_type: 0,
+            material: String::new(),
             flags: 0,
             transports: 0,
             seats: 0,

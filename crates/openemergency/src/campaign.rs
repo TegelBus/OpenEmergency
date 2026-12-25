@@ -1034,7 +1034,21 @@ impl App {
 
     /// `OnPostAction`: this action is done.
     pub(super) fn has_ended(&mut self, id: u32, a: &Action) {
-        self.has_done(id, a.name(), a);
+        let carries = |t: &u32| {
+            let aboard = self.persons.iter().find(|p| p.id == *t);
+            aboard.is_some_and(|p| p.in_vehicle.is_some() || p.carried_by.is_some())
+                || self.load_on(id) == Some(*t)
+        };
+        // it did not work: too far away, too heavy, somebody else was faster
+        let vehicle = self.vehicles.iter().find(|v| v.id == id);
+        let failed = match a {
+            Action::PickUp(t) | Action::CraneLift(t) => vehicle.is_some() && !carries(t),
+            Action::LoadUp(t) => vehicle.is_some_and(|v| !v.boat_transporter()) && !carries(t),
+            _ => false,
+        };
+        if !failed {
+            self.has_done(id, a.name(), a);
+        }
     }
 
     pub(super) fn has_done(&mut self, id: u32, name: &str, a: &Action) {

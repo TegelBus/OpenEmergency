@@ -282,7 +282,16 @@ pub fn build(
         Some(z) => floor_level(floor, z - 130.0, z + 35.0),
         None => None,
     }
-    .or_else(|| floor_level(floor, f32::MIN, f32::MAX))?;
+    .or_else(|| floor_level(floor, f32::MIN, f32::MAX));
+    // one closed block with a door: inside it is just somewhere to be
+    let block = walls.is_empty();
+    let level = match (block, door) {
+        (true, Some(d)) => {
+            let at = d.transform.transform_point3(Vec3::from(d.model.center()));
+            street(at.truncate()).max(world_bounds(d).0.z.min(at.z))
+        }
+        _ => level?,
+    };
 
     // the ground inside
     let origin = lo.truncate() - CELL;
@@ -298,7 +307,14 @@ pub fn build(
         let (a, b) = (a.min(b) - r - origin, a.max(b) + r - origin);
         (c(a.x, w)..=c(b.x, w), c(a.y, h)..=c(b.y, h))
     };
-    for t in triangles(floor) {
+    if block {
+        for (i, c) in cost.iter_mut().enumerate() {
+            if footprint.contains(center(i % w, i / w), -SHOULDERS) {
+                *c = 10;
+            }
+        }
+    }
+    for t in triangles(floor).filter(|_| !block) {
         if t.iter().all(|v| (v.z - level).abs() > 40.0) {
             continue;
         }

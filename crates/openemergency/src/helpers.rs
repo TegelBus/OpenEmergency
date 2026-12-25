@@ -15,6 +15,8 @@ const DIG: f32 = 4.0;
 const GIVE_UP: f32 = 120.0;
 /// `OF_HIDDEN`: buried, nobody sees it.
 pub const HIDDEN: i64 = 8192;
+/// `OF_FLOTSAM`: floats in the water, a boat can take it along.
+pub const FLOTSAM: i64 = 4096;
 /// `OF_BLOCKED`: something lies on them, nobody can help until it is gone.
 pub const BLOCKED: i64 = i32::MIN as i64;
 
