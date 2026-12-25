@@ -222,7 +222,7 @@ impl CommandDef {
             }
         }
         if let Some(flag) = self.setting_int("SetNeedsCarWithFlagSet") {
-            if !w.exists_vehicle_with(flag) {
+            if !w.exists_vehicle_with(flag) && !w.exists_thing_with(flag) {
                 return false;
             }
         }
@@ -742,6 +742,29 @@ impl ScriptWorld<'_> {
         sum / n
     }
 
+    /// Any spot in an area of the map.
+    fn somewhere_in(&mut self, i: usize) -> Vec3 {
+        let mid = self.area_center(i);
+        let points = &self.world.map.areas[i].points;
+        let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+        for p in points {
+            lo = lo.min(Vec3::from(*p));
+            hi = hi.max(Vec3::from(*p));
+        }
+        for _ in 0..40 {
+            let mut part = || (self.rng.next_u32() % 10_000) as f32 / 10_000.0;
+            let p = Vec3::new(
+                lo.x + (hi.x - lo.x) * part(),
+                lo.y + (hi.y - lo.y) * part(),
+                mid.z,
+            );
+            if oe_formats::e4m::inside(points, p.x, p.y) {
+                return p;
+            }
+        }
+        mid
+    }
+
     fn create_person(&mut self, proto: &str, name: &str) -> Value {
         let Some(asset) = self.spawner.person(proto) else {
             return Value::handle("Person", -1);
@@ -919,6 +942,8 @@ impl ScriptWorld<'_> {
         self.world.houses.iter().position(|h| {
             crate::fire::OBJECT_ID_BASE as i64 + h.object as i64 != id
                 && h.footprint.contains(at.truncate(), 0.0)
+                // in one of its rooms, not against its wall outside
+                && h.nav.nearest_free(at.truncate()).is_some_and(|f| f.distance(at.truncate()) < 70.0)
                 && (h.height[0] - 50.0..=h.height[1] + 50.0).contains(&at.z)
         })
     }
@@ -1136,6 +1161,7 @@ impl ScriptWorld<'_> {
     }
 
     /// Room for a boat at this landing stage (and a road next to it)?
+    /// The boat of the command being looked at does not count.
     fn stage_free(&self, stage: usize, road: bool) -> bool {
         let s = &self.world.stages[stage];
         (!road || s.road.is_some())
@@ -1143,6 +1169,7 @@ impl ScriptWorld<'_> {
             && !self
                 .vehicles
                 .iter()
+                .filter(|v| !self.selected.contains(&v.id.into()))
                 .any(|v| v.is_boat() && v.position.distance(s.water) < v.asset.size.x)
     }
 
@@ -1213,12 +1240,27 @@ impl ScriptWorld<'_> {
     }
 
     /// A free spot from where vehicle `i` can lift what is at `at`.
-    fn spot_for_crane(&self, i: usize, at: Vec2, radius: f32) -> Option<Vec2> {
+    fn spot_for_crane(&self, i: usize, top: Vec3, radius: f32) -> Option<Vec2> {
         let v = &self.vehicles[i];
+        let at = top.truncate();
         let (near, far) = (radius + 170.0, radius + 420.0);
-        self.world.nav.nearest_where(v.position, |p| {
+        // the hook has to get there from that spot, with room to spare for
+        // the way the truck comes to stand
+        let hook = |p: Vec2, room: f32| {
+            let up = top.z - self.world.map.height_at(p.x, p.y);
+            let to = Vec3::new(p.distance(at) + room, 0.0, up);
+            v.crane.as_ref().is_none_or(|c| c.can_lift(to))
+        };
+        let good = |p: Vec2| hook(p, 80.0) && hook(p, 0.0);
+        let best = self.world.nav.nearest_where(v.position, |p| {
             let d = p.distance(at);
-            d > near && d < far
+            d > near && d < far && good(p)
+        });
+        // something long: beside it then
+        best.or_else(|| {
+            let least = v.half_length() + 100.0;
+            let near = |p: Vec2| p.distance(at) > least && good(p);
+            self.world.nav.nearest_where(v.position, near)
         })
     }
 
@@ -1877,6 +1919,12 @@ impl Host for ScriptWorld<'_> {
             ("Game", "CreateObject") => {
                 let id = *self.next_id;
                 *self.next_id += 1;
+                let proto = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let asset = self.spawner.vehicle(&proto);
+                if let Some(a) = asset.filter(|a| !a.parts.is_empty()) {
+                    let at = glam::Mat4::from_translation(self.command_pos);
+                    self.things.add(id, &a, at);
+                }
                 self.dummies.push(Dummy {
                     id,
                     name: args.get(1).map(|v| v.as_str()).unwrap_or_default(),
@@ -1938,6 +1986,12 @@ impl Host for ScriptWorld<'_> {
                 let ids: Vec<i64> = items.borrow().iter().map(|v| v.handle_id()).collect();
                 return Ok(Value::Bool(self.contains(&ids, name)));
             }
+            Value::List(_, items) if name == "GetNumBurningObjects" => {
+                let items = items.borrow();
+                let ids = items.iter().map(|v| v.handle_id());
+                let burn = ids.filter(|id| self.fires.is_burning(*id)).count();
+                return Ok(Value::Int(burn as i64));
+            }
             _ => return Ok(self.unknown(name)),
         };
         if id >= 0 {
@@ -1973,7 +2027,9 @@ impl Host for ScriptWorld<'_> {
                     (Ent::Vehicle(i), Some(t)) => self.spot_for_bucket(i, t),
                     _ => None,
                 };
+                let random = args.get(1).map(|v| v.as_int()) == self.consts.get("TARGET_RANDOM");
                 let p = match ent {
+                    Ent::Virtual(i) if random => Some(self.somewhere_in(i)),
                     Ent::Object if scoop.is_some() => scoop,
                     Ent::Object if parking && self.house_of(id).is_some() => {
                         self.below_window(self.house_of(id).unwrap_or(0))
@@ -2190,6 +2246,7 @@ impl Host for ScriptWorld<'_> {
                 if let Some(t) = self.things.get_mut(id) {
                     let flag = flag as i32;
                     t.flags = if on { t.flags | flag } else { t.flags & !flag };
+                    t.changed = true;
                     return Ok(Value::Void);
                 }
                 if self.consts.get("OF_LOCKED") == Some(flag) {
@@ -2366,6 +2423,8 @@ impl Host for ScriptWorld<'_> {
                 return Ok(self.push(id, args, Action::Dive(t)));
             }
             "PushActionEmptyBoat" => return Ok(self.push(id, args, Action::EmptyBoat)),
+            // whoever carries nothing has nothing to drop
+            "PushActionDrop" if matches!(ent, Ent::Person(_)) => return Ok(Value::Void),
             "PushActionDrop" if matches!(ent, Ent::Vehicle(_)) => {
                 return Ok(self.push(id, args, Action::Drop))
             }
@@ -2972,9 +3031,15 @@ impl ScriptWorld<'_> {
             "FindReachablePosition" => {
                 let t = args.first().map_or(-1, |v| v.handle_id());
                 let radius = self.things.get(t).map_or(170.0, |t| t.radius());
-                let spot = self
-                    .top_of(t)
-                    .and_then(|p| self.spot_for_crane(i, p.truncate(), radius));
+                let top = self.top_of(t);
+                let spot = top.and_then(|p| self.spot_for_crane(i, p, radius));
+                let top = top.map(|p| p.truncate());
+                if let (None, Some(top), Some(a)) = (spot, top, args.get_mut(1)) {
+                    // it goes there without asking whether there is one
+                    let from = self.vehicles[i].position;
+                    let near = self.world.nav.nearest_to(from, top).unwrap_or(from);
+                    *a = vec3_value(crate::things::ground(&self.world.map, near));
+                }
                 if let (Some(p), Some(a)) = (spot, args.get_mut(1)) {
                     *a = vec3_value(crate::things::ground(&self.world.map, p));
                 }

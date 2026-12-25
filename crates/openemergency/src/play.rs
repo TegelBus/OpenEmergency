@@ -620,8 +620,27 @@ impl App {
                             (true, true) => '.',
                             (false, true) => '+',
                             (true, false) => '-',
+                            // below a bridge
+                            _ if w.nav.is_free_below(p) => 'U',
+                            _ if w.nav_person.is_free_below(p) => 'u',
                             _ => '#',
                         });
+                    }
+                }
+                out
+            }
+            // the height of the ground: one letter or digit for every 60 cm
+            "heights" => {
+                let (Some((_, at)), Some(w)) = (self.play_find(rest), self.world.clone()) else {
+                    return "not found".into();
+                };
+                let mut out = String::new();
+                for y in (-24..=24).rev() {
+                    out.push('\n');
+                    for x in -50..=50 {
+                        let p = at.truncate() + V2::new(x as f32, y as f32 * 2.0) * 25.0;
+                        let k = (w.map.height_at(p.x, p.y) + 2000.0) / 60.0;
+                        out.push(char::from_digit((k.max(0.0) as u32).min(35), 36).unwrap_or('?'));
                     }
                 }
                 out

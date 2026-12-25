@@ -121,6 +121,8 @@ struct SavedVehicle {
     smoke: Option<units::Smoke>,
     flies: bool,
     altitude: f32,
+    #[serde(default)]
+    below: bool,
     flight: Option<([f32; 2], bool)>,
     loaded_on: Option<u32>,
     #[serde(default)]
@@ -232,6 +234,8 @@ struct SavedPerson {
     drowning: bool,
     #[serde(default)]
     in_water: bool,
+    #[serde(default)]
+    below: bool,
     #[serde(default)]
     swim_from: Option<usize>,
     #[serde(default)]
@@ -364,6 +368,7 @@ impl App {
             smoke: v.smoke,
             flies: v.flies,
             altitude: v.altitude,
+            below: v.below,
             flight: v.flight.map(|(p, land)| (p.to_array(), land)),
             loaded_on: v.loaded_on,
             hangs: v.hangs,
@@ -440,6 +445,7 @@ impl App {
             victim: p.victim,
             drowning: p.drowning,
             in_water: p.in_water,
+            below: p.below,
             swim_from: p.swim_from,
             ledge: p.ledge.map(|l| (l.0.to_array(), l.1)),
             ambient: p.ambient,
@@ -679,6 +685,7 @@ impl App {
             v.smoke = s.smoke;
             v.flies = s.flies;
             v.altitude = s.altitude;
+            v.below = s.below;
             v.flight = s.flight.map(|(p, land)| (V2::from_array(p), land));
             v.loaded_on = s.loaded_on;
             v.boat_gone = s.boat_gone;
@@ -770,6 +777,7 @@ impl App {
             p.victim = s.victim;
             p.drowning = s.drowning;
             p.in_water = s.in_water;
+            p.below = s.below;
             p.swim_from = s.swim_from;
             p.ledge = s.ledge.map(|l| (V2::from_array(l.0), l.1));
             p.ambient = s.ambient;

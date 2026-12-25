@@ -252,6 +252,8 @@ pub struct App {
     ctrl: bool,
     audio: crate::audio::Audio,
     dummies: Vec<script_host::Dummy>,
+    /// The last one cut out of something: the thing and who.
+    freed: Option<(i64, u32)>,
     things: things::Things,
     next_sound: i64,
     /// Seconds until script-made objects act again.
@@ -446,6 +448,7 @@ impl App {
                 crate::audio::Audio::new()
             },
             dummies: Vec::new(),
+            freed: None,
             things: Default::default(),
             next_sound: 0,
             dummy_wait: 0.0,
@@ -1853,6 +1856,7 @@ impl App {
                 if p.house.is_none() && z > world.map.height_at(pos.x, pos.y) + 120.0 {
                     p.ledge = Some((pos, z));
                 }
+                p.below = p.house.is_none() && units::is_below(&world.map, pos, z);
                 street::set_strolling(&mut p, obj.route.as_deref(), &world);
                 p.place(&world.map);
                 p.drowning &= p.in_water;
@@ -1882,6 +1886,7 @@ impl App {
                 if let Some(c) = self.consts.as_mut() {
                     v.fit_out(c);
                 }
+                v.below = !v.flies && units::is_below(&world.map, pos, obj.position[2]);
                 v.garage = v.selectable.then_some((pos, 0.0));
                 if obj.route.is_some() && !v.flies {
                     street::put_on_route(&mut v, obj.route.as_deref(), &world);
@@ -2819,7 +2824,10 @@ impl App {
                         v.drive_to(world.nav_for(v.asset.mover), to);
                     }
                 }
-                Action::UnloadPerson => self.put_down(vi, None),
+                Action::UnloadPerson => {
+                    self.put_down(vi, None);
+                    self.lay_out(vi);
+                }
                 Action::Disappear(_) => self.vehicles[vi].hidden = true,
                 Action::LightOn(on) => self.vehicles[vi].light_on = *on,
                 Action::ExecuteCommand(cmd, target, child) => {
@@ -3473,6 +3481,7 @@ impl App {
         if self.things.changes.is_empty()
             && self.locks.opened.is_empty()
             && self.things.new_bridges.is_empty()
+            && self.state.areas.is_empty()
         {
             return;
         }
@@ -3490,6 +3499,7 @@ impl App {
                 world.lay_bridge(site);
             }
         }
+        self.change_areas();
     }
 
     fn simulate(&mut self, dt: f32) {
@@ -3844,6 +3854,29 @@ impl App {
         false
     }
 
+    /// The patients in this vehicle are put down beside it.
+    fn lay_out(&mut self, vi: usize) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let vid = self.vehicles[vi].id;
+        let mut n = 0;
+        for i in 0..self.persons.len() {
+            let p = &self.persons[i];
+            if p.in_vehicle != Some(vid) || !p.patient || p.role == 2 {
+                continue;
+            }
+            let (spot, heading) = self.exit_spot(&self.vehicles[vi], n, &world);
+            let p = &mut self.persons[i];
+            p.in_vehicle = None;
+            p.patient = false;
+            p.position = spot;
+            p.heading = heading;
+            p.place(&world.map);
+            n += 1;
+        }
+    }
+
     /// The person `carrier` carries goes into `vehicle`, if there is room.
     fn load_patient(&mut self, carrier: u32, vehicle: u32) {
         let used = self
@@ -3851,8 +3884,14 @@ impl App {
             .iter()
             .filter(|p| p.patient && p.in_vehicle == Some(vehicle))
             .count();
+        let from = self.persons.iter().find(|p| p.id == carrier);
+        let from = from.map(|p| p.position);
         let room = self.vehicles.iter().any(|v| {
-            v.id == vehicle && used < v.transports.max(v.asset.transports.max(0) as usize)
+            // one has to stand next to it
+            let reach = v.asset.size.x + if v.is_boat() { 500.0 } else { 100.0 };
+            v.id == vehicle
+                && from.is_some_and(|p| p.distance(v.position) < reach)
+                && used < v.transports.max(v.asset.transports.max(0) as usize)
         });
         let carrying = self.persons.iter().find(|p| p.carried_by == Some(carrier));
         if let Some(at) = carrying.map(|p| p.position).filter(|_| room) {

@@ -7,6 +7,8 @@ use glam::{Mat3, Mat4};
 
 /// Length of one pontoon, cm.
 const PONTOON: f32 = 213.0;
+/// The truck stands this close to the end of the bridge it lays, cm.
+const REACH: f32 = 1200.0;
 /// Seconds between two pontoons.
 const EACH: f32 = 1.2;
 
@@ -25,12 +27,15 @@ pub fn place_of_truck(
     let ends = site.ends().map(|e| {
         let e = V2::from(e);
         let out = (e - V2::new(site.position[0], site.position[1])).normalize_or_zero();
-        (e, world.nav.near_road(e + out * 250.0))
+        let spot = world.nav.nearest_to(from, e + out * 250.0);
+        spot.map(|s| (e.distance(s), s))
     });
-    ends.into_iter()
-        .filter(|(end, spot)| end.distance(*spot) < 1200.0)
-        .map(|(_, spot)| spot)
-        .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
+    let near = |e: &(f32, V2)| e.0 < REACH;
+    let best = ends.iter().flatten().filter(|e| near(e));
+    best.min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)))
+        // neither: then as close as it gets
+        .or_else(|| ends.iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0)))
+        .map(|e| e.1)
 }
 
 impl App {
@@ -43,8 +48,14 @@ impl App {
         else {
             return false;
         };
-        let v = &mut self.vehicles[vi];
         let begun = self.things.bridges.iter().any(|b| b.0 == site);
+        let at = self.vehicles[vi].position;
+        let far = |e: [f32; 2]| V2::from(e).distance(at) > REACH + 300.0;
+        if !begun && place.ends().into_iter().all(far) {
+            self.toast("The bridge can't be laid from here");
+            return false;
+        }
+        let v = &mut self.vehicles[vi];
         if v.boat_gone && !begun {
             // it had only one
             return false;

@@ -155,6 +155,8 @@ pub struct Vehicle {
     /// A helicopter.
     pub flies: bool,
     pub altitude: f32,
+    /// It is below a bridge, not on it.
+    pub below: bool,
     /// Flying to this point; land there?
     pub flight: Option<(Vec2, bool)>,
     pub follow: Option<u32>,
@@ -342,6 +344,7 @@ impl Vehicle {
             turn_round: false,
             flies,
             altitude: 0.0,
+            below: false,
             flight: None,
             follow: None,
             loaded_on: None,
@@ -433,7 +436,8 @@ impl Vehicle {
         } else {
             nav.nearest_free(to).unwrap_or(to)
         };
-        match nav.find_path(self.position, to) {
+        let z = self.transform.w_axis.z;
+        match nav.find_path_at(self.position, self.below.then_some(z), to) {
             Some(path) if path.len() >= 2 => {
                 self.path = path;
                 nav.keep_right(&mut self.path, LANE);
@@ -586,7 +590,9 @@ impl Vehicle {
         self.steer += (steer_target - self.steer) * (dt * 5.0).min(1.0);
         self.heading =
             wrap_angle(self.heading + self.speed / self.wheelbase * self.steer.tan() * dt);
+        let was = self.position;
         self.position += Vec2::from_angle(self.heading) * self.speed * dt;
+        self.below = goes_below(map, was, self.position, self.below);
         self.wheel_spin =
             (self.wheel_spin + self.speed * dt / self.wheel_radius) % std::f32::consts::TAU;
         self.update_transform(map);
@@ -627,8 +633,13 @@ impl Vehicle {
         let fwd = Vec2::from_angle(self.heading);
         let left = fwd.perp();
         let (l, w) = (self.asset.size.x * 0.4, self.asset.size.y * 0.4);
-        let h = |p: Vec2| map.height_at(p.x, p.y);
         let p = self.position;
+        let base = match self.below {
+            true => map.terrain_at(p.x, p.y),
+            false => map.height_at(p.x, p.y),
+        };
+        // the wheels are where it is itself, not on the bridge above it
+        let h = |p: Vec2| map.floor_near(p.x, p.y, base);
         if self.is_boat() {
             // level on the water, also below bridges
             let z = map
@@ -896,7 +907,7 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
                 // crews on a call find their way through the traffic
                 .filter(|b| b.id != a.id && !b.hidden && (a.ambient || !b.ambient))
                 .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
-                .filter(|b| a.squeeze <= 0.0 || b.is_moving())
+                .filter(|b| a.squeeze <= 0.0 || b.is_moving() && b.held <= 0.0)
                 .filter_map(|b| {
                     let gap = ahead(a, b)?;
                     // two vehicles waiting for each other: the older one goes
@@ -934,6 +945,20 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
             continue;
         }
         let a = &vehicles[i];
+        // several that wait for each other: the one that waits longest goes
+        let longest = |b: &Vehicle| b.held < held_for || b.held == held_for && b.id > a.id;
+        if held_for > 8.0 && !a.ambient {
+            let near = |b: &&Vehicle| {
+                let far = a.half_length() + b.half_length() + 350.0;
+                b.id != a.id && b.held > 0.0 && b.position.distance(a.position) < far
+            };
+            let mut others = vehicles.iter().filter(near).peekable();
+            if others.peek().is_some() && others.all(longest) {
+                vehicles[i].squeeze = 4.0;
+                vehicles[i].held = 0.0;
+                continue;
+            }
+        }
         let fwd = Vec2::from_angle(a.heading);
         let look = a.half_length() + 350.0;
         let Some(b) = vehicles
@@ -1010,7 +1035,7 @@ fn roads_in(nav: &NavGrid, towards: Vec2) -> Vec<Vec2> {
     let start = if nav.road_cost == 0 {
         nav.nearest_free(towards)
     } else {
-        Some(nav.near_road(towards))
+        Some(nav.near_way_in(towards))
     };
     let Some(start) = start else {
         return Vec::new();
@@ -1067,6 +1092,22 @@ pub fn exit_point(nav: &NavGrid, from: Vec2) -> Option<Vec2> {
     roads_in(nav, from)
         .into_iter()
         .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)))
+}
+
+/// Is whoever goes from `was` to `is` below a bridge there? One gets there
+/// from the ground beside it.
+pub fn goes_below(map: &Map, was: Vec2, is: Vec2, below: bool) -> bool {
+    match (map.deck_at(is.x, is.y), map.deck_at(was.x, was.y)) {
+        (None, _) => false,
+        (Some(_), Some(_)) => below,
+        (Some(d), None) => d - map.terrain_at(was.x, was.y) > 150.0,
+    }
+}
+
+/// Is somebody at height `z` below a bridge there?
+pub fn is_below(map: &Map, at: Vec2, z: f32) -> bool {
+    let deck = map.deck_at(at.x, at.y);
+    deck.is_some_and(|d| d - z > 150.0 && map.floor_near(at.x, at.y, z) != d)
 }
 
 /// The point where a ray first hits the terrain.

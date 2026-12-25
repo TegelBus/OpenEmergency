@@ -130,6 +130,8 @@ pub struct NavGrid {
     pub width: usize,
     pub height: usize,
     /// Per cell: 0 = blocked, otherwise the cost of entering (10 = normal).
+    /// Where the map has bridges a second level follows, for the ground
+    /// below them.
     pub cost: Vec<u8>,
     /// Cells that cost at most this are road.
     pub road_cost: u8,
@@ -273,6 +275,8 @@ impl NavGrid {
             .flat_map(|y| (x0..x1).map(move |x| (x, y)))
             .filter(|&(x, y)| f.contains(self.center(x, y), clearance))
             .map(|(x, y)| y * self.width + x)
+            .flat_map(|i| [i, i + self.cells()])
+            .filter(|i| *i < self.cost.len())
             .filter(|i| {
                 let z = self.ground.get(*i);
                 z.is_none_or(|z| f.stands_above(*z, self.tall))
@@ -311,7 +315,8 @@ impl NavGrid {
     }
 
     /// An area nobody can enter any more, or everybody can now.
-    pub fn set_area(&mut self, points: &[[f32; 3]], shut: bool) {
+    pub fn set_area(&mut self, area: &oe_formats::e4m::Area, shut: bool) {
+        let points = &area.points;
         if self.bare.is_empty() {
             self.bare = self.cost.iter().map(|c| (*c, 0)).collect();
         }
@@ -319,8 +324,10 @@ impl NavGrid {
             return;
         }
         for i in 0..self.cost.len() {
-            let c = self.center(i % self.width, i / self.width);
-            if !point_in_polygon(c, points) {
+            if !point_in_polygon(self.spot(i), points) {
+                continue;
+            }
+            if self.ground.get(i).is_some_and(|z| !area.reaches(*z)) {
                 continue;
             }
             let (bare, n) = &mut self.bare[i];
@@ -339,8 +346,8 @@ impl NavGrid {
         if self.bare.is_empty() {
             self.bare = self.cost.iter().map(|c| (*c, 0)).collect();
         }
-        for i in 0..self.cost.len() {
-            let p = self.center(i % self.width, i / self.width);
+        for i in 0..self.cells() {
+            let p = self.spot(i);
             let t = (p - a).dot(b - a) / (b - a).length_squared().max(1.0);
             if !(0.0..=1.0).contains(&t) || p.distance(a.lerp(b, t)) > half {
                 continue;
@@ -366,6 +373,62 @@ impl NavGrid {
         tall: f32,
         shut: &dyn Fn(&str) -> bool,
     ) -> NavGrid {
+        /// What a bridge itself takes of the room below it.
+        const THICK: f32 = 60.0;
+        let mut nav = Self::level(map, blockers, cell, clearance, tall, shut, None);
+        let bridge = |p: Vec2| {
+            let z = map.deck_at(p.x, p.y)?;
+            (z - map.terrain_at(p.x, p.y) > tall + THICK).then_some(z)
+        };
+        let (w, n) = (nav.width, nav.cells());
+        let mut below = vec![false; n];
+        if !map.decks.is_empty() {
+            for i in (0..n).filter(|i| bridge(nav.spot(*i)).is_some()) {
+                let (x, y) = (i % w, i / w);
+                for v in y.saturating_sub(2)..=(y + 2).min(nav.height - 1) {
+                    for u in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                        below[v * w + u] = true;
+                    }
+                }
+            }
+        }
+        if !below.contains(&true) {
+            return nav;
+        }
+        let low = Self::level(map, blockers, cell, clearance, tall, shut, Some(&below));
+        let mut ground = nav.ground.to_vec();
+        ground.resize(n * 2, f32::NAN);
+        nav.cost.resize(n * 2, BLOCKED);
+        for i in (0..n).filter(|i| below[*i]) {
+            let p = nav.spot(i);
+            ground[n + i] = low.ground[i];
+            if bridge(p).is_some() {
+                nav.cost[n + i] = low.cost[i];
+            } else if map.deck_at(p.x, p.y).is_none() && nav.cost[i] == BLOCKED {
+                // beside a bridge it only looks steep
+                nav.cost[i] = low.cost[i];
+            }
+        }
+        nav.ground = ground.into();
+        nav
+    }
+
+    /// One level of the grid: what one sees from above, or the ground
+    /// `below` the bridges.
+    fn level(
+        map: &Map,
+        blockers: &[Footprint],
+        cell: f32,
+        clearance: f32,
+        tall: f32,
+        shut: &dyn Fn(&str) -> bool,
+        below: Option<&[bool]>,
+    ) -> NavGrid {
+        let height_at = |x: f32, y: f32| match below {
+            Some(_) => map.terrain_at(x, y),
+            None => map.height_at(x, y),
+        };
+        let skip = |i: usize| below.is_some_and(|b| !b[i]);
         let b = map.bounds();
         let border = [b[0], b[1], b[3], b[4]];
         let half = oe_formats::e4m::WORLD_HALF_SIZE;
@@ -421,7 +484,11 @@ impl NavGrid {
             );
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if point_in_polygon(center(x, y), &area.points) {
+                    let p = center(x, y);
+                    if skip(y * width + x) || !point_in_polygon(p, &area.points) {
+                        continue;
+                    }
+                    if area.is_water() || area.reaches(height_at(p.x, p.y)) {
                         let c = &mut cost[y * width + x];
                         let rail = &mut rails[y * width + x];
                         if value == BLOCKED {
@@ -436,7 +503,7 @@ impl NavGrid {
         }
 
         // bridges lead over the water
-        if !map.decks.is_empty() {
+        if !map.decks.is_empty() && below.is_none() {
             for y in 0..height {
                 for x in 0..width {
                     let p = center(x, y);
@@ -464,6 +531,11 @@ impl NavGrid {
                         let t = ((p - a).dot(b - a) / (b - a).length_squared().max(1.0))
                             .clamp(0.0, 1.0);
                         let c = &mut cost[y * width + x];
+                        // the street over the bridge is none below it
+                        let z = w[0][2] + (w[1][2] - w[0][2]) * t;
+                        if below.is_some() && (z - map.terrain_at(p.x, p.y)).abs() > 150.0 {
+                            continue;
+                        }
                         if *c != BLOCKED && p.distance(a.lerp(b, t)) <= half {
                             *c = STREET;
                         }
@@ -475,8 +547,11 @@ impl NavGrid {
         // steep terrain (quay walls, cliffs)
         for y in 0..height {
             for x in 0..width {
+                if skip(y * width + x) {
+                    continue;
+                }
                 let p = center(x, y);
-                let h = |dx: f32, dy: f32| map.height_at(p.x + dx, p.y + dy);
+                let h = |dx: f32, dy: f32| height_at(p.x + dx, p.y + dy);
                 let d = cell * 0.5;
                 let slope = ((h(d, 0.0) - h(-d, 0.0))
                     .abs()
@@ -486,7 +561,7 @@ impl NavGrid {
                 let on = |dx: f32, dy: f32| map.deck_at(p.x + dx, p.y + dy).is_some();
                 let step = slope > 0.45 && (on(d, 0.0) != on(-d, 0.0) || on(0.0, d) != on(0.0, -d));
                 // the floors of an oil rig have ramps and low sills
-                let ramp = map.deck_terrain_at(p.x, p.y).is_some();
+                let ramp = below.is_none() && map.deck_terrain_at(p.x, p.y).is_some();
                 // and edges: up there one can stand at them, below them not
                 if ramp {
                     let r = d * 1.1;
@@ -505,7 +580,7 @@ impl NavGrid {
 
         let ground: Vec<f32> = (0..width * height)
             .map(|i| center(i % width, i / width))
-            .map(|p| map.height_at(p.x, p.y))
+            .map(|p| height_at(p.x, p.y))
             .collect();
 
         // solid objects, grown by the vehicle clearance
@@ -646,6 +721,7 @@ impl NavGrid {
             border: self.border,
             tall: self.tall,
             ground: self.ground.clone(),
+            road_cost: self.road_cost,
             ..NavGrid::from_cost(self.origin, self.cell, self.width, self.height, cost)
         }
     }
@@ -747,6 +823,65 @@ impl NavGrid {
         (x < self.width && y < self.height).then_some((x, y))
     }
 
+    /// The cells of one level.
+    fn cells(&self) -> usize {
+        self.width * self.height
+    }
+
+    /// Where cell `i` is, on either level.
+    fn spot(&self, i: usize) -> Vec2 {
+        let i = i % self.cells();
+        self.center(i % self.width, i / self.width)
+    }
+
+    /// From cell `i` to the one next to it at `n` (counted on the upper
+    /// level), on the level one gets to; `None` when one can't.
+    fn step(&self, i: usize, n: usize) -> Option<usize> {
+        let all = self.cells();
+        if self.cost.len() == all {
+            return (self.cost[n] != BLOCKED).then_some(n);
+        }
+        let near = |a: usize, b: usize| {
+            // only where there are two levels it matters
+            let two = !self.ground[all + a % all].is_nan() || !self.ground[all + b % all].is_nan();
+            !two || (self.ground[a] - self.ground[b]).abs() < self.cell * 0.9
+        };
+        let (same, other) = if i >= all { (n + all, n) } else { (n, n + all) };
+        let free = |b: &usize| self.cost[*b] != BLOCKED && near(i, *b);
+        [same, other].into_iter().find(free)
+    }
+
+    /// The cell at `p`: the one below a bridge for somebody down there.
+    fn node(&self, p: Vec2, z: Option<f32>) -> Option<usize> {
+        let (x, y) = self.cell_of(p)?;
+        let (i, all) = (y * self.width + x, self.cells());
+        let low = z.filter(|_| self.cost.len() > all && self.cost[all + i] != BLOCKED);
+        let below = low.is_some_and(|z| {
+            let far = |i: usize| (self.ground[i] - z).abs();
+            far(all + i) < far(i)
+        });
+        Some(if below { all + i } else { i })
+    }
+
+    /// [`Self::line_within`] on the level the line starts at.
+    fn line_from(&self, start: usize, end: usize, a: Vec2, b: Vec2, max_cost: u8) -> bool {
+        let steps = ((b - a).length() / (self.cell * 0.4)).ceil().max(1.0) as usize;
+        let mut at = start;
+        for i in 0..=steps {
+            let Some((x, y)) = self.cell_of(a.lerp(b, i as f32 / steps as f32)) else {
+                return false;
+            };
+            let n = y * self.width + x;
+            if n != at % self.cells() {
+                match self.step(at, n) {
+                    Some(n) if self.cost[n] <= max_cost => at = n,
+                    _ => return false,
+                }
+            }
+        }
+        at == end
+    }
+
     pub fn center(&self, x: usize, y: usize) -> Vec2 {
         self.origin + Vec2::new((x as f32 + 0.5) * self.cell, (y as f32 + 0.5) * self.cell)
     }
@@ -754,6 +889,14 @@ impl NavGrid {
     pub fn is_free(&self, p: Vec2) -> bool {
         self.cell_of(p)
             .is_some_and(|(x, y)| self.cost[y * self.width + x] != BLOCKED)
+    }
+
+    /// Can one be below the bridge at `p`?
+    pub fn is_free_below(&self, p: Vec2) -> bool {
+        self.cell_of(p).is_some_and(|(x, y)| {
+            let i = self.cells() + y * self.width + x;
+            self.cost.get(i).is_some_and(|c| *c != BLOCKED)
+        })
     }
 
     /// Nearest free cell centre to `p` (searching outward), if any.
@@ -790,7 +933,7 @@ impl NavGrid {
 
     /// Every cell that can be reached from `from` (flood fill).
     pub fn reachable(&self, from: Vec2) -> Vec<bool> {
-        let mut seen = vec![false; self.width * self.height];
+        let mut seen = vec![false; self.cost.len()];
         let Some(start) = (if self.is_free(from) {
             Some(from)
         } else {
@@ -805,14 +948,17 @@ impl NavGrid {
         let mut stack = vec![sy * w + sx];
         seen[sy * w + sx] = true;
         while let Some(i) = stack.pop() {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let c = i % self.cells();
+            let (x, y) = ((c % w) as i64, (c / w) as i64);
             for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let (nx, ny) = (x + dx, y + dy);
                 if nx < 0 || ny < 0 || nx >= w as i64 || ny >= self.height as i64 {
                     continue;
                 }
-                let n = ny as usize * w + nx as usize;
-                if !seen[n] && self.cost[n] != BLOCKED {
+                let Some(n) = self.step(i, ny as usize * w + nx as usize) else {
+                    continue;
+                };
+                if !seen[n] {
                     seen[n] = true;
                     stack.push(n);
                 }
@@ -846,7 +992,7 @@ impl NavGrid {
     /// blocked) and count the cells of each.
     fn count_regions(&self) -> (Vec<u32>, Vec<usize>) {
         let w = self.width;
-        let mut label = vec![0u32; w * self.height];
+        let mut label = vec![0u32; self.cost.len()];
         let mut sizes = vec![0usize];
         let mut stack = Vec::new();
         for i in 0..label.len() {
@@ -859,9 +1005,11 @@ impl NavGrid {
             stack.push(i);
             while let Some(c) = stack.pop() {
                 sizes[id as usize] += 1;
+                let from = c;
+                let c = from % self.cells();
                 let (x, y) = (c % w, c / w);
                 let mut visit = |n: usize| {
-                    if label[n] == 0 && self.cost[n] != BLOCKED {
+                    if let Some(n) = self.step(from, n).filter(|n| label[*n] == 0) {
                         label[n] = id;
                         stack.push(n);
                     }
@@ -887,11 +1035,11 @@ impl NavGrid {
     /// further away a road may be and still be preferred.
     fn nearest_in(&self, label: &[u32], id: u32, p: Vec2, off_road: f32) -> Option<Vec2> {
         let mut best: Option<(f32, Vec2)> = None;
-        for (i, l) in label.iter().enumerate() {
+        for (i, l) in label.iter().take(self.cells()).enumerate() {
             if *l != id {
                 continue;
             }
-            let c = self.center(i % self.width, i / self.width);
+            let c = self.spot(i);
             let road = self.cost[i] <= self.road_cost;
             let d = c.distance(p) + if road { 0.0 } else { off_road };
             if best.is_none_or(|b| d < b.0) {
@@ -910,13 +1058,59 @@ impl NavGrid {
             .unwrap_or(p)
     }
 
-    /// The nearest cell of the biggest connected part that `good` accepts.
-    pub fn nearest_where(&self, p: Vec2, good: impl Fn(Vec2) -> bool) -> Option<Vec2> {
+    /// A real part of the map (an island) has this many cells; less is just
+    /// a yard.
+    fn yard(&self) -> usize {
+        (5_000_000.0 / (self.cell * self.cell)) as usize
+    }
+
+    /// The part of the map `p` is in, or the biggest one if that is only a
+    /// yard.
+    fn part_of(&self, p: Vec2) -> Option<u32> {
         let (label, sizes) = self.regions();
         let main = (1..sizes.len()).max_by_key(|&i| sizes[i])? as u32;
+        let p = Some(p).filter(|p| self.is_free(*p));
+        let own = p.and_then(|p| Some(label[self.node(p, None)?]));
+        Some(
+            own.filter(|&l| sizes[l as usize] > self.yard())
+                .unwrap_or(main),
+        )
+    }
+
+    /// The spot nearest to `to` that one can get to from `from`.
+    pub fn nearest_to(&self, from: Vec2, to: Vec2) -> Option<Vec2> {
+        let part = self.part_of(from)?;
+        self.nearest_in(&self.regions().0, part, to, 0.0)
+    }
+
+    /// The spot nearest to `p` in a part of the map that has a road to its
+    /// edge: from where one gets there from outside.
+    pub fn near_way_in(&self, p: Vec2) -> Vec2 {
+        /// Another part has to be this much closer than the biggest one.
+        const CLOSER: f32 = 400.0;
+        let main = self.near_road(p);
+        let (label, sizes) = self.regions();
+        let mut open = vec![false; sizes.len()];
+        for (i, l) in label.iter().take(self.cells()).enumerate() {
+            let road = self.cost[i] != BLOCKED && self.cost[i] <= self.road_cost;
+            open[*l as usize] |= road && self.to_border(self.spot(i)) < 450.0;
+        }
+        (1..sizes.len())
+            .filter(|&i| open[i] && sizes[i] > self.yard())
+            .filter_map(|i| self.nearest_in(label, i as u32, p, 0.0))
+            .filter(|c| c.distance(p) + CLOSER < main.distance(p))
+            .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
+            .unwrap_or(main)
+    }
+
+    /// The nearest cell that `good` accepts and one can get to from `p`.
+    pub fn nearest_where(&self, p: Vec2, good: impl Fn(Vec2) -> bool) -> Option<Vec2> {
+        let (label, _) = self.regions();
+        let part = self.part_of(p)?;
         let mut best: Option<(f32, Vec2)> = None;
-        for (i, _) in label.iter().enumerate().filter(|(_, l)| **l == main) {
-            let c = self.center(i % self.width, i / self.width);
+        let upper = label.iter().take(self.cells()).enumerate();
+        for (i, _) in upper.filter(|(_, l)| **l == part) {
+            let c = self.spot(i);
             let d = c.distance_squared(p);
             if best.is_none_or(|b| d < b.0) && good(c) {
                 best = Some((d, c));
@@ -930,8 +1124,16 @@ impl NavGrid {
     /// a garage onto the road first, and to the nearest spot that can be
     /// reached when the target is fenced in (a garden behind a house).
     pub fn find_path(&self, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+        self.find_path_at(from, None, to)
+    }
+
+    /// The same for somebody at height `z`, who may be below a bridge.
+    pub fn find_path_at(&self, from: Vec2, z: Option<f32>, to: Vec2) -> Option<Vec<Vec2>> {
         let (label, sizes) = self.regions();
-        let id_at = |p: Vec2| {
+        let id_at = |p: Vec2, z: Option<f32>| {
+            if let Some(n) = self.node(p, z).filter(|n| *n >= self.cells()) {
+                return Some(label[n]);
+            }
             let p = if self.is_free(p) {
                 p
             } else {
@@ -941,15 +1143,15 @@ impl NavGrid {
             Some(label[y * self.width + x])
         };
         let main = (1..sizes.len()).max_by_key(|&i| sizes[i])? as u32;
-        let here = id_at(from)?;
-        if id_at(to)? == here {
-            return self.connected_path(from, to);
+        let here = id_at(from, z)?;
+        if id_at(to, None)? == here {
+            return self.connected_at(from, z, to);
         }
         // a real part of the map (an island), not just a yard?
-        let yard = 5_000_000.0 / (self.cell * self.cell);
-        if here == main || sizes[here as usize] as f32 > yard {
+        let yard = self.yard();
+        if here == main || sizes[here as usize] > yard {
             let goal = self.nearest_in(label, here, to, 0.0)?;
-            return self.connected_path(from, goal);
+            return self.connected_at(from, z, goal);
         }
         let mut part = main;
         let mut exit = self.nearest_in(label, main, from, 400.0)?;
@@ -963,7 +1165,7 @@ impl NavGrid {
         let good = |e: Vec2| e.distance(from) < FAR && (height(e) - height(from)).abs() < STEEP;
         if !good(exit) {
             let other = (1..sizes.len() as u32)
-                .filter(|&i| i != main && sizes[i as usize] as f32 > yard)
+                .filter(|&i| i != main && sizes[i as usize] > yard)
                 .filter_map(|i| Some((i, self.nearest_in(label, i, from, 400.0)?)))
                 .filter(|(_, e)| good(*e))
                 .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)));
@@ -971,7 +1173,7 @@ impl NavGrid {
                 Some(o) => (part, exit) = o,
                 None if (height(exit) - height(from)).abs() >= STEEP => {
                     let goal = self.nearest_in(label, here, to, 0.0)?;
-                    return self.connected_path(from, goal);
+                    return self.connected_at(from, z, goal);
                 }
                 None => {}
             }
@@ -985,7 +1187,13 @@ impl NavGrid {
     /// Shortest path over free cells. The ends move to the nearest free
     /// spot if they are blocked.
     pub fn connected_path(&self, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
-        let start = if self.is_free(from) {
+        self.connected_at(from, None, to)
+    }
+
+    fn connected_at(&self, from: Vec2, z: Option<f32>, to: Vec2) -> Option<Vec<Vec2>> {
+        let all = self.cells();
+        let low = self.node(from, z).filter(|n| *n >= all);
+        let start = if low.is_some() || self.is_free(from) {
             from
         } else {
             self.nearest_free(from)?
@@ -998,14 +1206,15 @@ impl NavGrid {
         let (sx, sy) = self.cell_of(start)?;
         let (gx, gy) = self.cell_of(goal)?;
         let (w, h) = (self.width, self.height);
-        let s = sy * w + sx;
+        let s = low.unwrap_or(sy * w + sx);
         let g = gy * w + gx;
 
-        let mut dist = vec![f32::INFINITY; w * h];
-        let mut came = vec![usize::MAX; w * h];
+        let mut dist = vec![f32::INFINITY; self.cost.len()];
+        let mut came = vec![usize::MAX; self.cost.len()];
         let mut open = BinaryHeap::new();
         dist[s] = 0.0;
         let heur = |i: usize| {
+            let i = i % all;
             let (x, y) = ((i % w) as f32, (i / w) as f32);
             let (dx, dy) = ((x - gx as f32).abs(), (y - gy as f32).abs());
             // octile distance with the cheapest (road) cost
@@ -1026,22 +1235,21 @@ impl NavGrid {
             if idx == g {
                 break;
             }
-            let (x, y) = ((idx % w) as i32, (idx / w) as i32);
+            let (x, y) = ((idx % all % w) as i32, (idx % all / w) as i32);
             for (dx, dy, len) in DIRS {
                 let (nx, ny) = (x + dx, y + dy);
                 if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
                     continue;
                 }
-                let n = ny as usize * w + nx as usize;
-                let c = self.cost[n];
-                if c == BLOCKED {
+                let Some(n) = self.step(idx, ny as usize * w + nx as usize) else {
                     continue;
-                }
+                };
+                let c = self.cost[n];
                 // no cutting corners past blocked cells
                 if dx != 0 && dy != 0 {
                     let a = y as usize * w + nx as usize;
                     let b = ny as usize * w + x as usize;
-                    if self.cost[a] == BLOCKED || self.cost[b] == BLOCKED {
+                    if self.step(idx, a).is_none() || self.step(idx, b).is_none() {
                         continue;
                     }
                 }
@@ -1066,7 +1274,7 @@ impl NavGrid {
             cells.push(cur);
         }
         cells.reverse();
-        let mut raw: Vec<Vec2> = cells.iter().map(|&i| self.center(i % w, i / w)).collect();
+        let mut raw: Vec<Vec2> = cells.iter().map(|&i| self.spot(i)).collect();
         raw[0] = start;
         *raw.last_mut().unwrap() = goal;
 
@@ -1079,7 +1287,12 @@ impl NavGrid {
             let mut j = raw.len() - 1;
             while j > i + 1 {
                 let worst = costs[i..=j].iter().copied().max().unwrap_or(u8::MAX);
-                if self.line_within(raw[i], raw[j], worst) {
+                let straight = if self.cost.len() == all {
+                    self.line_within(raw[i], raw[j], worst)
+                } else {
+                    self.line_from(cells[i], cells[j], raw[i], raw[j], worst)
+                };
+                if straight {
                     break;
                 }
                 j -= 1;

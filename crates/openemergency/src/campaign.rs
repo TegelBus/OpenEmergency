@@ -156,6 +156,12 @@ pub(super) enum Verdict {
     Clear,
 }
 
+/// Knocked out on dry land; the water carries people along a path.
+fn stays_down(p: &Person, world: &WorldAsset) -> bool {
+    let at = p.position;
+    p.is_down() && !p.drowning && !p.in_water && world.map.water_at(at.x, at.y).is_none()
+}
+
 impl App {
     /// The text for an id; anything else stays as it is.
     pub(super) fn text(&self, id: &str) -> String {
@@ -339,7 +345,6 @@ impl App {
         self.state.opened.crew = unit.map_or(0, |u| self.crew_of(&u).len() as i64);
         self.state.update(dt);
         self.state.count_people(&self.persons);
-        self.change_areas();
         self.free_the_pinned();
         self.fire_news();
         self.drop_things(dt);
@@ -358,6 +363,9 @@ impl App {
             run.trigger_wait = 0.1;
             self.check_triggers();
             self.mission_call(Vec3::ZERO, "Update", Vec::new());
+            if self.state.cut_scene {
+                self.mission_call(Vec3::ZERO, "UpdateCutScene", Vec::new());
+            }
         }
         if judge {
             if let Some(r) = self.run.as_mut() {
@@ -636,7 +644,7 @@ impl App {
     }
 
     /// Parts of the map that became passable, or stopped being so.
-    fn change_areas(&mut self) {
+    pub(super) fn change_areas(&mut self) {
         if self.state.areas.is_empty() {
             return;
         }
@@ -648,8 +656,7 @@ impl App {
             self.state.changed_areas.insert(i, class.clone());
             let class = class.to_lowercase();
             let shut = class.contains("water") || class.contains("barricade");
-            let points = world.map.areas[i].points.clone();
-            world.shut_area(&points, shut);
+            world.shut_area(i, shut);
         }
     }
 
@@ -675,7 +682,16 @@ impl App {
                 _ => 0,
             }
         };
+        if self
+            .persons
+            .iter()
+            .any(|p| p.id == id && stays_down(p, &world))
+        {
+            return;
+        }
         self.state.followers.insert(id, path);
+        self.state.path_speed.insert(id, speed);
+        self.state.held_off.remove(&id);
         if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id && !v.flies) {
             let from = rest(v.position);
             v.path = std::iter::once(v.position)
@@ -752,8 +768,13 @@ impl App {
             }
             true
         });
+        self.back_on_the_path();
         for id in self.state.followers.keys() {
             let person = self.persons.iter().find(|p| p.id == *id);
+            // they do something else first
+            if self.state.held_off.contains(id) {
+                continue;
+            }
             let vehicle = self.vehicles.iter().find(|v| v.id == *id && !v.flies);
             let there = person.is_some_and(|p| !p.is_moving())
                 || vehicle.is_some_and(|v| v.next >= v.path.len());
@@ -774,6 +795,41 @@ impl App {
         done.dedup();
         for id in done {
             self.end_of_path(id);
+        }
+    }
+
+    /// Whoever got something else to do on their path goes on when that is
+    /// done; who was knocked out or arrested does not.
+    fn back_on_the_path(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let mut again = Vec::new();
+        for p in &self.persons {
+            let Some(&path) = self.state.followers.get(&p.id) else {
+                self.state.held_off.remove(&p.id);
+                continue;
+            };
+            if stays_down(p, &world) || p.arrested_by.is_some() {
+                self.state.followers.remove(&p.id);
+                self.state.held_off.remove(&p.id);
+                continue;
+            }
+            let on_it = matches!(p.actions.current, Some(Action::UsePath(_)));
+            if !p.actions.is_idle() && !on_it {
+                self.state.held_off.insert(p.id);
+            } else if self.state.held_off.contains(&p.id) && !p.is_moving() {
+                self.state.held_off.remove(&p.id);
+                let points = world.map.paths.get(path).map(|p| &p.points);
+                let end = points.and_then(|p| Some(Vec3::from(*p.last()?).truncate()));
+                if end.is_some_and(|e| e.distance(p.position) > 150.0) {
+                    again.push((p.id, path));
+                }
+            }
+        }
+        for (id, path) in again {
+            let speed = self.state.path_speed.get(&id).copied().flatten();
+            self.follow_path(id, path, speed);
         }
     }
 
@@ -895,6 +951,14 @@ impl App {
 
     // ---- actions and commands ----------------------------------------------
 
+    /// Who is shut in there, or was until a moment ago.
+    fn enclosed_in(&self, thing: i64) -> Option<i64> {
+        let inside = |p: &&Person| p.trapped_in.map(i64::from) == Some(thing);
+        let who = self.persons.iter().find(inside).map(|p| p.id);
+        let freed = self.freed.filter(|f| f.0 == thing).map(|f| f.1);
+        who.or(freed).map(i64::from)
+    }
+
     /// What the script gets to know about an action.
     fn callback(&self, id: u32, a: &Action) -> Value {
         let thing = |i: u32| Value::Int(i as i64);
@@ -946,7 +1010,7 @@ impl App {
                 Value::Int(*t),
                 Value::Int(*child),
                 Value::Int(me.map_or(0, |p| p.equipment)),
-                Value::Int(*t),
+                Value::Int(self.enclosed_in(*t).unwrap_or(*t)),
             ],
             Action::EnterHouse(h) | Action::ScoutHouse(h) | Action::InstallAt(h) => {
                 vec![house(*h)]

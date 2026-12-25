@@ -1352,7 +1352,7 @@ impl App {
             let lead = self
                 .persons
                 .iter()
-                .find(|o| o.id == officer && o.on_foot())
+                .find(|o| o.id == officer && o.on_foot() && !o.is_down())
                 .map(|o| (o.position, V2::from_angle(o.heading), o.running));
             let p = &mut self.persons[i];
             let Some((at, ahead, running)) = lead else {
@@ -1548,6 +1548,7 @@ impl App {
             if p.trapped_in == Some(vehicle) {
                 p.trapped_in = None;
                 p.hidden = false;
+                self.freed = Some((vehicle.into(), p.id));
                 (p.position, p.heading) = spots[n % spots.len()];
                 p.place(&world.map);
                 n += 1;

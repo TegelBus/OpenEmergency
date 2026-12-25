@@ -160,7 +160,12 @@ impl WorldAsset {
     /// walk there.
     pub fn house_at(&self, p: glam::Vec2) -> Option<(usize, f32)> {
         let mut all = self.houses.iter().enumerate();
-        let there = all.find(|(_, h)| h.contains(p) && h.nav.is_free(p));
+        // or next to a table or against a wall
+        let near = |h: &house::House| {
+            let free = h.nav.nearest_free(p);
+            free.is_some_and(|f| f.distance(p) < 75.0)
+        };
+        let there = all.find(|(_, h)| h.contains(p) && near(h));
         there.map(|(n, h)| (n, h.floor))
     }
 
@@ -176,9 +181,10 @@ impl WorldAsset {
     }
 
     /// Close or open an area for whoever drives or walks.
-    pub fn shut_area(&mut self, points: &[[f32; 3]], shut: bool) {
+    pub fn shut_area(&mut self, area: usize, shut: bool) {
+        let area = &self.map.areas[area];
         for nav in [&mut self.nav, &mut self.nav_person, &mut self.nav_diver] {
-            nav.set_area(points, shut);
+            nav.set_area(area, shut);
         }
     }
 
@@ -1079,14 +1085,42 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
             }
             continue;
         }
-        deck.retain(|k, z| over(k, z) > HIGH);
+        // glass or dirt on a bridge is no floor of its own
+        let lies = |k: &(i32, i32), z: &f32| map.decks.get(k).is_some_and(|d| z - d < 60.0);
+        deck.retain(|k, z| over(k, z) > HIGH && !lies(k, z));
         found.push((info.terrain.to_lowercase(), deck));
     }
     let mut floors: Deck = HashMap::new();
     let (own, mut rest): (Vec<_>, Vec<_>) = found
         .into_iter()
         .partition(|(t, d)| t != "barricade" && d.len() >= LARGE);
-    if own.is_empty() && stands.is_empty() {
+    // a pier: from its end one steps onto the quay
+    let quay = |deck: &Deck| {
+        let edge = |(k, z): (&(i32, i32), &f32)| {
+            [(3, 0), (-3, 0), (0, 3), (0, -3)].iter().any(|d| {
+                let (x, y) = (k.0 + d.0, k.1 + d.1);
+                let (x, y) = ((x as f32 + 0.5) * c, (y as f32 + 0.5) * c);
+                (map.terrain_at(x, y) - z).abs() < 40.0
+            })
+        };
+        // level all over, unlike what came down somewhere
+        let mut all: Vec<f32> = deck.values().copied().collect();
+        all.sort_by(f32::total_cmp);
+        let mid = all.get(all.len() / 2).copied().unwrap_or(0.0);
+        let level = all.iter().filter(|z| (*z - mid).abs() < 10.0).count();
+        deck.len() >= STEPS
+            && level * 10 > deck.len() * 9
+            && deck.iter().filter(|e| edge(*e)).count() >= 4
+    };
+    let mut piers = Vec::new();
+    rest.retain(|(_, deck)| {
+        let is = quay(deck);
+        if is {
+            piers.push(deck.clone());
+        }
+        !is
+    });
+    if own.is_empty() && stands.is_empty() && piers.is_empty() {
         return;
     }
     let mut lay = |terrain: &str, deck: Deck, floors: &mut Deck| {
@@ -1098,7 +1132,7 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
             }
         }
     };
-    for deck in stands {
+    for deck in stands.into_iter().chain(piers) {
         lay("person only", deck, &mut floors);
     }
     for (terrain, deck) in own {

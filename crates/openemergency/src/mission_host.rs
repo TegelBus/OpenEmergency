@@ -1493,7 +1493,7 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "ExposeContamination" => {
-                p.health.contaminated = true;
+                p.health.contaminated |= !p.sealed();
                 Value::Void
             }
             "IsContaminated" => Value::Bool(p.health.contaminated),

@@ -44,7 +44,7 @@ pub struct Thing {
     /// Not where the map has it any more: drawn on its own.
     pub moved: bool,
     /// Shown or taken out of sight during the game.
-    changed: bool,
+    pub changed: bool,
     /// How full of air it is, for jump pads: 0 to 1.
     pub blown: f32,
     /// The way a gate moves, and since how many seconds.

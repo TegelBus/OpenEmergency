@@ -55,6 +55,8 @@ pub struct Person {
     pub house: Option<(usize, f32)>,
     /// Doors on the way: after this corner of the path the person is in …
     pub doors: Vec<(usize, Option<(usize, f32)>)>,
+    /// Below a bridge, not on it.
+    pub below: bool,
     /// Inside a house nobody has looked into yet.
     pub unseen: bool,
     /// Whom they cannot get to, so that they look for somebody else.
@@ -319,6 +321,7 @@ impl Person {
             transform: Mat4::IDENTITY,
             house: None,
             doors: Vec::new(),
+            below: false,
             unseen: false,
             beyond: Vec::new(),
             washed: 0.0,
@@ -431,8 +434,9 @@ impl Person {
     ) -> Option<(Vec<Vec2>, Option<usize>)> {
         let nav = self.nav(world);
         let wet = world.can_dive(to) && self.is_diver();
+        let z = (self.below && from == self.position).then_some(self.transform.w_axis.z);
         if wet == self.in_water {
-            return Some((nav.find_path(from, to)?, self.in_water.then_some(0)));
+            return Some((nav.find_path_at(from, z, to)?, self.in_water.then_some(0)));
         }
         let map = &world.map;
         let dry = |p: Vec2| map.water_at(p.x, p.y).is_none() && map.deck_at(p.x, p.y).is_none();
@@ -444,7 +448,7 @@ impl Person {
         } else {
             (nav, &world.nav_person)
         };
-        let mut path = first.find_path(from, edge)?;
+        let mut path = first.find_path_at(from, z, edge)?;
         let corner = path.len();
         path.extend(second.find_path(edge, to)?.into_iter().skip(1));
         Some((path, wet.then_some(corner)))
@@ -619,6 +623,7 @@ impl Person {
         let pace = if self.held > 0.0 { 0.0 } else { self.pace };
         let mut step = speed * pace * dt;
         let was_moving = self.is_moving();
+        let was = self.position;
         while self.next < self.path.len() && step > 0.0 {
             let target = self.path[self.next];
             let to = target - self.position;
@@ -640,6 +645,9 @@ impl Person {
                 self.position += to / dist * step;
             }
             step = 0.0;
+        }
+        if self.position != was {
+            self.below = crate::units::goes_below(map, was, self.position, self.below);
         }
         if was_moving && !self.is_moving() {
             self.wade(map);
@@ -739,6 +747,7 @@ impl Person {
                 self.ledge.map_or(0.0, |l| l.1)
             }
             (_, Some(z)) => z - self.depth(z - map.terrain_at(x, y)),
+            _ if self.below => map.terrain_at(x, y),
             _ => map.height_at(x, y),
         };
         self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))

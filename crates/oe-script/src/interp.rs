@@ -291,7 +291,8 @@ fn list_method(
     args: &[Value],
 ) -> Option<Value> {
     let n = name;
-    if n.starts_with("GetNum") || n == "GetSize" || n == "Size" {
+    // how many of them burn only the game knows
+    if n.starts_with("GetNum") && n != "GetNumBurningObjects" || n == "GetSize" || n == "Size" {
         return Some(Value::Int(items.borrow().len() as i64));
     }
     if n.starts_with("Get") && args.len() == 1 && !n.starts_with("GetNum") {

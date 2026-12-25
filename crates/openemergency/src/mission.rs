@@ -372,6 +372,12 @@ pub struct MissionState {
     pub keep_at_end: BTreeSet<usize>,
     /// Who follows which path.
     pub followers: BTreeMap<u32, usize>,
+    /// How fast they go, if a script said so.
+    #[serde(default)]
+    pub path_speed: BTreeMap<u32, Option<f32>>,
+    /// Those who do something else before they go on along it.
+    #[serde(default)]
+    pub held_off: BTreeSet<u32>,
     /// Where things were when the triggers were last looked at.
     #[serde(skip)]
     pub places: BTreeMap<u32, Vec3>,

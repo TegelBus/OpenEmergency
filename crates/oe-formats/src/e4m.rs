@@ -62,6 +62,19 @@ impl Area {
     pub fn is_water(&self) -> bool {
         self.class.to_lowercase().contains("water")
     }
+
+    /// Does it count for somebody at height `z`? What closes off the bank
+    /// below a bridge says nothing about the bridge.
+    pub fn reaches(&self, z: f32) -> bool {
+        const BELOW: f32 = 100.0;
+        const ABOVE: f32 = 25.0;
+        if self.height <= 0.0 {
+            return true;
+        }
+        let all = self.points.iter().map(|p| p[2]);
+        let (lo, hi) = all.fold((f32::MAX, f32::MIN), |(a, b), z| (a.min(z), b.max(z)));
+        (lo - BELOW..=hi + self.height + ABOVE).contains(&z)
+    }
 }
 
 /// A place that tells the script when something gets there.
@@ -1033,6 +1046,16 @@ impl Map {
     /// Height (cm) of what one stands on at x, y: a bridge or the ground.
     pub fn height_at(&self, x: f32, y: f32) -> f32 {
         self.deck_at(x, y).unwrap_or_else(|| self.terrain_at(x, y))
+    }
+
+    /// What somebody at height `z` has below them at x, y: of a bridge and
+    /// the ground under it the nearest one.
+    pub fn floor_near(&self, x: f32, y: f32, z: f32) -> f32 {
+        let ground = self.terrain_at(x, y);
+        match self.deck_at(x, y) {
+            Some(d) if (d - z).abs() <= (ground - z).abs() => d,
+            _ => ground,
+        }
     }
 
     /// Height of the water surface at x, y, where there is water.
