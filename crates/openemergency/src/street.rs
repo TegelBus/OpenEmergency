@@ -457,7 +457,9 @@ impl App {
             let a = self.random() * std::f32::consts::TAU;
             let r = radius * self.random().sqrt();
             let p = at + V2::from_angle(a) * r;
-            if self.street.can_walk(&world, p) {
+            // not over the edge of what is played on
+            let over = in_play(&world, at) && !in_play(&world, p);
+            if !over && self.street.can_walk(&world, p) {
                 return Some(p);
             }
         }
