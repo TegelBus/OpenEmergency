@@ -706,6 +706,7 @@ impl App {
                 }
             }
             "idlers" => self.idlers(),
+            "fear" => self.frightened(),
             "folk" => self.folk(rest),
             "traffic" => {
                 let cars: Vec<_> = self.vehicles.iter().filter(|v| v.ambient).collect();
@@ -732,6 +733,17 @@ impl App {
                 None => "not found".into(),
             },
             "burn" => match self.play_find(rest) {
+                // whatever is nearest to a spot, all of it
+                Some((FLOOR_ID, at)) => {
+                    let far = |o: &crate::fire::FireObject| o.center.distance(at) - o.radius;
+                    let all = self.fires.objects.iter();
+                    let near = all.min_by(|a, b| far(a).total_cmp(&far(b)));
+                    let Some((id, what)) = near.map(|o| (o.id() as i64, o.prototype.clone()))
+                    else {
+                        return "nothing".into();
+                    };
+                    format!("{what} {}", self.fires.ignite(id, true))
+                }
                 Some((id, _)) => self.fires.ignite(id, false).to_string(),
                 None => "not found".into(),
             },

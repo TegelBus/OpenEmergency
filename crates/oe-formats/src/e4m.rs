@@ -302,6 +302,9 @@ pub struct Map {
     /// Bridges one can cross: height by cell of [`DECK_CELL`] cm. Not in
     /// the file; whoever loads the bridge models fills it.
     pub decks: std::collections::HashMap<(i32, i32), f32>,
+    /// The kind of terrain of those that are no bridge: a platform where
+    /// only persons may go, a landing place for helicopters.
+    pub deck_terrain: std::collections::HashMap<(i32, i32), std::sync::Arc<str>>,
     /// The water areas, ready to look up heights in.
     pub waters: Vec<Water>,
     /// Where the player looks at the start.
@@ -803,6 +806,7 @@ impl Map {
             sounds,
             decals: find_decals(data, r.o),
             decks: Default::default(),
+            deck_terrain: Default::default(),
             camera,
             cameras,
             talks,
@@ -819,6 +823,12 @@ impl Map {
         }
         let c = |v: f32| (v / DECK_CELL).floor() as i32;
         self.decks.get(&(c(x), c(y))).copied()
+    }
+
+    /// The kind of terrain of the platform at x, y.
+    pub fn deck_terrain_at(&self, x: f32, y: f32) -> Option<&str> {
+        let c = |v: f32| (v / DECK_CELL).floor() as i32;
+        self.deck_terrain.get(&(c(x), c(y))).map(|t| &**t)
     }
 
     /// Height (cm) of what one stands on at x, y: a bridge or the ground.

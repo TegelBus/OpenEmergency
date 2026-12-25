@@ -172,6 +172,9 @@ pub enum Push {
     ReplaceFirst,
 }
 
+/// Seconds it takes to use something.
+pub const USE_TIME: f32 = 1.5;
+
 #[derive(Debug, Clone, Default)]
 pub struct ActionList {
     pub queue: VecDeque<Action>,
@@ -179,6 +182,10 @@ pub struct ActionList {
     pub current: Option<Action>,
     /// Seconds spent on the current action.
     pub elapsed: f32,
+    /// How long a script says it takes, in seconds.
+    pub takes: Option<f32>,
+    /// Whether scripts want to hear what the stone hits.
+    pub reports: bool,
     /// Set when the current action was replaced and the unit must stop
     /// what it was doing.
     pub interrupted: bool,

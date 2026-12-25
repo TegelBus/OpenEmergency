@@ -243,6 +243,7 @@ impl App {
                 t.stop();
                 t.ambient = false;
                 t.busy_anim = None;
+                self.scream(target, "Shot");
             }
         }
         self.has_hit(me, target);

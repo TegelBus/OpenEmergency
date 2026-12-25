@@ -292,6 +292,8 @@ pub fn rotation_from_rows(m: &[f32; 9]) -> Mat3 {
 }
 
 struct ProtoInfo {
+    /// `TerrainNameN`: who may go where it is.
+    terrain: String,
     jump: Option<[f32; 3]>,
     flags: i32,
     model: Option<usize>,
@@ -405,6 +407,11 @@ impl Loader<'_> {
                     })
                     .collect();
                 Some(Arc::new(ProtoInfo {
+                    terrain: proto
+                        .root
+                        .attr_str("TerrainNameN")
+                        .unwrap_or_default()
+                        .to_string(),
                     jump: proto.jump_target(),
                     flags: proto.int("Flags").unwrap_or(0),
                     model,
@@ -689,6 +696,7 @@ pub fn load_world(
         }
     }
 
+    lay_floors(&mut map, &mut loader);
     join_banks(&mut map);
 
     for (i, obj) in map.objects.iter().enumerate() {
@@ -747,7 +755,9 @@ pub fn load_world(
         }
     };
     let cars = shut(&["car", "squadcar"]);
-    let walkers = shut(&["squad"]);
+    // the crew of a helicopter has to get to and from where it stands
+    let on_foot = shut(&["squad"]);
+    let walkers = |class: &str| !class.eq_ignore_ascii_case("helilanding") && on_foot(class);
     let mut nav = NavGrid::build(&map, &blockers, 75.0, 115.0, 300.0, &cars);
     let mut nav_person = NavGrid::build(&map, &blockers, 50.0, 18.0, 170.0, &walkers);
     for c in &mut nav_person.cost {
@@ -930,6 +940,85 @@ fn settle(map: &Map, blocks: &mut [Footprint]) {
         if f.span != crate::nav::FULL_HEIGHT {
             f.settle(map);
         }
+    }
+}
+
+/// Things one walks on far above the ground: an oil rig, a landing stage.
+fn lay_floors(map: &mut Map, loader: &mut Loader) {
+    /// Flag of prototypes whose upper side is a floor.
+    const FLOOR: i32 = 0x4000;
+    const HIGH: f32 = 100.0;
+    /// A floor of its own is at least so many cells.
+    const LARGE: usize = 400;
+    type Deck = HashMap<(i32, i32), f32>;
+    let c = oe_formats::e4m::DECK_CELL;
+    let mut found: Vec<(String, Deck)> = Vec::new();
+    for o in &map.objects {
+        let low = o.prototype.to_lowercase();
+        if is_bridge(&low) || !low.contains("/objects/") {
+            continue;
+        }
+        let ground = map.terrain_at(o.position[0], o.position[1]);
+        let wet = map.water_at(o.position[0], o.position[1]).is_some();
+        if !wet && o.position[2] < ground + HIGH {
+            continue;
+        }
+        let Some(info) = loader.prototype(&o.prototype) else {
+            continue;
+        };
+        let flags = info.flags | o.flags.unwrap_or(0);
+        let Some(model) = info.model.filter(|_| flags & FLOOR != 0) else {
+            continue;
+        };
+        let transform = Mat4::from_translation(Vec3::from(o.position))
+            * Mat4::from_mat3(rotation_from_rows(&o.rotation));
+        let model = &loader.models[model];
+        let mut deck = house::deck(&house::Placed { model, transform });
+        deck.retain(|k, z| {
+            *z > map.terrain_at((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c) + HIGH
+        });
+        found.push((info.terrain.to_lowercase(), deck));
+    }
+    let mut floors: Deck = HashMap::new();
+    let (own, mut rest): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|(t, d)| t != "barricade" && d.len() >= LARGE);
+    if own.is_empty() {
+        return;
+    }
+    let mut lay = |terrain: &str, deck: Deck, floors: &mut Deck| {
+        let terrain: std::sync::Arc<str> = terrain.into();
+        for (k, z) in deck {
+            if floors.get(&k).is_none_or(|f| *f < z) {
+                floors.insert(k, z);
+                map.deck_terrain.insert(k, terrain.clone());
+            }
+        }
+    };
+    for (terrain, deck) in own {
+        lay(&terrain, deck, &mut floors);
+    }
+    // what leads up to them
+    loop {
+        let touches = |(_, d): &(String, Deck)| {
+            d.iter().any(|(k, z)| {
+                (-2..=2).any(|x| {
+                    (-2..=2).any(|y| {
+                        let there = floors.get(&(k.0 + x, k.1 + y));
+                        there.is_some_and(|f| (f - z).abs() < 60.0)
+                    })
+                })
+            })
+        };
+        let Some(i) = rest.iter().position(touches) else {
+            break;
+        };
+        let (_, deck) = rest.swap_remove(i);
+        lay("person only", deck, &mut floors);
+    }
+    for (k, z) in floors {
+        let e = map.decks.entry(k).or_insert(z);
+        *e = e.max(z);
     }
 }
 

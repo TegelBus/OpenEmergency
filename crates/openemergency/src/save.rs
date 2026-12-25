@@ -185,6 +185,8 @@ struct MorePerson {
     #[serde(default)]
     aim: super::foes::Aim,
     #[serde(default)]
+    nerves: super::fear::Nerves,
+    #[serde(default)]
     talk: Option<String>,
 }
 
@@ -462,6 +464,7 @@ impl App {
                 jump: p.jump,
                 danger: p.danger,
                 aim: p.aim,
+                nerves: p.nerves.clone(),
                 talk: p.talk.clone(),
             }),
         });
@@ -791,6 +794,7 @@ impl App {
                 p.jump = m.jump;
                 p.danger = m.danger;
                 p.aim = m.aim;
+                p.nerves = m.nerves;
                 p.talk = m.talk;
             }
             if let Some(v) = s.boarding {

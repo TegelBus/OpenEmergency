@@ -16,6 +16,9 @@ pub struct ScriptEvent {
     pub text: String,
 }
 
+/// How far a water cannon reaches people.
+const CROWD_RANGE: f32 = 1000.0;
+
 impl App {
     /// Flying vehicles: climb, go straight there, land when told to.
     pub(super) fn fly(&mut self, dt: f32) {
@@ -398,8 +401,20 @@ impl App {
                     .extinguish(t, from, script_host::CANNON_RANGE, 40.0, dt)
             });
             let to = burning.and_then(|(t, _)| self.fires.nearest_fire(t, from));
-            match (self.vfs.clone(), to) {
-                (Some(vfs), Some(to)) if hit => self.fires.spray(&vfs, id, from, to, "waterjet01"),
+            // without a fire it drives a crowd apart
+            let at = from.truncate();
+            let crowd = self.persons.iter().filter(|p| {
+                let there = p.on_foot() && !p.is_down() && !p.hidden && p.house.is_none();
+                there && [1, 3].contains(&p.role) && !p.selectable && p.arrested_by.is_none()
+            });
+            let crowd = crowd.map(|p| (p.id, p.center(), p.position.distance(at)));
+            let crowd = crowd.filter(|p| p.2 < CROWD_RANGE);
+            let wet = crowd.min_by(|a, b| a.2.total_cmp(&b.2)).filter(|_| !hit);
+            if let Some((who, _, _)) = wet {
+                self.drench(who, at);
+            }
+            match (self.vfs.clone(), to.filter(|_| hit).or(wet.map(|w| w.1))) {
+                (Some(vfs), Some(to)) => self.fires.spray(&vfs, id, from, to, "waterjet01"),
                 _ => self.fires.stop_spray(id),
             }
         }

@@ -137,6 +137,7 @@ pub struct Person {
     /// Attacks others, and how.
     pub danger: Option<crate::app::foes::Danger>,
     pub aim: crate::app::foes::Aim,
+    pub nerves: crate::app::fear::Nerves,
     /// Seconds until the next attack.
     pub reload: f32,
     pub script: ScriptState,
@@ -335,6 +336,7 @@ impl Person {
             jump: None,
             danger: None,
             aim: Default::default(),
+            nerves: Default::default(),
             reload: 0.0,
             script: Default::default(),
             name: unit.to_string(),

@@ -54,6 +54,12 @@ pub struct PersonAsset {
     pub role: i32,
     pub gender: i32,
     pub squad_type: i32,
+    /// `Voice`: which of the men it sounds like.
+    pub voice: i32,
+    /// What it is made of, for `Specs/materials.xml`.
+    pub material: String,
+    /// What the clothes keep out, by `INJUREREASON_…`.
+    pub resistance: [f32; 8],
     /// Things that hang on the person (a mod's stretcher), by name.
     pub children: Vec<PersonChild>,
 }
@@ -136,6 +142,18 @@ pub fn load_person(
     person.role = proto.int("Role").unwrap_or(0);
     person.gender = proto.int("Gender").unwrap_or(0);
     person.squad_type = proto.int("SquadType").unwrap_or(0);
+    person.voice = proto.int("Voice").unwrap_or(0);
+    let material = proto.root.attr_str("Material").unwrap_or_default();
+    person.material = material.to_lowercase();
+    let suit = proto.root.child("Resistance");
+    for t in suit.into_iter().flat_map(|s| s.children.iter()) {
+        let n = t.attr_f32("index").unwrap_or(-1.0);
+        if let (true, Some(v)) = (n >= 0.0, t.attr_f32("value")) {
+            if let Some(r) = person.resistance.get_mut(n as usize) {
+                *r = v;
+            }
+        }
+    }
     Ok(person)
 }
 
@@ -269,6 +287,9 @@ fn with_bones(
         role: 0,
         gender: 0,
         squad_type: 0,
+        voice: 0,
+        material: String::new(),
+        resistance: [0.0; 8],
     };
     let pose = person.pose(None, 0.0, false);
     let mut top = 0f32;

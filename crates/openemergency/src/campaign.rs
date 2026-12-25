@@ -888,7 +888,12 @@ impl App {
                 me.and_then(|p| p.in_vehicle).map_or(-1, |v| v as i64),
             )],
             Action::GetEquipment(v, e) => vec![thing(*v), Value::Int(*e)],
-            Action::Evacuate(t) | Action::Use(t) | Action::Cool(t) | Action::TurnBase(t) => {
+            Action::Use(t) => vec![
+                Value::Int(*t),
+                Value::Int(0),
+                Value::Float(crate::actions::USE_TIME as f64),
+            ],
+            Action::Evacuate(t) | Action::Cool(t) | Action::TurnBase(t) => {
                 vec![Value::Int(*t)]
             }
             Action::Extinguish(t, e) | Action::CannonExtinguish(t, e) => {
@@ -922,13 +927,15 @@ impl App {
         p.resize(5, Value::Int(0));
         let p = p.into_iter().map(|v| {
             let f = Value::Float(v.as_float());
+            // scripts write their own values there
+            let place = std::cell::RefCell::new(vec![v.clone()]);
             Value::new_struct(
                 "ActionParameter",
                 vec![
                     ("iValue", Value::Int(v.as_int())),
-                    ("fValue", f.clone()),
+                    ("fValue", f),
                     ("bValue", Value::Bool(v.truthy())),
-                    ("pValue", f),
+                    ("pValue", Value::Array(place.into())),
                     ("sValue", Value::str(&v.as_str())),
                 ],
             )
@@ -963,8 +970,18 @@ impl App {
         if !self.hears("OnPreAction") {
             return Verdict::Go;
         }
-        let args = vec![Value::str(name), self.callback(id, a)];
-        match self.mission_call(Vec3::ZERO, "OnPreAction", args) {
+        let data = self.callback(id, a);
+        let args = vec![Value::str(name), data.clone()];
+        let verdict = self.mission_call(Vec3::ZERO, "OnPreAction", args);
+        if let Some(p) = self.person_mut(id) {
+            let set = |n| parameter(&data, n);
+            match a {
+                Action::Use(_) => p.actions.takes = set(2).map(|t| t.as_float() as f32),
+                Action::ThrowStone(_) => p.actions.reports = set(4).is_some_and(|r| r.truthy()),
+                _ => {}
+            }
+        }
+        match verdict {
             Some(Value::Int(1)) => Verdict::Skip,
             Some(Value::Int(2)) => Verdict::Clear,
             _ => Verdict::Go,
@@ -1459,6 +1476,19 @@ impl App {
         );
         println!("not known: {:?}", self.unknown);
     }
+}
+
+/// What is at a place of the parameters of an `ActionCallback`.
+fn parameter(data: &Value, n: usize) -> Option<Value> {
+    let field = |v: &Value, name: &str| match v {
+        Value::Struct(_, map) => map.borrow().get(name).cloned(),
+        _ => None,
+    };
+    let at = |v: Value, i: usize| match v {
+        Value::Array(items) => items.borrow().get(i).cloned(),
+        _ => None,
+    };
+    at(field(&at(field(data, "Parameters")?, n)?, "pValue")?, 0)
 }
 
 #[cfg(test)]

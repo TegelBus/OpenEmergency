@@ -902,6 +902,32 @@ impl App {
         format!("{}: {}", all.len(), all.join("; "))
     }
 
+    /// Who runs away, and who is hurt by the heat (for tests).
+    pub(super) fn frightened(&self) -> String {
+        let all = self.persons.iter().filter_map(|p| {
+            let heat = self.fires.heat_at(p.center()).map_or(0.0, |h| h.0);
+            let (runs, weak) = (p.nerves.resort > 0.0, p.health.energy < 990.0);
+            (runs || weak && !p.is_down()).then(|| {
+                let at = p.position.round();
+                let energy = p.health.energy;
+                format!(
+                    "{} runs {runs} heat {heat:.0} energy {energy:.0} @{},{}",
+                    p.id, at.x, at.y
+                )
+            })
+        });
+        let all: Vec<String> = all.collect();
+        let burning = self.fires.points.iter().filter(|p| p.active());
+        let burning = burning.map(|p| {
+            let near = self.persons.iter().map(|q| q.center().distance(p.world));
+            let near = near.fold(f32::MAX, f32::min);
+            let (reach, temp) = (p.outer + p.inner * 0.5, p.material.max_temp * p.temp);
+            format!("{temp:.0} deg reach {reach:.0} nearest {near:.0}")
+        });
+        let burning: Vec<String> = burning.collect();
+        format!("{}: {} | {}", all.len(), all.join("; "), burning.join(", "))
+    }
+
     /// Passers-by stop at shop windows and sit down on benches, buses and
     /// taxis halt at their stops.
     fn linger(&mut self, dt: f32, world: &WorldAsset) {

@@ -1092,7 +1092,19 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "HasObjectPath" if self.mission.running => {
-                Value::Bool(self.mission.followers.contains_key(&(id.max(0) as u32)))
+                let on = self.mission.followers.get(&(id.max(0) as u32)).copied();
+                // the way they walk on their own, unless they run from it
+                let own = match self.find(id) {
+                    Ent::Person(i) => Some(&self.persons[i]),
+                    _ => None,
+                };
+                let own = own.filter(|p| p.nerves.resort <= 0.0);
+                let on = on.or(own.and_then(|p| p.stroll.as_ref()).map(|s| s.path));
+                match args.first() {
+                    None => Value::Bool(on.is_some()),
+                    // on that one, or for NULL on none
+                    Some(a) => Value::Bool(on == self.path_arg(a)),
+                }
             }
             "GetObjectPath" => {
                 let p = self.mission.followers.get(&(id.max(0) as u32));
@@ -1161,22 +1173,17 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             // nothing in this engine to switch
-            "SetNeverResort"
-            | "SetSightAngle"
+            "SetSightAngle"
             | "SetAutoHealDistance"
             | "AddRifleToGetawayCar"
             | "AddExplosionForceField"
             | "SetTraceAccuracy_Polygons"
             | "SetEffect"
             | "SetActive"
-            | "SetCivilsFleeRange"
             | "SetAutoShoot"
             | "SetVehicleRole"
             | "SetShootAtPsychologist"
             | "SetPrimaryTarget"
-            | "SetResistance"
-            | "PushIgnoreEnergy"
-            | "PopIgnoreEnergy"
             | "SetTraceAccuracy_NoCollision"
             | "SetTerrain"
             | "SetIgnoreUserData"
@@ -1231,7 +1238,7 @@ impl ScriptWorld<'_> {
                 let far = self.position_of(id)?.distance(self.position_of(to)?);
                 Value::Bool(far < 3000.0)
             }
-            "IsResorting" | "WasStoppedByRoadblock" | "IsPolarBear" => Value::Bool(false),
+            "WasStoppedByRoadblock" | "IsPolarBear" => Value::Bool(false),
             "SetMessageGroup" => {
                 let group = text(args, 0);
                 if let Some(p) = self.persons.iter_mut().find(|p| p.id as i64 == id) {
@@ -1338,6 +1345,33 @@ impl ScriptWorld<'_> {
             "GetHealth" => Value::Float(p.health.energy as f64),
             "GetMaxHealth" | "GetMaxLife" | "GetMaxEnergy" => {
                 Value::Float(crate::persons::MAX_LIFE as f64)
+            }
+            "IsResorting" => Value::Bool(p.nerves.resort > 0.0),
+            "GetNeverResort" => Value::Bool(p.nerves.steadfast),
+            "SetNeverResort" => {
+                p.nerves.steadfast = yes(args, 0);
+                Value::Void
+            }
+            "PushIgnoreEnergy" | "PopIgnoreEnergy" => {
+                p.nerves.ignores = name == "PushIgnoreEnergy";
+                Value::Void
+            }
+            // in metres
+            "SetCivilsFleeRange" => {
+                p.nerves.scares = Some(float(args, 0) * 50.0);
+                Value::Void
+            }
+            "SetResistance" => {
+                let n = int(args, 0).max(0) as usize;
+                p.nerves.resists.insert(n, float(args, 1));
+                // whom nothing can hurt
+                p.nerves.ignores |= n == 0 && float(args, 1) > 1e6;
+                Value::Void
+            }
+            "GetResistance" => {
+                let n = int(args, 0).max(0) as usize;
+                let suit = p.asset.resistance.get(n).copied().unwrap_or(0.0);
+                Value::Float(p.nerves.resists.get(&n).copied().unwrap_or(suit) as f64)
             }
             "SetHealth" => {
                 p.health.energy = float(args, 0);

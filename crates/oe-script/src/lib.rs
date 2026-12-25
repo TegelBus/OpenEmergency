@@ -406,3 +406,41 @@ object T : CommandScript {
         assert_eq!(v.as_int(), 1);
     }
 }
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    struct Nobody;
+    impl Host for Nobody {
+        fn constant(&mut self, _n: &str) -> Option<Value> {
+            None
+        }
+        fn call_static(&mut self, _s: &str, n: &str, _a: &mut [Value]) -> Result<Value, String> {
+            Err(n.into())
+        }
+        fn call_method(&mut self, _t: &Value, n: &str, _a: &mut [Value]) -> Result<Value, String> {
+            Err(n.into())
+        }
+    }
+
+    #[test]
+    fn a_script_writes_through_a_pointer_of_the_engine() {
+        let src = r#"
+object T : MissionScript {
+  float Test(ActionCallback* Data) {
+    float *time = reinterpret_cast<float*>(Data->Parameters[0].pValue);
+    *time = (float) 8.f;
+    return *time;
+  }
+};"#;
+        let place = Rc::new(RefCell::new(vec![Value::Float(1.5)]));
+        let one = Value::new_struct("P", vec![("pValue", Value::Array(place.clone()))]);
+        let all = Value::Array(Rc::new(RefCell::new(vec![one])));
+        let data = Value::new_struct("ActionCallback", vec![("Parameters", all)]);
+        let p = Program::parse("t", src).unwrap();
+        let mut i = p.instantiate("T", &mut Nobody).unwrap();
+        let r = p.call_method(&mut i, "Test", vec![data], &mut Nobody);
+        assert_eq!(r.unwrap().as_float(), 8.0);
+        assert_eq!(place.borrow()[0].as_float(), 8.0);
+    }
+}

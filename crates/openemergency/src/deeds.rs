@@ -3,6 +3,7 @@
 
 use super::foes::Weapon;
 use super::*;
+use oe_script::Value;
 
 /// How long an investigator looks at a victim.
 const EXAMINE: f32 = 5.0;
@@ -155,6 +156,20 @@ impl App {
         self.sound_at(weapon.sound(0), from);
         if weapon == Weapon::Molotov {
             self.throw_molotov(at);
+        }
+        let p = &mut self.persons[pi];
+        if std::mem::take(&mut p.actions.reports) {
+            // in the original the stone is an object too
+            let stone = self.handle(self.persons[pi].id);
+            let z = self
+                .world
+                .as_ref()
+                .map_or(0.0, |w| w.map.height_at(at.x, at.y));
+            let place = [at.x, at.y, z].map(|n| Value::Float(n as f64));
+            let mut args = vec![stone.clone(), stone];
+            args.extend(place);
+            args.push(Value::Float(1.0));
+            self.mission_call(at.extend(z), "OnContact", args);
         }
         false
     }

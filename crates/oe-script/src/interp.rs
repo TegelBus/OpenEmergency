@@ -716,7 +716,16 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                 }
                 rt(format!("can't assign to unknown {name}"))
             }
-            Expr::Unary("*", inner) => self.store(frame, inner, value),
+            Expr::Unary("*", inner) => {
+                if let Value::Array(items) = self.eval(frame, inner)? {
+                    // a pointer to something of the engine's
+                    if let Some(first) = items.borrow_mut().first_mut() {
+                        *first = coerce_like(first, value);
+                    }
+                    return Ok(());
+                }
+                self.store(frame, inner, value)
+            }
             Expr::Member(obj, field) => {
                 let o = self.eval(frame, obj)?;
                 match o {
@@ -814,6 +823,12 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
                         other => Value::Int(-other.as_int()),
                     },
                     "~" => Value::Int(!v.as_int()),
+                    "*" => match v {
+                        Value::Array(items) => {
+                            items.borrow().first().cloned().unwrap_or(Value::Null)
+                        }
+                        other => other,
+                    },
                     // pointers and references are the values themselves
                     _ => v,
                 }

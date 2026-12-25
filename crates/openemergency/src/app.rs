@@ -38,6 +38,8 @@ mod crossings;
 mod deeds;
 #[path = "dozer.rs"]
 mod dozer;
+#[path = "fear.rs"]
+pub mod fear;
 #[path = "film.rs"]
 mod film;
 #[path = "fleet.rs"]
@@ -199,6 +201,8 @@ pub struct App {
     lamps: crate::daylight::Lamps,
     lightning: crate::daylight::Lightning,
     test_look: Option<V2>,
+    /// Seconds since people last looked round for danger.
+    fear: f32,
     /// The camera a test puts down itself.
     test_view: Option<RtsCamera>,
     /// Patients brought to hospital.
@@ -381,6 +385,7 @@ impl App {
             lamps: Default::default(),
             lightning: Default::default(),
             test_look: None,
+            fear: 0.0,
             test_view: None,
             rescued: 0,
             street: Default::default(),
@@ -2522,7 +2527,8 @@ impl App {
                 Some(Action::ScoutArea) => self.scout_area(pi),
                 Some(Action::Use(t)) => {
                     let p = &mut self.persons[pi];
-                    let busy = p.actions.elapsed < 1.5;
+                    let busy =
+                        p.actions.elapsed < p.actions.takes.unwrap_or(crate::actions::USE_TIME);
                     p.busy_anim = busy.then_some("useobjmid");
                     if !busy {
                         self.used(t);
@@ -3154,6 +3160,7 @@ impl App {
         self.water_cannons(dt);
         units::overtake(&mut self.vehicles, &world, dt);
         self.update_street(dt);
+        self.frighten(dt);
         self.foes(dt);
         self.cover();
         self.check_hoses();
@@ -3687,15 +3694,16 @@ impl App {
     }
 
     fn update_health(&mut self, dt: f32) {
-        let mut died = false;
+        let mut died = None;
         for p in &mut self.persons {
             // in an ambulance the crew keeps the patient stable
-            if !p.patient {
-                died |= p.health.update(dt);
+            if !p.patient && p.health.update(dt) {
+                died = Some(p.id);
             }
             p.health.healing = false;
         }
-        if died {
+        if let Some(id) = died {
+            self.scream(id, "Death");
             self.toast("A casualty has died");
         }
     }

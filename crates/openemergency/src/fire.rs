@@ -622,6 +622,32 @@ impl Fires {
     }
 
     /// Change the particle object with this id, if it is one.
+    /// How hot it is at `at`, and where that comes from.
+    pub fn heat_at(&self, at: Vec3) -> Option<(f32, Vec3)> {
+        // some materials burn at a million degrees
+        const HOTTEST: f32 = 8000.0;
+        // people are not points
+        const BODY: f32 = 50.0;
+        self.points
+            .iter()
+            .filter(|p| p.active())
+            .filter_map(|p| {
+                let far = (p.world.distance(at) - BODY).max(0.0);
+                let near = 1.0 - far / (p.outer + p.inner * 0.5).max(1.0);
+                let heat = p.material.max_temp.min(HOTTEST) * p.temp * near;
+                (near > 0.0).then_some((heat, p.world))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// `heatres` of a material.
+    pub fn heat_resistance(&self, material: &str) -> f32 {
+        // what people without one stand
+        const PERSON: f32 = 290.0;
+        let known = self.materials.get(material);
+        known.map_or(PERSON, |m| m.heat_resistance)
+    }
+
     pub fn map_effect(&mut self, id: i64, change: impl FnOnce(&mut MapEffect)) {
         let mut all = self.map_effects.iter_mut();
         if let Some(e) = all.find(|e| e.id as i64 == id) {

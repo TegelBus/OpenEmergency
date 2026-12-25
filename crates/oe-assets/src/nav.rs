@@ -441,7 +441,8 @@ impl NavGrid {
                 for x in 0..width {
                     let p = center(x, y);
                     if map.deck_at(p.x, p.y).is_some() {
-                        cost[y * width + x] = 10;
+                        let closed = map.deck_terrain_at(p.x, p.y).is_some_and(shut);
+                        cost[y * width + x] = if closed { BLOCKED } else { 10 };
                     }
                 }
             }
@@ -484,7 +485,9 @@ impl NavGrid {
                 // there is a small step where a bridge begins
                 let on = |dx: f32, dy: f32| map.deck_at(p.x + dx, p.y + dy).is_some();
                 let step = slope > 0.45 && (on(d, 0.0) != on(-d, 0.0) || on(0.0, d) != on(0.0, -d));
-                if slope > if step { 0.9 } else { 0.45 } {
+                // the floors of an oil rig have ramps and low sills
+                let ramp = map.deck_terrain_at(p.x, p.y).is_some();
+                if slope > if step || ramp { 0.9 } else { 0.45 } {
                     cost[y * width + x] = BLOCKED;
                 }
             }
@@ -876,8 +879,32 @@ impl NavGrid {
             let goal = self.nearest_in(label, here, to, 0.0)?;
             return self.connected_path(from, goal);
         }
-        let exit = self.nearest_in(label, main, from, 400.0)?;
-        let goal = self.nearest_in(label, main, to, 0.0)?;
+        let mut part = main;
+        let mut exit = self.nearest_in(label, main, from, 400.0)?;
+        // not from an oil rig into the sea
+        const FAR: f32 = 1500.0;
+        const STEEP: f32 = 200.0;
+        let height = |p: Vec2| {
+            let cell = self.cell_of(p).map(|c| c.1 * self.width + c.0);
+            cell.and_then(|i| self.ground.get(i)).map_or(0.0, |z| *z)
+        };
+        let good = |e: Vec2| e.distance(from) < FAR && (height(e) - height(from)).abs() < STEEP;
+        if !good(exit) {
+            let other = (1..sizes.len() as u32)
+                .filter(|&i| i != main && sizes[i as usize] as f32 > yard)
+                .filter_map(|i| Some((i, self.nearest_in(label, i, from, 400.0)?)))
+                .filter(|(_, e)| good(*e))
+                .min_by(|a, b| a.1.distance(from).total_cmp(&b.1.distance(from)));
+            match other {
+                Some(o) => (part, exit) = o,
+                None if (height(exit) - height(from)).abs() >= STEEP => {
+                    let goal = self.nearest_in(label, here, to, 0.0)?;
+                    return self.connected_path(from, goal);
+                }
+                None => {}
+            }
+        }
+        let goal = self.nearest_in(label, part, to, 0.0)?;
         let mut path = vec![from];
         path.extend(self.connected_path(exit, goal)?);
         Some(path)
