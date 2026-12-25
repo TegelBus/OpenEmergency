@@ -202,6 +202,11 @@ pub struct App {
     next_incident: f32,
     /// Seconds without any event.
     quiet: f32,
+    /// Seconds since the last event of free play.
+    since_incident: f32,
+    /// How much more time there is between events than the game says:
+    /// an index into `street::PACES`.
+    pace: usize,
     difficulty: Difficulty,
     /// Free play until it gets too much.
     challenge: bool,
@@ -401,6 +406,8 @@ impl App {
             send_count: 1,
             next_incident: 45.0,
             quiet: 0.0,
+            since_incident: 0.0,
+            pace: 0,
             difficulty: Default::default(),
             challenge: false,
             fleet: HashMap::new(),
@@ -513,6 +520,10 @@ impl App {
             .and_then(|n| n.parse().ok())
         {
             app.quality = n;
+        }
+        let pace = std::env::var("OE_PACE").ok().or_else(|| stored("pace"));
+        if let Some(n) = pace.and_then(|n| n.parse::<usize>().ok()) {
+            app.pace = n.min(street::PACES.len() - 1);
         }
         app.fog = stored("fog").as_deref() != Some("false");
         app.shadows = stored("shadows").as_deref() != Some("false");
@@ -1190,6 +1201,19 @@ impl App {
                     "The game's HUD layout in a clean modern look. Off = the original look.",
                 );
             ui.add_space(16.0);
+            ui.label(
+                RichText::new("TIME BETWEEN INCIDENTS (ENDLESS GAME)")
+                    .small()
+                    .strong()
+                    .color(Color32::GRAY),
+            );
+            ui.horizontal(|ui| {
+                for (k, (name, what, _)) in street::PACES.iter().enumerate() {
+                    ui.selectable_value(&mut self.pace, k, *name)
+                        .on_hover_text(*what);
+                }
+            });
+            ui.add_space(16.0);
             ui.label(RichText::new("OTHER").small().strong().color(Color32::GRAY));
             original = ui
                 .add_enabled(
@@ -1401,6 +1425,7 @@ impl App {
         self.script_events.clear();
         self.audio.load(&vfs);
         self.next_incident = self.street.params.first_wait;
+        self.since_incident = 0.0;
         println!(
             "{} objects can burn ({} fire points)",
             self.fires.objects.len(),
@@ -5563,6 +5588,7 @@ impl eframe::App for App {
         storage.set_string("volume", self.audio.volume.to_string());
         storage.set_string("modern_hud", self.hud.modern.to_string());
         storage.set_string("quality", self.quality.to_string());
+        storage.set_string("pace", self.pace.to_string());
         storage.set_string("fog", self.fog.to_string());
         storage.set_string("shadows", self.shadows.to_string());
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();

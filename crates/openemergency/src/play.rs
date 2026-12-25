@@ -633,6 +633,11 @@ impl App {
                     None => "not possible here".into(),
                 }
             }
+            // everything that goes on is over
+            "solve" => {
+                self.street.incidents.clear();
+                format!("at {:.0} s", self.sim_time)
+            }
             "round" => self.round_state(),
             // send what was chosen with `menu` to the rallying point
             "rally" => match (self.placing.take(), self.rally()) {

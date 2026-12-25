@@ -82,6 +82,18 @@ pub struct Street {
     pub quake: f32,
 }
 
+/// Ways to have more time between incidents: name, what it does, and how
+/// many times longer it takes.
+pub const PACES: [(&str, &str, f32); 3] = [
+    (
+        "As the game",
+        "As often as the game or the mod has it.",
+        1.0,
+    ),
+    ("Calmer", "One and a half times as long.", 1.5),
+    ("Much calmer", "Two and a half times as long.", 2.5),
+];
+
 /// A crash on the free play map: wrecks and debris (`ccar_3`, `ccard_3`)
 /// and the victims next to them (`ccarp_3a`).
 struct Crash {
@@ -565,14 +577,21 @@ impl App {
 
     /// Free play: time for the next event?
     pub(super) fn street_events(&mut self, dt: f32) {
-        self.next_incident -= dt;
+        // a round has to be as hard as the game made it
+        let pace = match self.round {
+            None => PACES[self.pace].2,
+            Some(_) => 1.0,
+        };
+        self.next_incident -= dt / pace;
+        self.since_incident += dt / pace;
         self.quiet += if self.street.incidents.is_empty() {
             dt
         } else {
             0.0
         };
         let p = &self.street.params;
-        let bored = self.quiet > p.max_idle && self.sim_time > p.first_wait;
+        // with nothing to do the next one comes earlier, but never too soon
+        let bored = self.quiet > p.max_idle && self.since_incident > p.min_gap;
         if self.next_incident > 0.0 && !bored {
             return;
         }
@@ -593,6 +612,7 @@ impl App {
                 return;
             };
             if pressure + event.worth <= limit && self.announce(&event).is_some() {
+                self.since_incident = 0.0;
                 return;
             }
         }
