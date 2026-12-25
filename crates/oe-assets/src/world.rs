@@ -1025,9 +1025,14 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
     const HIGH: f32 = 100.0;
     /// A floor of its own is at least so many cells.
     const LARGE: usize = 400;
+    /// And stands start with so many cells near the ground.
+    const STEPS: usize = 100;
+    /// Widest crack in the stands, in cells.
+    const CRACK: i32 = 5;
     type Deck = HashMap<(i32, i32), f32>;
     let c = oe_formats::e4m::DECK_CELL;
     let mut found: Vec<(String, Deck)> = Vec::new();
+    let mut stands: Vec<Deck> = Vec::new();
     for o in &map.objects {
         let low = o.prototype.to_lowercase();
         if is_bridge(&low) || !low.contains("/objects/") {
@@ -1035,9 +1040,8 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
         }
         let ground = map.terrain_at(o.position[0], o.position[1]);
         let wet = map.water_at(o.position[0], o.position[1]).is_some();
-        if !wet && o.position[2] < ground + HIGH {
-            continue;
-        }
+        // it stands on the ground: only stands one climbs from there count
+        let grounded = !wet && o.position[2] < ground + HIGH;
         let Some(info) = loader.prototype(&o.prototype) else {
             continue;
         };
@@ -1049,16 +1053,40 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
             * Mat4::from_mat3(rotation_from_rows(&o.rotation));
         let model = &loader.models[model];
         let mut deck = house::deck(&house::Placed { model, transform });
-        deck.retain(|k, z| {
-            *z > map.terrain_at((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c) + HIGH
-        });
+        let over = |k: &(i32, i32), z: &f32| {
+            z - map.terrain_at((k.0 as f32 + 0.5) * c, (k.1 as f32 + 0.5) * c)
+        };
+        if grounded {
+            let high = deck.iter().filter(|(k, z)| over(k, z) > HIGH).count();
+            let low = deck.iter().filter(|(k, z)| over(k, z) < HIGH * 0.5).count();
+            if high >= LARGE && low >= STEPS {
+                // cracks in it are no wider than a step
+                let mut filled = Vec::new();
+                for (&(x, y), &z) in &deck {
+                    for (dx, dy) in [(1, 0), (0, 1)] {
+                        let at = |n: i32| (x + dx * n, y + dy * n);
+                        let far = (2..=CRACK).find(|n| deck.contains_key(&at(*n)));
+                        let Some(n) = far.filter(|_| !deck.contains_key(&at(1))) else {
+                            continue;
+                        };
+                        let z = z.min(deck[&at(n)]);
+                        filled.extend((1..n).map(|i| (at(i), z)));
+                    }
+                }
+                deck.extend(filled);
+                deck.retain(|k, z| over(k, z) > 5.0);
+                stands.push(deck);
+            }
+            continue;
+        }
+        deck.retain(|k, z| over(k, z) > HIGH);
         found.push((info.terrain.to_lowercase(), deck));
     }
     let mut floors: Deck = HashMap::new();
     let (own, mut rest): (Vec<_>, Vec<_>) = found
         .into_iter()
         .partition(|(t, d)| t != "barricade" && d.len() >= LARGE);
-    if own.is_empty() {
+    if own.is_empty() && stands.is_empty() {
         return;
     }
     let mut lay = |terrain: &str, deck: Deck, floors: &mut Deck| {
@@ -1070,6 +1098,9 @@ fn lay_floors(map: &mut Map, loader: &mut Loader) {
             }
         }
     };
+    for deck in stands {
+        lay("person only", deck, &mut floors);
+    }
     for (terrain, deck) in own {
         lay(&terrain, deck, &mut floors);
     }

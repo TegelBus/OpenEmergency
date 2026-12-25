@@ -487,7 +487,17 @@ impl NavGrid {
                 let step = slope > 0.45 && (on(d, 0.0) != on(-d, 0.0) || on(0.0, d) != on(0.0, -d));
                 // the floors of an oil rig have ramps and low sills
                 let ramp = map.deck_terrain_at(p.x, p.y).is_some();
-                if slope > if step || ramp { 0.9 } else { 0.45 } {
+                // and edges: up there one can stand at them, below them not
+                if ramp {
+                    let r = d * 1.1;
+                    let around = [h(r, 0.0), h(-r, 0.0), h(0.0, r), h(0.0, -r)];
+                    let up = around.into_iter().fold(f32::MIN, f32::max) - h(0.0, 0.0);
+                    if up > cell || slope > 0.9 && up > slope * d * 0.6 {
+                        cost[y * width + x] = BLOCKED;
+                    }
+                    continue;
+                }
+                if slope > if step { 0.9 } else { 0.45 } {
                     cost[y * width + x] = BLOCKED;
                 }
             }
