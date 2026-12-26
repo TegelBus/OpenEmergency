@@ -9,6 +9,9 @@ pub const EQUIPMENT: i32 = 1;
 pub const PERSON: i32 = 2;
 pub const SPECIAL: i32 = 3;
 
+/// The door of a wreck under the shears, bent open bit by bit.
+pub const SLICE: &str = "slice";
+
 /// Seconds a door takes, and stays open for somebody.
 const SWING: f32 = 0.5;
 const STAY: f32 = 1.6;
@@ -26,12 +29,15 @@ struct State {
 #[derive(Debug, Clone, Default)]
 pub struct Doors {
     states: Vec<State>,
+    /// How far the shears have come with it, 0 to 1.
+    pub cut: f32,
 }
 
 impl Doors {
     pub fn of(asset: &VehicleAsset) -> Doors {
         Doors {
             states: vec![State::default(); asset.doors.len()],
+            cut: 0.0,
         }
     }
 
@@ -100,6 +106,12 @@ impl Doors {
         };
         d.hinge * turn * d.hinge.inverse()
     }
+}
+
+/// Where one cuts somebody out of a wreck, in the car's own space.
+pub fn cut_spot(asset: &VehicleAsset, from: Vec2) -> Option<Vec2> {
+    let kinds = [SPECIAL, PERSON, EQUIPMENT];
+    kinds.iter().find_map(|k| spot(asset, *k, from))
 }
 
 /// The door of a kind nearest to a point beside the vehicle.

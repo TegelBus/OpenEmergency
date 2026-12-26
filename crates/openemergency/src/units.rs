@@ -500,6 +500,18 @@ impl Vehicle {
         gap.max(Vec2::ZERO).length() <= margin
     }
 
+    /// Half of how long and wide it is, seen along `heading`: a wreck may
+    /// stand across the road.
+    fn half_seen(&self, heading: f32) -> Vec2 {
+        let half = Vec2::new(self.half_length(), self.asset.size.y * 0.5);
+        if !self.wreck {
+            return half;
+        }
+        let (sin, cos) = (self.heading - heading).sin_cos();
+        let (sin, cos) = (sin.abs(), cos.abs());
+        Vec2::new(half.x * cos + half.y * sin, half.x * sin + half.y * cos)
+    }
+
     pub fn is_moving(&self) -> bool {
         self.next < self.path.len() || self.speed > 1.0
     }
@@ -886,6 +898,12 @@ impl Vehicle {
                 let mut all = names.iter();
                 all.find_map(|n| part.model.posed(n, t, false))
             });
+            let cut = self.doors.cut;
+            let posed = posed.or_else(|| {
+                let name = crate::vdoors::SLICE;
+                let long = part.model.length(name).filter(|_| cut > 0.0)?;
+                part.model.posed(name, cut * long * 1000.0, false)
+            });
             match posed {
                 Some(surfaces) => scene.skinned.push(SkinnedModel {
                     model: part.model.clone(),
@@ -977,10 +995,10 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
         let fwd = Vec2::from_angle(a.heading);
         let along = d.dot(fwd);
         let side = d.perp_dot(fwd).abs();
-        let width = (a.asset.size.y + b.asset.size.y) * 0.5 + 20.0;
-        let look = a.half_length() + b.half_length() + 120.0 + a.speed * 0.8;
-        (along > 0.0 && along < look && side < width)
-            .then(|| along - a.half_length() - b.half_length())
+        let other = b.half_seen(a.heading);
+        let width = a.asset.size.y * 0.5 + other.y + 20.0;
+        let look = a.half_length() + other.x + 120.0 + a.speed * 0.8;
+        (along > 0.0 && along < look && side < width).then(|| along - a.half_length() - other.x)
     };
     vehicles
         .iter()
@@ -988,13 +1006,16 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
             vehicles
                 .iter()
                 // crews on a call find their way through the traffic
-                .filter(|b| b.id != a.id && !b.hidden && (a.ambient || !b.ambient))
+                .filter(|b| b.id != a.id && !a.wreck && !b.hidden && (a.ambient || !b.ambient))
                 .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
-                .filter(|b| a.squeeze <= 0.0 || b.is_moving() && b.held <= 0.0)
+                .filter(|b| {
+                    let solid = b.wreck && a.ambient;
+                    a.squeeze <= 0.0 || solid || b.is_moving() && b.held <= 0.0
+                })
                 .filter_map(|b| {
                     let gap = ahead(a, b)?;
                     // two vehicles waiting for each other: the older one goes
-                    if ahead(b, a).is_some() && a.id < b.id {
+                    if !b.wreck && ahead(b, a).is_some() && a.id < b.id {
                         return None;
                     }
                     Some((gap, b.id))
@@ -1051,8 +1072,9 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
                 let d = b.position - a.position;
                 let along = d.dot(fwd);
                 along > 0.0
-                    && along < look + b.half_length()
-                    && d.perp_dot(fwd).abs() < (a.asset.size.y + b.asset.size.y) * 0.5 + 20.0
+                    && along < look + b.half_seen(a.heading).x
+                    && d.perp_dot(fwd).abs()
+                        < a.asset.size.y * 0.5 + b.half_seen(a.heading).y + 20.0
             })
             .min_by(|x, y| {
                 x.position
@@ -1062,20 +1084,33 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
         else {
             continue;
         };
-        let reach = a.half_length() + b.half_length();
+        let seen = b.half_seen(a.heading);
+        let reach = a.half_length() + seen.x;
         let end = a.path.last().copied().unwrap_or(a.position);
         if end.distance(b.position) < reach + 150.0 {
             vehicles[i].stop();
             vehicles[i].held = 0.0;
             continue;
         }
-        let gap = (a.asset.size.y + b.asset.size.y) * 0.5 + 45.0;
+        let gap = a.asset.size.y * 0.5 + seen.y + 45.0;
+        // traffic does not pass into another car, or into somebody coming
+        let clear = |p: Vec2, q: Vec2| {
+            let far = q + fwd * 250.0;
+            let steps = (p.distance(far) / 40.0).ceil().max(1.0);
+            let others = vehicles.iter().filter(|c| c.id != a.id && c.id != b.id);
+            let mut others = others.filter(|c| c.position.distance(p) < 1500.0);
+            !others.any(|c| {
+                let on = |n: usize| c.covers(p.lerp(far, n as f32 / steps), a.asset.size.y * 0.5);
+                (0..=steps as usize).any(on)
+            })
+        };
         // left first, as on the road
         let way = [1.0f32, -1.0].into_iter().find_map(|side| {
             let out = fwd.perp() * gap * side;
-            let p = b.position + out - fwd * b.half_length();
-            let q = b.position + out + fwd * (b.half_length() + a.half_length());
-            (nav.line_free(p, q) && nav.is_free(p)).then_some((p, q))
+            let p = b.position + out - fwd * seen.x;
+            let q = b.position + out + fwd * reach;
+            let free = nav.line_free(p, q) && nav.is_free(p);
+            (free && (!a.ambient || clear(p, q))).then_some((p, q))
         });
         let past = b.position.dot(fwd) + reach;
         let other = b.id;

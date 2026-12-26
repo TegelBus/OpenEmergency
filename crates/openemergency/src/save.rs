@@ -114,6 +114,8 @@ pub(super) struct SavedVehicle {
     #[serde(default)]
     route: Option<usize>,
     wreck: bool,
+    #[serde(default)]
+    cut: f32,
     energy: f32,
     #[serde(default)]
     toughness: Option<f32>,
@@ -365,6 +367,7 @@ impl App {
             ambient: v.ambient,
             route: v.route,
             wreck: v.wreck,
+            cut: v.doors.cut,
             energy: v.energy,
             toughness: Some(v.toughness),
             smoke: v.smoke,
@@ -414,7 +417,7 @@ impl App {
             title: p.title.clone(),
             prototype: p.asset.prototype.clone(),
             selectable: p.selectable,
-            position: p.position.to_array(),
+            position: p.pulled.map_or(p.position, |p| p.1).to_array(),
             heading: p.heading,
             path: flat(&p.path),
             next: p.next,
@@ -683,6 +686,7 @@ impl App {
             v.ambient = s.ambient;
             v.route = s.route;
             v.wreck = s.wreck;
+            v.doors.cut = s.cut;
             v.energy = s.energy;
             v.toughness = s.toughness.unwrap_or(1.0);
             v.smoke = s.smoke;
@@ -1252,6 +1256,7 @@ impl App {
             v.ambient = s.ambient;
             v.route = s.route;
             v.wreck = s.wreck;
+            v.doors.cut = s.cut;
             v.energy = s.energy;
             v.toughness = s.toughness.unwrap_or(1.0);
             v.smoke = s.smoke;

@@ -36,6 +36,8 @@ pub struct Thing {
     pub transform: Mat4,
     /// The unit that carries it.
     pub on: Option<u32>,
+    /// How far its door has been cut open, 0 to 1.
+    pub cut: f32,
     /// How it is turned on whatever carries it.
     pub turned: Mat4,
     pub gone: bool,
@@ -234,6 +236,7 @@ fn solid(id: u32, prototype: &str, at: Mat4, instances: Range<usize>, models: Mo
         bounds: [low.x, low.y, low.z, high.x, high.y, high.z],
         transform: at,
         on: None,
+        cut: 0.0,
         turned: Mat4::IDENTITY,
         gone: false,
         hidden: false,
@@ -301,6 +304,7 @@ impl Things {
                 bounds: s.bounds,
                 transform: at,
                 on: None,
+                cut: 0.0,
                 turned: Mat4::IDENTITY,
                 gone: false,
                 hidden: false,
@@ -397,6 +401,7 @@ impl Things {
             bounds: body.map_or([0.0; 6], |p| p.model.bounds),
             transform: at,
             on: None,
+            cut: 0.0,
             turned: Mat4::IDENTITY,
             gone: false,
             hidden: false,
@@ -609,6 +614,18 @@ impl Things {
         }
     }
 
+    /// The shears bend its door open, `cut` from 0 to 1.
+    pub fn cut_open(&mut self, id: i64, cut: f32) {
+        let Some(t) = self.get_mut(id).filter(|t| t.is_vehicle()) else {
+            return;
+        };
+        t.cut = cut;
+        let name = crate::vdoors::SLICE;
+        if let Some(long) = t.models.iter().find_map(|(m, _)| m.length(name)) {
+            self.set_pose(id, Some((name, cut * long)));
+        }
+    }
+
     /// Don't draw these models of the map any more.
     pub fn hide(&mut self, instances: &[usize]) {
         Arc::make_mut(&mut self.hidden).extend(instances.iter().copied());
@@ -664,7 +681,7 @@ impl Things {
     pub fn save(&self) -> Vec<SavedThing> {
         self.list
             .iter()
-            .filter(|t| t.moved || t.changed || t.playing)
+            .filter(|t| t.moved || t.changed || t.playing || t.cut > 0.0)
             .map(|t| SavedThing {
                 id: t.id,
                 prototype: (t.id < OBJECT_ID_BASE).then(|| t.prototype.clone()),
@@ -676,6 +693,7 @@ impl Things {
                 moved: t.moved,
                 hidden: t.hidden,
                 blown: Some(t.blown),
+                cut: t.cut,
                 playing: t.pose.filter(|_| t.playing).map(|p| (p.0.into(), p.1)),
             })
             .collect()
@@ -696,6 +714,9 @@ impl Things {
                 if let Some(p) = self.get_mut(id).and_then(|t| t.pose.as_mut()) {
                     p.1 = *time;
                 }
+            }
+            if s.cut > 0.0 {
+                self.cut_open(id, s.cut);
             }
             if !s.moved {
                 continue;
@@ -732,6 +753,8 @@ pub struct SavedThing {
     #[serde(default)]
     blown: Option<f32>,
     #[serde(default)]
+    cut: f32,
+    #[serde(default)]
     playing: Option<(String, f32)>,
 }
 
@@ -757,6 +780,7 @@ mod tests {
             bounds: [-100.0, -50.0, 0.0, 100.0, 50.0, 80.0],
             transform: Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0)),
             on: None,
+            cut: 0.0,
             turned: Mat4::IDENTITY,
             gone: false,
             hidden: false,

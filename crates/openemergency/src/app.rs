@@ -3580,10 +3580,13 @@ impl App {
         }
         self.incidents(dt);
         let gaps = units::gaps(&self.vehicles);
+        // traffic waits for crews and for those who lie on the road
+        let on_road = self.people_on_road();
         for (v, gap) in self.vehicles.iter_mut().zip(gaps) {
             let more = [
                 street::barrier_gap(v, &self.dummies),
                 self.street.signals.gap(v),
+                street::people_gap(v, &on_road),
             ];
             let gap = more.into_iter().flatten().chain(gap).reduce(f32::min);
             v.update(dt, &world.map, gap);

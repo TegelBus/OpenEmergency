@@ -64,6 +64,10 @@ pub struct Street {
     head_start: usize,
     /// Civilian car prototypes, once looked up.
     cars: Vec<String>,
+    /// The crashed cars this map uses for its accidents.
+    wrecks: Vec<String>,
+    /// Broken glass and skid marks, as in the map's own crashes.
+    litter: Vec<String>,
     next_car: f32,
     /// Until somebody looks whether there is a traffic jam.
     next_look: f32,
@@ -107,6 +111,19 @@ struct Crash {
     at: V2,
     things: Vec<i64>,
     people: Vec<Person>,
+}
+
+/// Can a car stand here, clear of walls, trees and lamp posts; and, if so
+/// wanted, wholly on the road?
+fn has_room(world: &WorldAsset, car: &VehicleAsset, at: V2, turn: f32, road: bool) -> bool {
+    let (c, half) = (car.center.truncate(), car.size.truncate() * 0.5);
+    let steps = [-1.0, -0.5, 0.0, 0.5, 1.0];
+    steps.iter().all(|x| {
+        [-1.0, 0.0, 1.0].iter().all(|y| {
+            let p = at + V2::from_angle(turn).rotate(c + half * V2::new(*x, *y));
+            world.nav_person.is_free(p) && (!road || world.nav.is_road(p))
+        })
+    })
 }
 
 /// The number in `ccar_3`, `ccard_3` or `ccarp_3a`.
@@ -159,6 +176,27 @@ impl Street {
                 })
                 .collect(),
         };
+        // what the map has in its own crashes; else the usual ones
+        let crashed = world.map.objects.iter();
+        let crashed = crashed.filter(|o| crash_of(&o.name).is_some());
+        let mut wrecks: Vec<String> = crashed
+            .map(|o| o.prototype.clone())
+            .filter(|p| p.to_lowercase().contains("prototypes/vehicles/wreck"))
+            .collect();
+        if wrecks.is_empty() {
+            let all = vfs.files().into_keys().map(|k| k.to_string());
+            wrecks = all
+                .filter(|k| k.starts_with("prototypes/vehicles/wrecks_sliceable/carwreck"))
+                .filter(|k| k.ends_with(".e4p") && !k.contains("door"))
+                .collect();
+        }
+        wrecks.sort();
+        wrecks.dedup();
+        let litter: Vec<String> = ["glas01", "skidmarks03", "skidmarks02"]
+            .iter()
+            .map(|n| format!("prototypes/objects/debris/{n}.e4p"))
+            .filter(|p| vfs.exists(p))
+            .collect();
         let test_car = std::env::var("OE_CIVIL_CAR").ok();
         let sources: Vec<Source> = world
             .map
@@ -225,6 +263,8 @@ impl Street {
             busy: 0,
             lingering: HashMap::new(),
             cars,
+            wrecks,
+            litter,
             hydrants,
             next_walker: 1.0,
             next_car: 2.0,
@@ -299,6 +339,25 @@ pub fn barrier_gap(v: &Vehicle, objects: &[script_host::Dummy]) -> Option<f32> {
             let to = d.position.truncate() - v.position;
             let along = to.dot(fwd);
             let near = along > 0.0 && along < 300.0 + v.speed && to.perp_dot(fwd).abs() < 280.0;
+            near.then(|| along - v.half_length() - 60.0)
+        })
+        .reduce(f32::min)
+}
+
+/// How far a car can go before it hits somebody who works or lies on the
+/// road.
+pub fn people_gap(v: &Vehicle, people: &[V2]) -> Option<f32> {
+    if !v.ambient || v.stolen || v.speed < 1.0 && v.path.is_empty() {
+        return None;
+    }
+    let fwd = V2::from_angle(v.heading);
+    let wide = v.asset.size.y * 0.5 + 35.0;
+    people
+        .iter()
+        .filter_map(|p| {
+            let to = *p - v.position;
+            let along = to.dot(fwd);
+            let near = along > 0.0 && along < 400.0 + v.speed && to.perp_dot(fwd).abs() < wide;
             near.then(|| along - v.half_length() - 60.0)
         })
         .reduce(f32::min)
@@ -808,33 +867,77 @@ impl App {
 
     /// A crashed car on the road with its driver trapped inside.
     pub(super) fn car_accident(&mut self, i: &mut Incident) -> Option<V2> {
-        if self.random() < 0.5 {
+        // those the map has come first (OE_LOOSE_CRASH: for a test without)
+        if std::env::var("OE_LOOSE_CRASH").is_err() {
             if let Some(at) = self.staged_crash(i) {
                 return Some(at);
             }
         }
         let world = self.world.clone()?;
-        let asset = self.civil_car()?;
-        let spot = (0..12).find_map(|_| {
-            let at = self.random_place()?;
-            let road = nearest_road(&world, at)?;
-            let busy = self
-                .vehicles
-                .iter()
-                .any(|v| v.position.distance(road) < 700.0);
-            let free = !busy && in_play(&world, road);
-            (free && self.walkable_near(road, 300.0).is_some()).then_some(road)
-        })?;
-        let heading = self.random() * std::f32::consts::TAU;
-        let vid = self.next_id;
-        self.next_id += 1;
-        let title = asset.name.clone();
-        let mut v = Vehicle::new(vid, &title, asset, 50.0, spot, heading);
-        v.selectable = false;
-        v.wreck = true;
-        v.blue_lights = false;
-        v.update_transform(&world.map);
-        self.vehicles.push(v);
+        let (mut found, mut tries) = (None, 0);
+        while found.is_none() && tries < 40 {
+            tries += 1;
+            // on the road with all wheels, unless the map has no such place
+            let strict = tries <= 30;
+            // it takes two, and room for both
+            let one = self.crashed_car().or_else(|| self.civil_car())?;
+            let two = self.crashed_car().or_else(|| self.civil_car())?;
+            // where there is traffic, if the map says where that is
+            let drive = self.on_a_route();
+            let Some(road) = drive
+                .or_else(|| {
+                    let at = self.random_place()?;
+                    self.on_street(at).or_else(|| nearest_road(&world, at))
+                })
+                .filter(|r| in_play(&world, *r) && self.walkable_near(*r, 300.0).is_some())
+            else {
+                continue;
+            };
+            let busy = |v: &Vehicle| {
+                let near = if v.ambient { 350.0 } else { 900.0 };
+                v.position.distance(road) < near
+            };
+            if self.vehicles.iter().any(busy) {
+                continue;
+            }
+            let along = self.street_direction(road).map_or(0.0, |d| d.to_angle());
+            for _ in 0..6 {
+                let turn = along + 0.9 * (self.random() - 0.5);
+                // head on, or into the side of the other
+                let side = self.random() < 0.5;
+                let more = match side {
+                    true => std::f32::consts::FRAC_PI_2,
+                    false => std::f32::consts::PI,
+                };
+                let other = turn + more + 0.5 * (self.random() - 0.5);
+                // how far the other one reaches towards the first
+                let (sin, cos) = (other - turn).sin_cos();
+                let half = (two.size.x * cos.abs() + two.size.y * sin.abs()) * 0.5;
+                let ahead = V2::from_angle(turn);
+                let nose = road + ahead * (one.center.x + one.size.x * 0.5);
+                // a little sideways, never quite straight
+                let off = ahead.perp() * 40.0 * (self.random() - 0.5);
+                let middle = nose + ahead * (half + 4.0) + off;
+                let at = middle - V2::from_angle(other).rotate(two.center.truncate());
+                let across = V2::from_angle(along).perp() * 110.0;
+                let wide = [road + across, road - across];
+                if strict && !wide.iter().all(|p| world.nav.is_road(*p)) {
+                    break;
+                }
+                let paved = world.nav.is_road(road) && world.nav.is_road(middle);
+                if paved
+                    && has_room(&world, &one, road, turn, strict)
+                    && has_room(&world, &two, at, other, strict)
+                {
+                    found = Some((one, two, road, turn, at, other, nose));
+                    break;
+                }
+            }
+        }
+        let (one, two, spot, turn, at, other, nose) = found?;
+        let vid = self.place_wreck(one, spot, turn, &world);
+        self.place_wreck(two, at, other, &world);
+        self.litter(nose, turn, spot, &world);
         let driver = self.new_civilian(spot)?;
         let life = 600.0 + 300.0 * self.random();
         let p = self.person_mut(driver)?;
@@ -843,9 +946,155 @@ impl App {
         p.hidden = true;
         i.patients.push(driver);
         if self.random() < 0.5 {
-            i.patients.extend(self.casualty(spot));
+            // thrown out: beside the cars, not under one
+            let places = (0..24).map(|n| {
+                let far = 130.0 + (n / 12) as f32 * 80.0;
+                spot + V2::from_angle(n as f32 * std::f32::consts::TAU / 12.0 + turn) * far
+            });
+            let clear = |p: &V2| {
+                let car = |v: &Vehicle| v.covers(*p, 60.0);
+                world.nav_person.is_free(*p) && !self.vehicles.iter().any(car)
+            };
+            let place = places.into_iter().find(clear);
+            if let Some(id) = place.and_then(|p| self.new_civilian(p)) {
+                let life = 450.0 + 350.0 * self.random();
+                if let Some(p) = self.person_mut(id) {
+                    p.health.injure(life);
+                }
+                i.patients.push(id);
+            }
         }
         Some(spot)
+    }
+
+    /// Glass where they hit each other, and the marks of the brakes.
+    fn litter(&mut self, hit: V2, turn: f32, from: V2, world: &WorldAsset) {
+        for proto in self.street.litter.clone() {
+            let marks = proto.contains("skid");
+            let Ok(asset) = self.vehicle_asset(&proto) else {
+                continue;
+            };
+            // the marks end under the car that made them
+            let half = asset.size.truncate().max_element() * 0.5;
+            let behind = V2::from_angle(turn) * half;
+            let at = if marks { from - behind } else { hit };
+            let ground = |p: V2| world.map.height_at(p.x, p.y);
+            let z = ground(at);
+            // long marks need a straight road
+            let ends = [at, at - behind];
+            let on_road = |p: &V2| nearest_road(world, *p).is_some_and(|r| r.distance(*p) < 90.0);
+            if marks && !ends.iter().all(on_road) {
+                continue;
+            }
+            // flat things only fit on a flat road
+            if [at - behind, at + behind]
+                .iter()
+                .any(|p| (ground(*p) - z).abs() > 12.0)
+            {
+                continue;
+            }
+            // the long side along the road
+            let long = asset.size.x >= asset.size.y;
+            let turn = turn
+                + if long {
+                    0.0
+                } else {
+                    std::f32::consts::FRAC_PI_2
+                };
+            let place = glam::Mat4::from_translation(at.extend(z + 2.0))
+                * glam::Mat4::from_rotation_z(turn)
+                * glam::Mat4::from_translation(-asset.center);
+            let id = self.next_id;
+            self.next_id += 1;
+            self.things.add(id, &asset, place);
+            if marks {
+                break;
+            }
+        }
+    }
+
+    /// Swept up once the wrecks are gone and nobody looks.
+    fn sweep(&mut self) {
+        let eyes = self.eyes();
+        let ours = |t: &&crate::things::Thing| {
+            let name = t.prototype.to_lowercase();
+            t.id < crate::fire::OBJECT_ID_BASE
+                && !t.gone
+                && self
+                    .street
+                    .litter
+                    .iter()
+                    .any(|l| name.ends_with(l.as_str()))
+        };
+        let old = self.things.list.iter().filter(ours).filter(|t| {
+            let at = t.transform.w_axis.truncate().truncate();
+            let wreck = |v: &Vehicle| v.wreck && v.position.distance(at) < 1500.0;
+            !self.vehicles.iter().any(wreck)
+                && !eyes.iter().any(|(e, far)| at.distance(*e) < far + 1500.0)
+        });
+        let old: Vec<i64> = old.map(|t| t.id.into()).collect();
+        for id in old {
+            self.things.remove(id);
+        }
+    }
+
+    fn place_wreck(&mut self, asset: Arc<VehicleAsset>, at: V2, turn: f32, w: &WorldAsset) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let title = asset.name.clone();
+        let mut v = Vehicle::new(id, &title, asset, 50.0, at, turn);
+        v.selectable = false;
+        v.wreck = true;
+        v.blue_lights = false;
+        v.update_transform(&w.map);
+        self.vehicles.push(v);
+        id
+    }
+
+    /// A smashed car with a door to cut off.
+    fn crashed_car(&mut self) -> Option<Arc<VehicleAsset>> {
+        (0..8).find_map(|_| {
+            let r = self.incident_rng.next_u32() as usize;
+            let all = &self.street.wrecks;
+            let proto = all.get(r % all.len().max(1))?.clone();
+            let asset = self.vehicle_asset(&proto).ok()?;
+            (!asset.doors.is_empty()).then_some(asset)
+        })
+    }
+
+    /// The door of a wreck gives way to the shears.
+    fn cut_door(&mut self, wreck: u32, done: f32) {
+        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == wreck) {
+            if v.wreck {
+                v.doors.cut = v.doors.cut.max(done);
+            }
+        } else if let Some(cut) = self.things.get(wreck.into()).map(|t| t.cut) {
+            self.things.cut_open(wreck.into(), cut.max(done));
+        }
+    }
+
+    /// Beside the door of a wreck, out of the way of whoever cuts: the
+    /// places to lie, where the seat is and which way the car points.
+    fn beside_door(&mut self, wreck: u32, from: V2) -> Option<(Vec<V2>, V2, f32)> {
+        let (asset, m) = match self.vehicles.iter().find(|v| v.id == wreck) {
+            Some(v) if v.wreck => (v.asset.clone(), v.transform),
+            Some(_) => return None,
+            None => {
+                let t = self.things.get(wreck.into()).filter(|t| t.is_vehicle())?;
+                let (proto, m) = (t.prototype.clone(), t.transform);
+                (self.vehicle_asset(&proto).ok()?, m)
+            }
+        };
+        let near = m.inverse().transform_point3(from.extend(0.0)).truncate();
+        let door = crate::vdoors::cut_spot(&asset, near)?;
+        let c = asset.center.truncate();
+        let out = (door - c).y.signum();
+        let flat = |x: f32, y: f32| m.transform_point3(Vec3::new(x, y, 0.0)).truncate();
+        let places = [(-60.0, 10.0), (-35.0, 60.0), (-125.0, 10.0), (0.0, 85.0)];
+        let places = places.map(|(x, y)| flat(door.x + x, door.y + out * y));
+        let seat = flat(door.x, c.y + out * asset.size.y * 0.25);
+        let along = m.x_axis.truncate().truncate();
+        Some((places.to_vec(), seat, along.to_angle()))
     }
 
     fn civil_car(&mut self) -> Option<Arc<VehicleAsset>> {
@@ -936,6 +1185,9 @@ impl App {
         self.persons.retain(|p| !done.contains(&p.id));
         self.clear_wrecks(dt);
         if self.freeplay {
+            self.sweep();
+        }
+        if self.freeplay {
             self.clear_bodies(dt);
         }
     }
@@ -958,8 +1210,20 @@ impl App {
         }
         self.untangle();
         // cars that are stuck behind something for too long turn off
+        let kept = self.kept_by_accident();
+        if !kept.is_empty() {
+            // out of sight they find another way
+            let eyes = self.eyes();
+            self.vehicles.retain(|v| {
+                let seen = |(e, far): &(V2, f32)| v.position.distance(*e) < far + 1500.0;
+                v.waiting < 90.0 || !kept.contains(&v.id) || eyes.iter().any(seen)
+            });
+        }
         for v in self.vehicles.iter_mut().filter(|v| v.ambient) {
             v.waiting = if v.speed < 5.0 { v.waiting + dt } else { 0.0 };
+            if kept.contains(&v.id) {
+                continue;
+            }
             if v.waiting > 60.0 && v.route.is_some() {
                 // those of the map have nowhere to turn off to
                 v.squeeze = 4.0;
@@ -1011,6 +1275,46 @@ impl App {
         v.heading = d.y.atan2(d.x);
         v.update_transform(&world.map);
         self.vehicles.push(v);
+    }
+
+    /// Traffic that has waited long, in a line behind a wreck or behind
+    /// somebody on the road.
+    fn kept_by_accident(&self) -> std::collections::HashSet<u32> {
+        let long = |v: &&Vehicle| v.ambient && v.waiting > 55.0;
+        let mut kept = std::collections::HashSet::new();
+        if !self.vehicles.iter().any(|v| long(&v)) {
+            return kept;
+        }
+        let people = self.people_on_road();
+        let front = units::in_front(&self.vehicles);
+        let all: HashMap<u32, (&Vehicle, Option<u32>)> = self
+            .vehicles
+            .iter()
+            .zip(front)
+            .map(|(v, f)| (v.id, (v, f.map(|f| f.1))))
+            .collect();
+        for v in self.vehicles.iter().filter(long) {
+            let mut at = v.id;
+            for _ in 0..40 {
+                let Some((car, next)) = all.get(&at) else {
+                    break;
+                };
+                if car.wreck || people_gap(car, &people).is_some_and(|g| g < 60.0) {
+                    kept.insert(v.id);
+                    break;
+                }
+                let Some(next) = next else { break };
+                at = *next;
+            }
+        }
+        kept
+    }
+
+    /// Crews at work and those who lie there: traffic waits for them.
+    pub(super) fn people_on_road(&self) -> Vec<V2> {
+        let all = self.persons.iter().filter(|p| p.on_foot() && !p.hidden);
+        let all = all.filter(|p| p.role == 2 || p.is_down());
+        all.map(|p| p.position).collect()
     }
 
     /// Cars that wait for each other in a ring stay there for ever: one of
@@ -1587,20 +1891,34 @@ impl App {
         let p = &mut self.persons[pi];
         if p.actions.elapsed < time {
             p.busy_anim = Some(if shears { "usescissors" } else { "useaxe" });
+            let (at, elapsed) = (p.center(), p.actions.elapsed);
+            if shears {
+                self.cut_door(target as u32, elapsed / time.max(0.1));
+            }
+            // the pump of the shears, now and then
+            let p = &mut self.persons[pi];
+            if shears && (p.work <= elapsed || p.work > elapsed + 3.0) {
+                p.work = elapsed + 2.5;
+                self.sound_at("mod:Audio/FX/equipment/Shears01.wav", at);
+            }
             return true;
         }
         p.busy_anim = None;
         if shears {
-            self.free_trapped(target as u32);
+            p.work = 0.0;
+            let from = self.persons[pi].position;
+            self.free_trapped(target as u32, from);
         }
         false
     }
 
     /// The door is off: the driver lies next to the car.
-    fn free_trapped(&mut self, vehicle: u32) {
+    fn free_trapped(&mut self, vehicle: u32, from: V2) {
         let Some(world) = self.world.clone() else {
             return;
         };
+        let door = self.beside_door(vehicle, from);
+        self.cut_door(vehicle, 1.0);
         let spots: Vec<(V2, f32)> = match self.vehicles.iter().find(|v| v.id == vehicle) {
             Some(v) => {
                 let beside: Vec<_> = (0..4).map(|n| self.exit_spot(v, n, &world)).collect();
@@ -1638,6 +1956,21 @@ impl App {
                 all
             }
         };
+        // past the bent door, if there is room
+        let (beside, seat, turned) =
+            door.map_or((Vec::new(), None, None), |d| (d.0, Some(d.1), Some(d.2)));
+        let lying = self.persons.iter().filter(|p| p.is_down() && p.on_foot());
+        let lying: Vec<V2> = lying.map(|p| p.position).collect();
+        let beside = beside.into_iter().filter(|s| {
+            world.nav_person.is_free(*s)
+                // legs and all: not under the fire engine either
+                && !self.vehicles.iter().any(|o| o.id != vehicle && o.covers(*s, 60.0))
+                && !lying.iter().any(|l| l.distance(*s) < 60.0)
+        });
+        // along the car, not with the head against it
+        let turned = turned.unwrap_or(spots[0].1);
+        let mut spots: Vec<(V2, f32)> = beside.map(|s| (s, turned)).chain(spots).collect();
+        spots.dedup_by(|a, b| a.0.distance(b.0) < 45.0);
         let mut n = 0;
         for p in &mut self.persons {
             if p.trapped_in == Some(vehicle) {
@@ -1645,6 +1978,9 @@ impl App {
                 p.hidden = false;
                 self.freed = Some((vehicle.into(), p.id));
                 (p.position, p.heading) = spots[n % spots.len()];
+                if let Some(seat) = seat {
+                    p.pulled = Some((seat, p.position, 0.0));
+                }
                 p.place(&world.map);
                 n += 1;
             }
@@ -1654,8 +1990,8 @@ impl App {
         }
     }
 
-    /// Which way the street runs at `at`.
-    fn street_direction(&self, at: V2) -> Option<V2> {
+    /// The streets around `at`: how far away, the nearest point, which way.
+    fn streets_near(&self, at: V2) -> Option<(f32, V2, V2)> {
         let world = self.world.as_ref()?;
         world
             .map
@@ -1665,11 +2001,40 @@ impl App {
             .map(|w| (V2::new(w[0][0], w[0][1]), V2::new(w[1][0], w[1][1])))
             .map(|(a, b)| {
                 let t = ((at - a).dot(b - a) / (b - a).length_squared().max(1.0)).clamp(0.0, 1.0);
-                (a.lerp(b, t).distance(at), (b - a).normalize_or_zero())
+                let on = a.lerp(b, t);
+                (on.distance(at), on, (b - a).normalize_or_zero())
             })
-            .filter(|d| d.0 < 500.0)
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|d| d.1)
+    }
+
+    /// Which way the street runs at `at`.
+    fn street_direction(&self, at: V2) -> Option<V2> {
+        self.streets_near(at).filter(|s| s.0 < 500.0).map(|s| s.2)
+    }
+
+    /// Somewhere along the ways cars take over this map.
+    fn on_a_route(&mut self) -> Option<V2> {
+        let legs = |s: &Street| -> Vec<(V2, V2)> {
+            let cars = s.sources.iter().filter(|s| s.cars);
+            let legs = cars.flat_map(|s| s.route.windows(2).map(|w| (w[0], w[1])));
+            legs.collect()
+        };
+        let legs = legs(&self.street);
+        let total: f32 = legs.iter().map(|l| l.0.distance(l.1)).sum();
+        let mut left = self.random() * total;
+        for (a, b) in legs {
+            let long = a.distance(b);
+            if left < long {
+                return Some(a.lerp(b, left / long));
+            }
+            left -= long;
+        }
+        None
+    }
+
+    /// The nearest place in the middle of a street.
+    fn on_street(&self, at: V2) -> Option<V2> {
+        self.streets_near(at).filter(|s| s.0 < 2500.0).map(|s| s.1)
     }
 
     /// Walk to `at` and set the road block up there; false when done.

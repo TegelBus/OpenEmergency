@@ -18,6 +18,8 @@ const RUN_DISTANCE: f32 = 900.0;
 const SWIM_SPEED: f32 = 70.0;
 /// Seconds it takes to get to the bottom, or up again.
 const DIVE_TIME: f32 = 2.0;
+/// Seconds it takes to pull somebody out of a wreck.
+const PULL_TIME: f32 = 1.6;
 const TURN_RATE: f32 = 9.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,6 +109,8 @@ pub struct Person {
     pub victim: bool,
     /// Trapped in this crashed vehicle.
     pub trapped_in: Option<u32>,
+    /// Being pulled out of a wreck: from where, to where, for how long already.
+    pub pulled: Option<(Vec2, Vec2, f32)>,
     /// In the water and unable to get out.
     pub drowning: bool,
     pub in_water: bool,
@@ -354,6 +358,7 @@ impl Person {
             victim: false,
             hose: None,
             trapped_in: None,
+            pulled: None,
             drowning: false,
             in_water: false,
             swim_from: None,
@@ -612,6 +617,7 @@ impl Person {
     /// Returns true when the person has reached the end of its path.
     pub fn update(&mut self, dt: f32, map: &Map) -> bool {
         let mut arrived = false;
+        self.slide_out(dt);
         self.wade(map);
         let speed = match (self.in_water, self.running) {
             (true, _) => SWIM_SPEED,
@@ -750,6 +756,8 @@ impl Person {
             _ if self.below => map.terrain_at(x, y),
             _ => map.height_at(x, y),
         };
+        // from the height of the seat down to the ground
+        let z = z + self.pulled.map_or(0.0, |p| 45.0 * (1.0 - p.2));
         self.transform = Mat4::from_translation(Vec3::new(self.position.x, self.position.y, z))
             * Mat4::from_rotation_z(match self.facing {
                 Some(a) if self.pulls => a,
@@ -801,6 +809,18 @@ impl Person {
 
     pub fn place(&mut self, map: &Map) {
         self.update(0.0, map);
+    }
+
+    /// Out of the wreck, through the hole where the door was.
+    fn slide_out(&mut self, dt: f32) {
+        let Some((from, to, t)) = self.pulled else {
+            return;
+        };
+        let t = t + dt / PULL_TIME;
+        self.pulled = (t < 1.0 && self.carried_by.is_none()).then_some((from, to, t));
+        if self.carried_by.is_none() {
+            self.position = from.lerp(to, t.min(1.0));
+        }
     }
 
     pub fn center(&self) -> Vec3 {

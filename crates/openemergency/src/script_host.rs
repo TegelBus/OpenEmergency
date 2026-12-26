@@ -1264,6 +1264,19 @@ impl ScriptWorld<'_> {
         })
     }
 
+    /// Where to stand to cut a wreck of the map open: at its door.
+    fn wreck_door(&mut self, id: i64, from: Vec3) -> Option<Vec3> {
+        let t = self.things.get(id)?;
+        let (m, proto) = (t.transform, t.prototype.clone());
+        let near = m.inverse().transform_point3(from).truncate();
+        let door = self.spawner.vehicle(&proto);
+        let door = door.and_then(|a| crate::vdoors::cut_spot(&a, near));
+        match door {
+            Some(d) => Some(m.transform_point3(d.extend(0.0))),
+            None => self.position_of(id),
+        }
+    }
+
     /// Where the bulldozer stands with its bucket right before a thing.
     fn spot_for_bucket(&self, i: usize, t: &crate::things::Thing) -> Option<Vec3> {
         let v = &self.vehicles[i];
@@ -2034,6 +2047,13 @@ impl Host for ScriptWorld<'_> {
                     Ent::Object if parking && self.house_of(id).is_some() => {
                         self.below_window(self.house_of(id).unwrap_or(0))
                     }
+                    Ent::Object
+                        if args.get(1).map(|v| v.as_int())
+                            == self.consts.get("TARGET_SHEARSDOOR")
+                            && self.things.get(id).is_some_and(|t| t.is_vehicle()) =>
+                    {
+                        self.wreck_door(id, from)
+                    }
                     Ent::Object => self
                         .fires
                         .nearest_fire(id, from)
@@ -2052,7 +2072,9 @@ impl Host for ScriptWorld<'_> {
                         let inside = v.transform.inverse().transform_point3(from).truncate();
                         let want = args.get(1).map(|v| v.as_int());
                         let mut is = |n: &str| want.is_some() && want == self.consts.get(n);
-                        let kind = if is("TARGET_EQUIPMENTDOOR") || is("TARGET_SHEARSDOOR") {
+                        let kind = if is("TARGET_SHEARSDOOR") && v.wreck {
+                            crate::vdoors::SPECIAL
+                        } else if is("TARGET_EQUIPMENTDOOR") || is("TARGET_SHEARSDOOR") {
                             crate::vdoors::EQUIPMENT
                         } else if is("TARGET_PASSENGERDOOR") {
                             crate::vdoors::PERSON
