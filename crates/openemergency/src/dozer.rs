@@ -19,7 +19,10 @@ impl App {
             Hook(Vec3, f32),
             On(Vec3, f32),
         }
-        let place = |v: &Vehicle, radius: f32| {
+        /// Where the cab of a truck ends, as part of its length from the middle.
+        const CAB: f32 = 0.25;
+        // `long`: how far the load reaches along the truck
+        let place = |v: &Vehicle, radius: f32, long: f32| {
             if let Some(c) = &v.crane {
                 let at = v.transform.transform_point3(c.hook_now());
                 return Place::Hook(at, v.heading + c.now.yaw);
@@ -30,7 +33,12 @@ impl App {
                     0.0,
                     8.0 + 45.0 * b.height(),
                 ),
-                None => Vec3::new(-v.asset.size.x * 0.12, 0.0, v.asset.size.z * 0.45),
+                None => {
+                    // a long one sticks out behind, not into the cab
+                    let size = v.asset.size;
+                    let most = v.asset.center.x + size.x * CAB - long * 0.5;
+                    Vec3::new((-size.x * 0.12).min(most), 0.0, size.z * 0.45)
+                }
             };
             Place::On(v.transform.transform_point3(local), v.heading)
         };
@@ -43,7 +51,7 @@ impl App {
                 .vehicles
                 .iter()
                 .find(|t| t.id == c)
-                .map(|t| place(t, v.half_length()))
+                .map(|t| place(t, v.half_length(), v.asset.size.x))
             else {
                 self.vehicles[i].loaded_on = None;
                 self.vehicles[i].hangs = None;
@@ -68,7 +76,8 @@ impl App {
                 continue;
             };
             if let Some(v) = self.vehicles.iter().find(|v| v.id == c) {
-                t.transform = match place(v, t.radius()) {
+                let (low, high) = t.extent(&t.turned);
+                t.transform = match place(v, t.radius(), high.x - low.x) {
                     Place::Hook(p, turn) => t.hanging(p, Mat4::from_rotation_z(turn) * t.turned),
                     Place::On(p, turn) => t.standing(p, Mat4::from_rotation_z(turn) * t.turned),
                 };

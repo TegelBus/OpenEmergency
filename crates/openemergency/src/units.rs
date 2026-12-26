@@ -481,6 +481,45 @@ impl Vehicle {
         self.is_moving() && self.takes_up(p, margin)
     }
 
+    /// Free distance along its way to `b`, which stands on it: also round a
+    /// corner, where it does not look yet. For units on a call.
+    fn meets(&self, b: &Vehicle) -> Option<f32> {
+        let quiet = |v: &Vehicle| v.ambient || v.hidden || v.flies || v.loaded_on.is_some();
+        if !self.blue_lights || self.leaving || !self.is_moving() || b.is_moving() {
+            return None;
+        }
+        let half = self.half_length();
+        let look = half + 120.0 + self.speed * 0.8;
+        let far = look + b.half_length() + 100.0;
+        if quiet(self) || quiet(b) || self.position.distance(b.position) > far {
+            return None;
+        }
+        // one that it stands against already is no matter of the way
+        let wide = self.asset.size.y * 0.5 - 5.0;
+        if b.covers(self.position, wide) {
+            return None;
+        }
+        let mut from = self.position;
+        let mut gone = 0.0;
+        for &to in &self.path[self.next.min(self.path.len())..] {
+            let long = from.distance(to);
+            let dir = (to - from).normalize_or_zero();
+            let mut at = 0.0;
+            while at < long {
+                if gone + at > look {
+                    return None;
+                }
+                if b.covers(from + dir * at, wide) {
+                    return Some(gone + at - half);
+                }
+                at += 30.0;
+            }
+            gone += long;
+            from = to;
+        }
+        None
+    }
+
     /// Where it stands at the end of its way, and which way it looks then.
     fn will_stand(&self) -> (Vec2, f32) {
         match self.path[self.next.min(self.path.len())..] {
@@ -510,9 +549,12 @@ impl Vehicle {
                 return false;
             }
             let theirs = o.stands_on(there, looks, 0.0);
-            [heading, looks]
-                .iter()
-                .all(|h| meet(self.stands_on(at, *h, 10.0), theirs))
+            let on = |h: &f32| meet(self.stands_on(at, *h, 10.0), theirs);
+            // a wreck lies across the road: nobody parks beside it in a row
+            match o.wreck {
+                true => [heading, looks].iter().any(on),
+                false => [heading, looks].iter().all(on),
+            }
         })
     }
 
@@ -1227,7 +1269,7 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
                     a.squeeze <= 0.0 || solid || b.is_moving() && b.held <= 0.0
                 })
                 .filter_map(|b| {
-                    let gap = ahead(a, b)?;
+                    let gap = ahead(a, b).or_else(|| a.meets(b))?;
                     // two vehicles waiting for each other: the older one goes
                     if !b.wreck && ahead(b, a).is_some() && a.id < b.id {
                         return None;
@@ -1285,10 +1327,11 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
             .filter(|b| {
                 let d = b.position - a.position;
                 let along = d.dot(fwd);
-                along > 0.0
+                let seen = along > 0.0
                     && along < look + b.half_seen(a.heading).x
                     && d.perp_dot(fwd).abs()
-                        < a.asset.size.y * 0.5 + b.half_seen(a.heading).y + 20.0
+                        < a.asset.size.y * 0.5 + b.half_seen(a.heading).y + 20.0;
+                seen || a.meets(b).is_some()
             })
             .min_by(|x, y| {
                 x.position
@@ -1318,8 +1361,13 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
                 (0..=steps as usize).any(on)
             })
         };
-        // left first, as on the road
-        let way = [1.0f32, -1.0].into_iter().find_map(|side| {
+        // left first, as on the road; a unit on a call rather where nothing
+        // stands, but goes anyway
+        let sides = [(1.0f32, true), (-1.0, true), (1.0, false), (-1.0, false)];
+        let way = sides.into_iter().find_map(|(side, wants_room)| {
+            if a.ambient && !wants_room {
+                return None;
+            }
             let out = fwd.perp() * gap * side;
             // around a wreck in a wider bend
             let early = if a.ambient && b.wreck {
@@ -1337,7 +1385,7 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
                 !b.covers(at, a.asset.size.y * 0.5 + 10.0)
             };
             let bend_free = !(a.ambient && b.wreck) || (0..=10).all(miss);
-            (free && bend_free && (!a.ambient || clear(p, q))).then_some((p, q))
+            (free && bend_free && (!wants_room || clear(p, q))).then_some((p, q))
         });
         let past = b.position.dot(fwd) + reach;
         let other = b.id;

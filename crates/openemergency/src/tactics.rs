@@ -159,7 +159,18 @@ impl App {
         let heading = self.vehicles[vi].heading;
         if let Some(t) = self.things.get(target as i64) {
             if !busy && t.center().truncate().distance(at) < reach + t.radius() {
-                let turned = Mat4::from_rotation_z(-heading) * t.turn();
+                // along the truck, whatever way it lay there
+                let lay = Mat4::from_rotation_z(-heading) * t.turn();
+                let wide = |deg: i32| {
+                    let m = Mat4::from_rotation_z((deg as f32).to_radians()) * lay;
+                    let (low, high) = t.extent(&m);
+                    (high.y - low.y, m)
+                };
+                let turned = (0..18)
+                    .flat_map(|n| [n * 5, -n * 5])
+                    .map(wide)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or(lay, |w| w.1);
                 self.things.take(target as i64, id, turned);
             }
             return false;

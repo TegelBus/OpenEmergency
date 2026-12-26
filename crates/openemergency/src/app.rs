@@ -1765,16 +1765,23 @@ impl App {
         } else if !v.drive_to(nav, to) {
             self.toast(format!("The {} can't get there", unit.name));
         }
-        self.order_marker = v
-            .destination()
-            .map(|d| (Vec3::new(d.x, d.y, world.map.top_at(d.x, d.y)), 0.0));
         self.selected = Some(v.id);
         self.selected_persons.clear();
         let vid = v.id;
         if self.state.together {
             self.state.owners.insert(vid, self.player);
         }
+        let drives = !v.flies && v.is_moving();
         self.vehicles.push(v);
+        if drives {
+            // not into others that are there, nor into the fire
+            self.drive_beside(self.vehicles.len() - 1, to, true);
+        }
+        self.order_marker = self
+            .vehicles
+            .last()
+            .and_then(|v| v.destination())
+            .map(|d| (Vec3::new(d.x, d.y, world.map.top_at(d.x, d.y)), 0.0));
         self.create_crew(vid);
         if self.in_mission() {
             self.state.coming.push(vid);
@@ -2418,6 +2425,14 @@ impl App {
             return self.vehicles[vi].drive_to(nav, to);
         }
         let mut wrecks = self.lying_about();
+        if self.vehicles[vi].blue_lights {
+            // a crew does not park its vehicle in the fire
+            const HOT: f32 = 250.0;
+            let near = |p: V2| p.distance(to) < 3000.0;
+            let flames = self.fires.points.iter().filter(|p| p.active());
+            let flames = flames.map(|p| p.world.truncate()).filter(|p| near(*p));
+            wrecks.extend(flames.map(|p| (p, HOT)));
+        }
         let way = (0..5).find_map(|_| {
             let spot = self.vehicles[vi].place_beside(nav, to, &self.vehicles, &wrecks);
             if self.vehicles[vi].drive_to(nav, spot) {
@@ -2468,7 +2483,8 @@ impl App {
         for vi in 0..self.vehicles.len() {
             let v = &self.vehicles[vi];
             let near = v.destination().map(|d| d.distance(v.position));
-            let stays = matches!(v.actions.current, Some(Action::Move(_)))
+            let sent = v.selectable && v.blue_lights && v.actions.is_idle() && !v.leaving;
+            let stays = (sent || matches!(v.actions.current, Some(Action::Move(_))))
                 && !matches!(v.actions.queue.front(), Some(Action::Move(_)));
             if !stays || v.ambient || !near.is_some_and(|d| (150.0..900.0).contains(&d)) {
                 continue;
