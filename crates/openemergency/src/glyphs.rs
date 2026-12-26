@@ -199,17 +199,23 @@ pub fn command(picture: &str, dutch: bool) -> Option<(&'static str, Tone, &'stat
 /// Is Dutch one of the languages of whoever uses this computer?
 pub fn dutch() -> bool {
     let of = |v: &str| std::env::var(v).is_ok_and(|l| l.starts_with("nl"));
-    if of("LC_ALL") || of("LANG") {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(o) = std::process::Command::new("/usr/bin/defaults")
+    of("LC_ALL") || of("LANG") || listed()
+}
+
+/// Is it in the list of languages of the system?
+#[cfg(target_os = "macos")]
+fn listed() -> bool {
+    let all = std::process::Command::new("/usr/bin/defaults")
         .args(["read", "-g", "AppleLanguages"])
-        .output()
-    {
+        .output();
+    all.is_ok_and(|o| {
         let all = String::from_utf8_lossy(&o.stdout).into_owned();
-        return all.split(['"', ' ', '\n']).any(|l| l.starts_with("nl"));
-    }
+        all.split(['"', ' ', '\n']).any(|l| l.starts_with("nl"))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn listed() -> bool {
     false
 }
 
