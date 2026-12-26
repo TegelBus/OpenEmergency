@@ -2064,6 +2064,20 @@ impl App {
     /// Where the n-th person getting out of a vehicle stands: beside it, and
     /// not on somebody who lies there already.
     fn exit_spot(&self, vehicle: &Vehicle, n: usize, world: &WorldAsset) -> (V2, f32) {
+        // not under this vehicle, nor under one next to it
+        let near = vehicle.position;
+        let bodies: Vec<(glam::Mat4, Vec3, Vec3)> = self
+            .vehicles
+            .iter()
+            .filter(|v| !v.flies && v.position.distance(near) < 800.0)
+            .map(|v| (v.transform.inverse(), v.asset.center, v.asset.size))
+            .collect();
+        let beside = |p: V2| {
+            bodies.iter().all(|(to, center, size)| {
+                let d = to.transform_point3(p.extend(vehicle.transform.w_axis.z)) - *center;
+                d.x.abs() > size.x * 0.5 + 20.0 || d.y.abs() > size.y * 0.5 + 20.0
+            })
+        };
         let place = |n: usize| {
             let side = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
             let along = ((n / 2) as f32 - 0.5) * 55.0;
@@ -2074,8 +2088,10 @@ impl App {
             );
             let p = vehicle.transform.transform_point3(local);
             let mut spot = V2::new(p.x, p.y);
-            if !world.nav_person.is_free(spot) {
-                spot = world.nav_person.nearest_free(spot).unwrap_or(spot);
+            if !world.nav_person.is_free(spot) || !beside(spot) {
+                let clear = world.nav_person.nearest_where(spot, beside);
+                let any = clear.or_else(|| world.nav_person.nearest_free(spot));
+                spot = any.unwrap_or(spot);
             }
             (spot, vehicle.heading + side * std::f32::consts::FRAC_PI_2)
         };

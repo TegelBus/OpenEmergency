@@ -730,7 +730,7 @@ impl App {
                 .and_then(|o| world.houses.iter().position(|h| h.object == o));
             v.cannon = s.cannon;
             if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
-                l.now = crate::ladder::Reach { yaw, pitch, out };
+                l.put(crate::ladder::Reach { yaw, pitch, out });
                 l.goal = Some(l.now);
             }
             v.commands = s.commands;
@@ -1310,7 +1310,7 @@ impl App {
                 .and_then(|o| world.houses.iter().position(|h| h.object == o));
             v.cannon = s.cannon;
             if let (Some(l), Some([yaw, pitch, out])) = (&mut v.ladder, s.ladder) {
-                l.now = crate::ladder::Reach { yaw, pitch, out };
+                l.put(crate::ladder::Reach { yaw, pitch, out });
                 l.goal = Some(l.now);
             }
             v.commands = s.commands;

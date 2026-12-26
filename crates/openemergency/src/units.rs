@@ -832,7 +832,7 @@ impl Vehicle {
         let playing = self.part_anim.as_ref().map_or("", |a| a.0.as_str());
         let legs = |way: &str| {
             let mut all = self.asset.parts.iter().flat_map(|p| &p.model.animations);
-            all.find(|a| a.name.starts_with("support") && a.name.ends_with(way))
+            all.find(|a| a.name.contains("support") && a.name.ends_with(way))
                 .map(|a| a.name.clone())
         };
         let want = if self.flies {
@@ -946,6 +946,12 @@ impl Vehicle {
             let posed = self.part_anim.as_ref().and_then(|(name, t)| {
                 let again = matches!(name.as_str(), "fly" | "bulldoze");
                 part.model.posed(name, *t, again)
+            });
+            let posed = posed.or_else(|| {
+                let out = self.ladder.as_ref()?.folded_out();
+                let name = crate::ladder::basket_way(&part.model).filter(|_| out > 0.0)?;
+                let long = part.model.length(name)?;
+                part.model.posed(name, out * long * 1000.0, false)
             });
             let posed = posed.or_else(|| {
                 let (open, t) = self.hatch?;
