@@ -56,7 +56,7 @@ pub struct Thing {
     models: Vec<(Arc<ModelAsset>, Mat4)>,
     instances: Range<usize>,
     /// What it blocks, where it stands now.
-    blocks: Vec<Footprint>,
+    pub blocks: Vec<Footprint>,
     pub script: crate::persons::ScriptState,
 }
 

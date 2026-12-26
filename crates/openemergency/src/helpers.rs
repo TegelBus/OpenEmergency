@@ -3,6 +3,7 @@
 
 use super::*;
 use glam::Mat4;
+use oe_assets::nav::Footprint;
 
 /// The dog every dog leader brings along.
 const DOG: &str = "mod:Prototypes/Persons/Ambulance/rescuedog.e4p";
@@ -291,6 +292,7 @@ impl App {
         for id in full {
             self.has_done(id, "EActionJumppadBlowup", &Action::Wait(0.0));
         }
+        self.keep_off_pads(&world);
         let pads: Vec<(Vec3, Vec3)> = self
             .things
             .list
@@ -348,6 +350,93 @@ impl App {
             });
         }
         self.fall_down(&world, dt);
+    }
+
+    /// A pad is in the way like anything else that big: who stands there steps
+    /// aside while it fills, and who comes along walks around it.
+    fn keep_off_pads(&mut self, world: &WorldAsset) {
+        /// How far ahead people look, and how much room they leave, cm.
+        const AHEAD: f32 = 300.0;
+        const ROOM: f32 = 30.0;
+        let mut pads = Vec::new();
+        let lies = |t: &&mut things::Thing| t.is_jumppad() && !t.gone && t.on.is_none();
+        for t in self.things.list.iter_mut().filter(lies) {
+            if t.blocks.is_empty() {
+                t.blocks = vec![Footprint::from_bounds(t.bounds, &t.transform)];
+                self.things.changes.push((t.blocks.clone(), true));
+            }
+            pads.push((t.blocks[0], t.blown < 1.0));
+        }
+        let nav = &world.nav_person;
+        for (pad, fills) in pads {
+            let crosses = |a: V2, b: V2, most: f32| {
+                let long = a.distance(b);
+                let steps = (long.min(most) / 20.0).ceil() as i32;
+                (1..=steps).any(|n| {
+                    let at = a + (b - a).normalize_or_zero() * (n as f32 * 20.0).min(long);
+                    pad.contains(at, 0.0)
+                })
+            };
+            for p in &mut self.persons {
+                let at = p.position;
+                let walks = p.on_foot()
+                    && !p.is_down()
+                    && !p.flies()
+                    && p.house.is_none()
+                    && p.jump.is_none()
+                    && p.basket.is_none()
+                    && p.aloft.is_none()
+                    && p.held <= 0.0;
+                if !walks || !pad.contains(at, AHEAD) {
+                    continue;
+                }
+                if pad.contains(at, 0.0) {
+                    if fills && !p.is_moving() {
+                        let ring = |r: i32| {
+                            let turn = std::f32::consts::TAU / 16.0;
+                            (0..16).map(move |a| V2::from_angle(a as f32 * turn) * r as f32 * 40.0)
+                        };
+                        let good = |q: &V2| !pad.contains(*q, ROOM) && nav.is_free(*q);
+                        let to = (1..=12).flat_map(ring).map(|d| at + d).find(good);
+                        if let Some(to) = to {
+                            p.path = vec![at, to];
+                            p.next = 1;
+                        }
+                    }
+                    continue;
+                }
+                if !p.is_moving() || !p.doors.is_empty() || p.swim_from.is_some() {
+                    continue;
+                }
+                let (mut from, mut left) = (at, AHEAD);
+                let hit = (p.next..p.path.len()).find(|&n| {
+                    let to = p.path[n];
+                    let hit = left > 0.0 && crosses(from, to, left);
+                    left -= from.distance(to);
+                    from = to;
+                    hit
+                });
+                let Some(hit) = hit else { continue };
+                let behind = (hit..p.path.len()).find(|&n| !pad.contains(p.path[n], ROOM));
+                let Some(behind) = behind else {
+                    // that is where they wanted to be: this is near enough
+                    p.path.truncate(hit);
+                    continue;
+                };
+                let to = p.path[behind];
+                let way = nav.find_path(at, to).filter(|w| {
+                    w.last().is_some_and(|e| e.distance(to) < 100.0)
+                        && w.windows(2).all(|l| !crosses(l[0], l[1], f32::MAX))
+                });
+                match way {
+                    Some(way) => {
+                        p.path.splice(p.next..=behind, way.into_iter().skip(1));
+                    }
+                    // no room to pass: wait and look again
+                    None => p.held = 1.0,
+                }
+            }
+        }
     }
 
     fn fall_down(&mut self, world: &WorldAsset, dt: f32) {
