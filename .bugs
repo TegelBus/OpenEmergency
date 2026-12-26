@@ -9,7 +9,7 @@
 
 ## Algemeen
 - [ ] Oude saves kunnen een geparkeerd blusvliegtuig bevatten.
-- [ ] Wagens stoppen soms met de neus tegen een hek, paaltjes of reclamebord (alleen het midden van de wagen kijkt of er plek is).
+- [ ] Lage paaltjes met ketting zijn voor wagens geen obstakel: de neus kan eroverheen staan.
 - [ ] Missie 13: tillen van `acs_waterwreck2`; missie 1: puin bij de kerk.
 - [ ] Script: `IsDefaultLogicNegative` en `IsWoundedSquad` zijn altijd false.
 - [ ] Missies 11-14 niet opnieuw gespeeld; 16-20 en d01-d03 nog nooit.

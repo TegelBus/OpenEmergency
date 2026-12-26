@@ -497,6 +497,45 @@ impl Vehicle {
         nearest_place(at, 2500.0, 60.0, clear)
     }
 
+    /// Stop a little earlier when the nose would end in a fence or a wall:
+    /// the way is planned for the middle of the vehicle.
+    pub fn stop_short(&self, nav: &NavGrid, others: &[Vehicle]) -> Option<Vec<Vec2>> {
+        const STEP: f32 = 15.0;
+        const MOST: f32 = 240.0;
+        let size = self.asset.size;
+        // the grid keeps half the width clear already
+        let ahead = self.asset.center.x + (size.x - size.y) * 0.5;
+        let fits =
+            |p: Vec2, dir: Vec2| (1..=4).all(|k| nav.is_free(p + dir * (ahead * k as f32 / 4.0)));
+        let mut gone = 0.0;
+        let mut i = self.path.len().saturating_sub(1);
+        while i >= self.next.max(1) {
+            let (from, to) = (self.path[i - 1], self.path[i]);
+            let long = from.distance(to);
+            let dir = (to - from).normalize_or_zero();
+            let mut back = 0.0;
+            while back < long && gone + back <= MOST {
+                let p = to - dir * back;
+                if fits(p, dir) {
+                    let moved = gone + back > 0.0;
+                    let free = moved && !self.stands_in(p, dir.to_angle(), others);
+                    return free.then(|| {
+                        let mut path = self.path[..i].to_vec();
+                        path.push(p);
+                        path
+                    });
+                }
+                back += STEP;
+            }
+            gone += long;
+            if gone > MOST {
+                return None;
+            }
+            i -= 1;
+        }
+        None
+    }
+
     /// The same for where it is right now.
     pub fn covers(&self, p: Vec2, margin: f32) -> bool {
         let there = !self.hidden && self.loaded_on.is_none() && self.altitude < 1.0;
