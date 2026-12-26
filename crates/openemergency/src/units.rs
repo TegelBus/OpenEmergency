@@ -500,6 +500,29 @@ impl Vehicle {
         gap.max(Vec2::ZERO).length() <= margin
     }
 
+    /// How far traffic can go on straight ahead before it touches a wreck.
+    /// It keeps its distance, until it is on its way around.
+    fn way_to_wreck(&self, wreck: &Vehicle) -> Option<f32> {
+        const STEP: f32 = 12.0;
+        let far = self.half_length() + wreck.half_length() + 500.0 + self.speed;
+        if wreck.position.distance(self.position) > far {
+            return None;
+        }
+        let fwd = Vec2::from_angle(self.heading);
+        let middle = self.position + fwd * self.half_length();
+        let side = fwd.perp() * (self.asset.size.y * 0.5 + 8.0);
+        let touches = |n: &usize| {
+            let front = middle + fwd * (*n as f32 * STEP);
+            let points = [-1.0, -0.5, 0.0, 0.5, 1.0];
+            points.iter().any(|k| wreck.covers(front + side * *k, STEP))
+        };
+        let look = ((300.0 + self.speed * 0.8) / STEP) as usize;
+        let free = (0..look).find(touches)? as f32 * STEP;
+        let around = self.passing.is_some_and(|p| p.0 == wreck.id);
+        // whoever drives stops 60 before what is in the way
+        Some(if around { free + 25.0 } else { free - 130.0 })
+    }
+
     /// Half of how long and wide it is, seen along `heading`: a wreck may
     /// stand across the road.
     fn half_seen(&self, heading: f32) -> Vec2 {
@@ -987,6 +1010,9 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
 /// The free distance to whoever is in the way of each, and who that is.
 pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
     let ahead = |a: &Vehicle, b: &Vehicle| -> Option<f32> {
+        if a.ambient && b.wreck {
+            return a.way_to_wreck(b);
+        }
         let d = b.position - a.position;
         let dist = d.length();
         if dist < 1.0 {
@@ -1007,7 +1033,7 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
                 .iter()
                 // crews on a call find their way through the traffic
                 .filter(|b| b.id != a.id && !a.wreck && !b.hidden && (a.ambient || !b.ambient))
-                .filter(|b| a.passing.is_none_or(|p| p.0 != b.id))
+                .filter(|b| b.wreck && a.ambient || a.passing.is_none_or(|p| p.0 != b.id))
                 .filter(|b| {
                     let solid = b.wreck && a.ambient;
                     a.squeeze <= 0.0 || solid || b.is_moving() && b.held <= 0.0
@@ -1107,10 +1133,23 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
         // left first, as on the road
         let way = [1.0f32, -1.0].into_iter().find_map(|side| {
             let out = fwd.perp() * gap * side;
-            let p = b.position + out - fwd * seen.x;
+            // around a wreck in a wider bend
+            let early = if a.ambient && b.wreck {
+                a.half_length()
+            } else {
+                0.0
+            };
+            let p = b.position + out - fwd * (seen.x + early);
             let q = b.position + out + fwd * reach;
             let free = nav.line_free(p, q) && nav.is_free(p);
-            (free && (!a.ambient || clear(p, q))).then_some((p, q))
+            // the bend towards it has to miss the wreck as well
+            let bend = a.position + fwd * a.half_length();
+            let miss = |n: usize| {
+                let at = bend.lerp(p, n as f32 / 10.0);
+                !b.covers(at, a.asset.size.y * 0.5 + 10.0)
+            };
+            let bend_free = !(a.ambient && b.wreck) || (0..=10).all(miss);
+            (free && bend_free && (!a.ambient || clear(p, q))).then_some((p, q))
         });
         let past = b.position.dot(fwd) + reach;
         let other = b.id;

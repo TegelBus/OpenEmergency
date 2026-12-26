@@ -894,7 +894,8 @@ impl App {
                 continue;
             };
             let busy = |v: &Vehicle| {
-                let near = if v.ambient { 350.0 } else { 900.0 };
+                // time to brake for those who drive
+                let near = if v.is_moving() { 1000.0 } else { 700.0 };
                 v.position.distance(road) < near
             };
             if self.vehicles.iter().any(busy) {
