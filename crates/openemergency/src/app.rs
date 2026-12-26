@@ -254,6 +254,8 @@ pub struct App {
     lamps: crate::daylight::Lamps,
     lightning: crate::daylight::Lightning,
     test_look: Option<V2>,
+    /// How the hose of a person lies, from pump or hydrant.
+    hose_ways: HashMap<u32, Vec<V2>>,
     /// Seconds since people last looked round for danger.
     fear: f32,
     /// The camera a test puts down itself.
@@ -463,6 +465,7 @@ impl App {
             lamps: Default::default(),
             lightning: Default::default(),
             test_look: None,
+            hose_ways: HashMap::new(),
             fear: 0.0,
             test_view: None,
             rescued: 0,

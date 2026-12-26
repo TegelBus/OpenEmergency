@@ -698,10 +698,27 @@ impl Vehicle {
         }
     }
 
+    /// Brakes along the way it was going: straight on may be a house.
     pub fn stop(&mut self) {
         self.shunts = None;
-        self.path.clear();
-        self.next = 0;
+        let mut left = self.speed * self.speed / (2.0 * BRAKING);
+        if self.speed < 60.0 || self.next >= self.path.len() {
+            self.path.clear();
+            self.next = 0;
+            return;
+        }
+        let mut from = self.position;
+        for i in self.next..self.path.len() {
+            let to = self.path[i];
+            let long = from.distance(to);
+            if long >= left {
+                self.path[i] = from + (to - from).normalize_or_zero() * left;
+                self.path.truncate(i + 1);
+                return;
+            }
+            left -= long;
+            from = to;
+        }
     }
 
     /// It turns where it stands; true when it looks at `to`.

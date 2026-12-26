@@ -1221,6 +1221,15 @@ impl App {
                     _ => "not sent".into(),
                 }
             }
+            // the selected vehicle drops what it does and brakes
+            "halt" => {
+                let v = self.vehicles.iter_mut().find(|v| Some(v.id) == me);
+                if let Some(v) = v {
+                    v.actions.clear();
+                    v.actions.interrupted = true;
+                }
+                self.play_one("state", "")
+            }
             "place" => {
                 // right there, or to where the camera looks
                 let at = match self.play_find(rest) {
@@ -1233,6 +1242,7 @@ impl App {
                     let free = |p: V2| taken.iter().all(|t| t.distance(p) > 700.0);
                     let spot = w.nav.nearest_where(at, free).unwrap_or(at);
                     if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+                        v.speed = 0.0;
                         v.stop();
                         v.position = spot;
                         v.update_transform(&w.map);

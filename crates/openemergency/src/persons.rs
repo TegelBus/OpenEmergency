@@ -930,7 +930,11 @@ pub fn spread(persons: &mut [Person], nav: &NavGrid, dt: f32) {
             && p.on_foot()
             && !p.is_down()
             && !p.is_moving()
-            && p.actions.is_idle()
+            && (p.actions.is_idle()
+                || matches!(
+                    p.actions.current,
+                    Some(crate::actions::Action::Extinguish(..))
+                ))
             && p.house.is_none()
             && p.basket.is_none()
             && p.aloft.is_none()

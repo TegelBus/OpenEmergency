@@ -403,6 +403,37 @@ pub(super) fn is_child(prototype: &str) -> bool {
     ["boy", "girl", "child"].iter().any(|n| file.contains(n))
 }
 
+/// A hose along `way`, up to `end`: with round corners and a little slack.
+fn lie_down(way: &[V2], end: V2) -> Vec<V2> {
+    let mut line = way.to_vec();
+    if let Some(last) = line.last_mut() {
+        *last = end;
+    }
+    // slack where there is room for it: on long stretches
+    let mut loose = vec![line[0]];
+    for w in line.windows(2) {
+        let long = w[0].distance(w[1]);
+        let side = (w[1] - w[0]).perp().normalize_or_zero();
+        let n = (long / 60.0).ceil().clamp(1.0, 80.0) as usize;
+        let wide = (long * 0.07).min(35.0);
+        loose.extend((1..=n).map(|i| {
+            let k = i as f32 / n as f32;
+            let sway = (k * std::f32::consts::TAU * 1.5).sin() * (k * std::f32::consts::PI).sin();
+            w[0].lerp(w[1], k) + side * sway * wide
+        }));
+    }
+    // cut the corners, twice
+    for _ in 0..2 {
+        let mut round = vec![loose[0]];
+        for w in loose.windows(2) {
+            round.extend([w[0].lerp(w[1], 0.25), w[0].lerp(w[1], 0.75)]);
+        }
+        round.push(loose[loose.len() - 1]);
+        loose = round;
+    }
+    loose
+}
+
 /// The next round of somebody on a path: on along it, from the beginning, or
 /// back again.
 fn stroll_on(p: &mut Person, world: &WorldAsset) {
@@ -2407,21 +2438,16 @@ impl App {
                 continue;
             };
             let to = p.position;
-            let n = ((from.distance(to) / 60.0).ceil() as usize).clamp(2, 80);
-            let side = (to - from).perp().normalize_or_zero();
+            let way = match self.hose_ways.get(&p.id) {
+                Some(w) => &w[..],
+                None => &[from, to],
+            };
             out.push(crate::world_renderer::Ribbon {
                 width: 10.0,
                 color: [0.85, 0.8, 0.65],
-                points: (0..=n)
-                    .map(|i| {
-                        let k = i as f32 / n as f32;
-                        // a little slack
-                        let sway = (k * std::f32::consts::TAU * 1.5).sin()
-                            * 45.0
-                            * (k * std::f32::consts::PI).sin();
-                        let q = from.lerp(to, k) + side * sway;
-                        Vec3::new(q.x, q.y, world.map.height_at(q.x, q.y))
-                    })
+                points: lie_down(way, to)
+                    .into_iter()
+                    .map(|q| Vec3::new(q.x, q.y, world.map.height_at(q.x, q.y)))
                     .collect(),
             });
         }
@@ -2521,8 +2547,43 @@ impl App {
         Some(true)
     }
 
+    /// Hoses lie around what stands in the way.
+    fn lay_hoses(&mut self) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let nav = &world.nav_person;
+        let mut ways = std::mem::take(&mut self.hose_ways);
+        ways.retain(|id, _| self.persons.iter().any(|p| p.id == *id && p.hose.is_some()));
+        for p in self.persons.iter().filter(|p| p.house.is_none()) {
+            let Some(from) = p.hose.and_then(|h| self.hose_source(h)) else {
+                continue;
+            };
+            let to = p.position;
+            let known = ways.get(&p.id).is_some_and(|w: &Vec<V2>| {
+                w[0].distance(from) < 1.0 && w[w.len() - 1].distance(to) < 40.0
+            });
+            if known {
+                continue;
+            }
+            let around = (!nav.line_free(from, to))
+                .then(|| nav.find_path(from, to))
+                .flatten()
+                .filter(|w| w.last().is_some_and(|e| e.distance(to) < 100.0));
+            let mut way = vec![from];
+            if let Some(w) = around {
+                let inner = w.len().saturating_sub(1).max(1);
+                way.extend(&w[1..inner]);
+            }
+            way.push(to);
+            ways.insert(p.id, way);
+        }
+        self.hose_ways = ways;
+    }
+
     /// Hoses only reach so far, and come off when the pump drives away.
     pub(super) fn check_hoses(&mut self) {
+        self.lay_hoses();
         for i in 0..self.persons.len() {
             let Some(h) = self.persons[i].hose else {
                 continue;

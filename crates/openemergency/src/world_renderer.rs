@@ -1916,22 +1916,33 @@ impl WorldRenderer {
             if !scene.ribbons.is_empty() {
                 let mut q = (Vec::new(), Vec::new());
                 for band in &scene.ribbons {
-                    for w in band.points.windows(2) {
+                    let across = |a: Vec3, b: Vec3| {
                         // a cable hangs straight down: turn it to the camera
-                        let along = (w[1] - w[0]).normalize_or_zero();
+                        let along = (b - a).normalize_or_zero();
                         let across = match along.z.abs() > 0.99 {
-                            true => along.cross(camera.eye() - w[0]),
+                            true => along.cross(camera.eye() - a),
                             false => along.cross(Vec3::Z),
                         };
-                        let side = across.normalize_or_zero() * band.width * 0.5;
+                        across.normalize_or_zero()
+                    };
+                    let all = &band.points;
+                    // pieces share their ends, so that no gap opens in a bend
+                    let end = |i: usize| {
+                        let before = i.checked_sub(1).map(|k| across(all[k], all[i]));
+                        let after = all.get(i + 1).map(|n| across(all[i], *n));
+                        let sum = before.unwrap_or(Vec3::ZERO) + after.unwrap_or(Vec3::ZERO);
+                        sum.normalize_or_zero() * band.width * 0.5
+                    };
+                    for (i, w) in all.windows(2).enumerate() {
+                        let (side, next) = (end(i), end(i + 1));
                         let up = Vec3::Z * 5.0;
                         quad(
                             &mut q,
                             [
                                 w[0] - side + up,
                                 w[0] + side + up,
-                                w[1] + side + up,
-                                w[1] - side + up,
+                                w[1] + next + up,
+                                w[1] - next + up,
                             ],
                             band.color,
                             UV_QUAD,
