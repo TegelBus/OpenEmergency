@@ -460,27 +460,49 @@ impl App {
         }
     }
 
-    /// Traffic near the officer turns around, for as long as the order lasts.
+    /// Traffic near the officer turns around, for as long as the order lasts:
+    /// what comes up to them, and what stands still around them.
     pub(super) fn redirect(&mut self, pi: usize) -> bool {
+        const NEAR: f32 = 450.0;
+        const QUEUE: f32 = 800.0;
         let (officer, me) = (self.persons[pi].id, self.persons[pi].position);
+        let mut nearest: Option<(f32, V2)> = None;
+        let mut in_the_way = false;
         for i in 0..self.vehicles.len() {
             let v = &self.vehicles[i];
             let to = me - v.position;
-            let coming = to.dot(V2::from_angle(v.heading)) > 0.0;
-            let near = !v.selectable && coming && to.length() < 450.0;
-            if near && !self.refuses("OnRedirectVehicle", officer, v.id) && self.vehicles[i].ambient
-            {
-                let v = &mut self.vehicles[i];
+            let far = to.length();
+            let coming = to.dot(V2::from_angle(v.heading)) > 0.0 && far < NEAR;
+            let stands = v.waiting > 1.0 && v.is_moving() && far < QUEUE;
+            if v.selectable || v.sent_back > 0.0 || !(coming || stands) {
+                continue;
+            }
+            if self.refuses("OnRedirectVehicle", officer, v.id) || !self.vehicles[i].ambient {
+                continue;
+            }
+            let v = &mut self.vehicles[i];
+            // further away it drives on until it can turn, so that it does
+            // not stand in the middle of a crossing
+            if far < NEAR {
                 v.held_up = 0.5;
-                v.turn_round = true;
+            }
+            v.turn_round = true;
+            in_the_way |= v.waiting > 3.0 && far < 350.0;
+            if nearest.is_none_or(|n| far < n.0) {
+                nearest = Some((far, v.position));
             }
         }
+        if in_the_way {
+            self.step_off_the_road(pi);
+        }
+        self.signal(pi, "sendvehicle", nearest.map(|n| n.1));
         true
     }
 
     /// Cars stop for the officer.
     pub(super) fn halt_vehicles(&mut self, pi: usize, radius: f32) -> bool {
         let (officer, me) = (self.persons[pi].id, self.persons[pi].position);
+        let mut nearest: Option<(f32, V2)> = None;
         for i in 0..self.vehicles.len() {
             let v = &self.vehicles[i];
             let near = !v.selectable && v.position.distance(me) < radius + v.half_length();
@@ -488,10 +510,49 @@ impl App {
                 let v = &mut self.vehicles[i];
                 if v.ambient || v.stolen {
                     v.held_up = 0.5;
+                    let far = v.position.distance(me);
+                    if nearest.is_none_or(|n| far < n.0) {
+                        nearest = Some((far, v.position));
+                    }
                 }
             }
         }
+        self.signal(pi, "stopvehicle", nearest.map(|n| n.1));
         true
+    }
+
+    /// The gesture of an officer, towards who it is meant for.
+    fn signal(&mut self, pi: usize, gesture: &'static str, to: Option<V2>) {
+        let p = &mut self.persons[pi];
+        if p.is_moving() {
+            p.busy_anim = None;
+            return;
+        }
+        if let Some(d) = to.map(|to| to - p.position) {
+            p.heading = d.y.atan2(d.x);
+        }
+        p.busy_anim = Some(gesture);
+    }
+
+    /// Somebody who stands where cars have to turn makes room for them.
+    fn step_off_the_road(&mut self, pi: usize) {
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let p = &mut self.persons[pi];
+        if p.is_moving() || !world.nav.is_road(p.position) {
+            return;
+        }
+        let ring = |r: i32| {
+            let r = r as f32 * 50.0;
+            (0..16).map(move |a| V2::from_angle(a as f32 * std::f32::consts::TAU / 16.0) * r)
+        };
+        let from = p.position;
+        let aside = |q: &V2| !world.nav.is_road(*q) && world.nav_person.is_free(*q);
+        let to = (1..=14).flat_map(ring).map(|d| from + d).find(aside);
+        if let Some(to) = to {
+            p.walk_to(&world, to);
+        }
     }
 
     pub(super) fn show_event(&mut self, id: i64, text: String, at: V2) {

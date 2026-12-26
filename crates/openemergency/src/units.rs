@@ -152,6 +152,12 @@ pub struct Vehicle {
     pub shunts: Option<(Vec2, Vec2)>,
     /// Told to turn around.
     pub turn_round: bool,
+    /// Turning around right now.
+    pub u_turn: Option<UTurn>,
+    /// Sent back a moment ago: it is not sent back again for so many seconds.
+    pub sent_back: f32,
+    /// Drives its route from the end to the beginning.
+    pub backwards: bool,
     /// A helicopter.
     pub flies: bool,
     pub altitude: f32,
@@ -363,6 +369,9 @@ impl Vehicle {
             for_crew: 0.0,
             shunts: None,
             turn_round: false,
+            u_turn: None,
+            sent_back: 0.0,
+            backwards: false,
             flies,
             altitude: 0.0,
             below: false,
@@ -629,6 +638,27 @@ impl Vehicle {
         self.shunts.is_none()
     }
 
+    /// One step of turning around, over to the lane on the left.
+    fn swing_round(&mut self, dt: f32) {
+        let Some(turn) = &mut self.u_turn else { return };
+        turn.done = (turn.done + dt / turn.time()).min(1.0);
+        let turn = *turn;
+        let to = turn.at(turn.done);
+        let step = to.distance(self.position);
+        self.position = to;
+        self.heading = turn.looks(turn.done);
+        self.speed = 60.0;
+        let right = turn.aside < 0.0;
+        self.steer = if right { -MAX_STEER } else { MAX_STEER };
+        self.turning = if right { 2 } else { 1 };
+        self.waiting = 0.0;
+        self.wheel_spin = (self.wheel_spin + step / self.wheel_radius) % std::f32::consts::TAU;
+        if turn.done >= 1.0 {
+            self.u_turn = None;
+            self.steer = 0.0;
+        }
+    }
+
     pub fn stop(&mut self) {
         self.shunts = None;
         self.path.clear();
@@ -656,6 +686,12 @@ impl Vehicle {
             return;
         }
         self.held_up = (self.held_up - dt).max(0.0);
+        self.sent_back = (self.sent_back - dt).max(0.0);
+        if self.u_turn.is_some() {
+            self.swing_round(dt);
+            self.update_transform(map);
+            return;
+        }
         let gap = if self.held_up > 0.0 { Some(0.0) } else { gap };
         let mut target_speed = 0.0;
         let mut steer_target = 0.0;
@@ -1007,6 +1043,56 @@ pub fn gaps(vehicles: &[Vehicle]) -> Vec<Option<f32>> {
         .collect()
 }
 
+/// A car that turns around: where it began, which way it looked, how far to
+/// the left it ends (less than nothing: to the right), how far ahead it swings out and how far it backs up
+/// before that.
+#[derive(Debug, Clone, Copy)]
+pub struct UTurn {
+    pub from: Vec2,
+    pub heading: f32,
+    pub aside: f32,
+    pub ahead: f32,
+    pub back: f32,
+    /// From 0 to 1.
+    pub done: f32,
+}
+
+impl UTurn {
+    /// Seconds for turning, and for backing up first.
+    const ROUND: f32 = 3.5;
+
+    fn backing(&self) -> f32 {
+        self.back / 150.0
+    }
+
+    fn time(&self) -> f32 {
+        Self::ROUND + self.backing()
+    }
+
+    /// How much of the backing up and of the turning is done then.
+    fn parts(&self, done: f32) -> (f32, f32) {
+        let t = done * self.time();
+        let backed = (t / self.backing().max(0.01)).min(1.0);
+        (backed, ((t - self.backing()) / Self::ROUND).clamp(0.0, 1.0))
+    }
+
+    /// Which way it looks then.
+    pub fn looks(&self, done: f32) -> f32 {
+        let round = std::f32::consts::PI * self.parts(done).1;
+        wrap_angle(self.heading + if self.aside < 0.0 { -round } else { round })
+    }
+
+    /// Where the middle of the car is then.
+    pub fn at(&self, done: f32) -> Vec2 {
+        let fwd = Vec2::from_angle(self.heading);
+        let (backed, round) = self.parts(done);
+        let (sin, cos) = (std::f32::consts::PI * round).sin_cos();
+        self.from
+            + fwd.perp() * self.aside * (1.0 - cos) * 0.5
+            + fwd * (self.ahead * sin - self.back * backed)
+    }
+}
+
 /// The free distance to whoever is in the way of each, and who that is.
 pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
     let ahead = |a: &Vehicle, b: &Vehicle| -> Option<f32> {
@@ -1327,6 +1413,23 @@ pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_around() {
+        let turn = UTurn {
+            from: Vec2::ZERO,
+            heading: 0.0,
+            aside: -200.0,
+            ahead: 0.0,
+            back: 300.0,
+            done: 0.0,
+        };
+        assert!(turn.at(0.0).length() < 0.1);
+        // straight back first
+        assert!(turn.at(0.3).y.abs() < 0.1 && turn.looks(0.3).abs() < 0.01);
+        assert!(turn.at(1.0).distance(Vec2::new(-300.0, -200.0)) < 0.1);
+        assert!((turn.looks(1.0).abs() - std::f32::consts::PI).abs() < 0.01);
+    }
 
     #[test]
     fn boxes_meet_when_they_overlap() {

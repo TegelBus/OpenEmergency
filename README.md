@@ -119,6 +119,7 @@ command-line tool.
 | Radar | click/drag: look there · right-click: send the selection · camera 1–3: click to go, right-click or Ctrl+click to store · filters for fires, injured, persons, vehicles |
 | Fold a part of the HUD away | the arrow tab at its top |
 | Jump to the last incident | Space |
+| Start a callout of your own choice (free play) | C, or in the menu |
 | Menu / cancel | Esc |
 
 See [docs/formats.md](docs/formats.md) for everything we know about the file formats.

@@ -458,7 +458,10 @@ fn drive_route(v: &mut Vehicle, world: &WorldAsset) {
     let Some(path) = v.route.and_then(|r| world.map.paths.get(r)) else {
         return;
     };
-    let line: Vec<V2> = path.points.iter().map(|p| V2::new(p[0], p[1])).collect();
+    let mut line: Vec<V2> = path.points.iter().map(|p| V2::new(p[0], p[1])).collect();
+    if v.backwards {
+        line.reverse();
+    }
     let (way, round) = rest_of_route(&line, v.position, V2::from_angle(v.heading));
     v.leaving = !round;
     v.path = way;
@@ -2097,33 +2100,148 @@ impl App {
         true
     }
 
-    /// Cars that find the road closed turn around.
+    /// Cars that find the road closed, or are sent back, turn around.
     pub(super) fn turn_at_barriers(&mut self) {
         let Some(world) = self.world.clone() else {
             return;
         };
-        for v in &mut self.vehicles {
+        let mut turning = Vec::new();
+        for (i, v) in self.vehicles.iter_mut().enumerate() {
             let told = std::mem::take(&mut v.turn_round) && v.speed < 40.0;
             let blocked = v.waiting >= 3.0 && barrier_gap(v, &self.dummies).is_some();
-            if !v.is_moving() || !(told || blocked) {
-                continue;
+            if v.is_moving() && v.u_turn.is_none() && (told || blocked) {
+                turning.push(i);
             }
-            v.held_up = 0.0;
-            let mut back: Vec<V2> = v.path[..v.next].iter().rev().copied().collect();
-            if back.is_empty() {
-                v.stop();
-                continue;
-            }
-            back.insert(0, v.position);
-            // the route was on the other lane
-            world.nav.keep_right_on_route(&mut back, units::LANE * 2.0);
-            v.path = back;
-            v.next = 1;
-            v.waiting = 0.0;
-            v.heading += std::f32::consts::PI;
-            v.position += V2::from_angle(v.heading - std::f32::consts::FRAC_PI_2) * units::LANE;
-            v.update_transform(&world.map);
         }
+        if turning.is_empty() {
+            return;
+        }
+        let gaps = units::gaps(&self.vehicles);
+        let people = self.people_on_road();
+        // who waits longest goes first, and one at a time
+        turning.sort_by(|a, b| {
+            let waits = |i: &usize| self.vehicles[*i].waiting;
+            waits(b).total_cmp(&waits(a))
+        });
+        for i in turning {
+            let at = self.vehicles[i].position;
+            let busy = |v: &Vehicle| v.u_turn.is_some() && v.position.distance(at) < 700.0;
+            if self.vehicles.iter().any(busy) {
+                continue;
+            }
+            let Some(turn) = self.room_to_turn(i, gaps[i], &people, &world) else {
+                continue;
+            };
+            let v = &mut self.vehicles[i];
+            v.u_turn = Some(turn);
+            v.sent_back = 30.0;
+            v.held_up = 0.0;
+            v.passing = None;
+            if v.route.is_some() {
+                v.backwards = !v.backwards;
+                let (at, heading) = (v.position, v.heading);
+                (v.position, v.heading) = (turn.at(1.0), heading + std::f32::consts::PI);
+                drive_route(v, &world);
+                (v.position, v.heading) = (at, heading);
+            } else {
+                // all the way back to where it came from
+                v.next = v.path.len() - v.next;
+                v.path.reverse();
+                // the route was on the other lane
+                world
+                    .nav
+                    .keep_right_on_route(&mut v.path, units::LANE * 2.0);
+                // no corner it has already gone past when it is round
+                let (to, ahead) = (turn.at(1.0), -V2::from_angle(v.heading));
+                while v.next + 1 < v.path.len()
+                    && (v.path[v.next] - to).dot(ahead) < 100.0
+                    && v.path[v.next].distance(to) < 400.0
+                {
+                    v.next += 1;
+                }
+            }
+        }
+    }
+
+    /// How car `i` can turn around without touching anything.
+    fn room_to_turn(
+        &self,
+        i: usize,
+        gap: Option<f32>,
+        people: &[V2],
+        world: &WorldAsset,
+    ) -> Option<units::UTurn> {
+        let v = &self.vehicles[i];
+        let half = v.asset.size.truncate() * 0.5;
+        let gap = people_gap(v, people).into_iter().chain(gap);
+        let gap = gap.chain(barrier_gap(v, &self.dummies).map(|g| g + 60.0));
+        let ahead = gap.reduce(f32::min).unwrap_or(200.0) - 40.0;
+        let ahead = ahead.clamp(0.0, units::LANE);
+        let turn = |aside: f32, ahead: f32, back: f32| units::UTurn {
+            from: v.position,
+            heading: v.heading,
+            aside,
+            ahead,
+            back,
+            done: 0.0,
+        };
+        // who is so close that it matters
+        let near = |at: V2| at.distance(v.position) < 900.0;
+        let others = self.vehicles.iter();
+        let others: Vec<&Vehicle> = others
+            .filter(|o| o.id != v.id && !o.hidden && near(o.position))
+            .collect();
+        let clear = |t: &units::UTurn| {
+            let to = t.at(1.0);
+            let coming = |o: &&Vehicle| {
+                let d = to - o.position;
+                let fwd = V2::from_angle(o.heading);
+                let along = d.dot(fwd);
+                o.speed > 20.0
+                    && along > 0.0
+                    && along < 250.0 + o.speed * 2.0
+                    && d.perp_dot(fwd).abs() < half.y * 2.0 + 20.0
+            };
+            if others.iter().any(coming) {
+                return false;
+            }
+            [0.15, 0.3, 0.5, 0.7, 0.85, 1.0].iter().all(|&done| {
+                let (at, angle) = (t.at(done), t.looks(done));
+                [-1.0, 0.0, 1.0].iter().all(|k| {
+                    let p = at + V2::from_angle(angle) * (half.x - half.y) * *k;
+                    world.nav.is_free(at)
+                        && !others.iter().any(|o| o.covers(p, half.y + 5.0))
+                        && !people.iter().any(|q| q.distance(p) < half.y + 25.0)
+                })
+            })
+        };
+        let on_road = |t: &units::UTurn| {
+            let to = t.at(1.0);
+            world.nav.is_road(to) && world.nav.is_free(to)
+        };
+        let lanes = |back: f32| [2.0, 1.6, 1.2].map(|k| turn(units::LANE * k, 0.0, back));
+        let wide = [2.0, 1.6, 1.2].map(|k| turn(units::LANE * k, ahead, 0.0));
+        let found = wide
+            .into_iter()
+            .chain(lanes(0.0))
+            .find(|t| on_road(t) && clear(t));
+        if found.is_some() || v.waiting < 6.0 {
+            return found;
+        }
+        // something stands beside it: it backs up first; on a narrow road it
+        // turns on the spot
+        let backing = [150.0, 300.0, 450.0].into_iter().flat_map(lanes);
+        let free = |t: &units::UTurn| world.nav.is_free(t.at(1.0)) && clear(t);
+        // one that drove on the left turns to the right
+        let right = |back: f32| [-2.0, -1.6, -1.2].map(|k| turn(units::LANE * k, 0.0, back));
+        let right = [0.0, 150.0, 300.0, 450.0].into_iter().flat_map(right);
+        let mut backing = backing.chain(right);
+        let mut tight = [0.5, 0.0]
+            .into_iter()
+            .map(|k| turn(units::LANE * k, 0.0, 0.0));
+        backing
+            .find(|t| on_road(t) && clear(t))
+            .or_else(|| tight.find(free))
     }
 
     /// Vehicles too close to a fire suffer.

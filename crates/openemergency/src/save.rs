@@ -113,6 +113,8 @@ pub(super) struct SavedVehicle {
     ambient: bool,
     #[serde(default)]
     route: Option<usize>,
+    #[serde(default)]
+    backwards: bool,
     wreck: bool,
     #[serde(default)]
     cut: f32,
@@ -366,6 +368,7 @@ impl App {
             transports: v.transports,
             ambient: v.ambient,
             route: v.route,
+            backwards: v.backwards,
             wreck: v.wreck,
             cut: v.doors.cut,
             energy: v.energy,
@@ -685,6 +688,7 @@ impl App {
             v.transports = s.transports;
             v.ambient = s.ambient;
             v.route = s.route;
+            v.backwards = s.backwards;
             v.wreck = s.wreck;
             v.doors.cut = s.cut;
             v.energy = s.energy;
@@ -1255,6 +1259,7 @@ impl App {
             v.transports = s.transports;
             v.ambient = s.ambient;
             v.route = s.route;
+            v.backwards = s.backwards;
             v.wreck = s.wreck;
             v.doors.cut = s.cut;
             v.energy = s.energy;

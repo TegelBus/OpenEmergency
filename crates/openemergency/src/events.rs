@@ -625,6 +625,11 @@ impl Params {
         self.events.iter().find(|e| e.tag.eq_ignore_ascii_case(tag))
     }
 
+    /// Everything that can happen, in the order of the game.
+    pub fn all_events(&self) -> Vec<EventDef> {
+        KNOWN.iter().filter_map(|k| self.any_event(k.0)).collect()
+    }
+
     /// Any event of the game, with the numbers of this mode if it has it.
     pub fn any_event(&self, tag: &str) -> Option<EventDef> {
         let known = KNOWN.iter().find(|k| k.0.eq_ignore_ascii_case(tag))?;
@@ -633,9 +638,30 @@ impl Params {
     }
 }
 
+/// `EFPEventCarAccident`: Car accident.
+pub fn plain_name(tag: &str) -> String {
+    let tag = tag.trim_start_matches("EFP").trim_start_matches("Event");
+    let mut name = String::new();
+    for c in tag.chars() {
+        if c.is_uppercase() && !name.is_empty() {
+            name.push(' ');
+            name.push(c.to_ascii_lowercase());
+        } else {
+            name.push(c);
+        }
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_events() {
+        assert_eq!(plain_name("EFPEventCarAccident"), "Car accident");
+        assert_eq!(plain_name("EFPHostageTaking"), "Hostage taking");
+    }
 
     const GENERAL: &str = r#"<freeplayparameters><StartBudget value="1"/>
         <ScoreStroke value="750"/><ScoreRowdy value="2000"/>

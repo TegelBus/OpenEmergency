@@ -266,6 +266,8 @@ pub struct App {
     target_menu: Option<target_menu::TargetMenu>,
     menu_press: Option<(Pos2, f64)>,
     menu_opened: bool,
+    /// The pause menu shows the callouts one can start.
+    choosing: bool,
     /// Models of equipment, by file name.
     tools: HashMap<String, Option<Arc<oe_assets::ModelAsset>>>,
     map_path: String,
@@ -469,6 +471,7 @@ impl App {
             target_menu: None,
             menu_press: None,
             menu_opened: false,
+            choosing: false,
             tools: HashMap::new(),
             map_path: String::new(),
             map_title: String::new(),
@@ -4534,7 +4537,12 @@ impl App {
                 self.targeting = None;
             } else {
                 self.paused = !self.paused;
+                self.choosing = false;
             }
+        }
+        if ui.input(|i| i.key_pressed(Key::C)) && self.can_choose() {
+            self.choosing = !(self.paused && self.choosing);
+            self.paused = self.choosing;
         }
         let aspect = rect.width() / rect.height().max(1.0);
         self.ctrl = ui.input(|i| i.modifiers.ctrl);
@@ -5655,6 +5663,10 @@ impl App {
                     .corner_radius(8.0)
                     .inner_margin(24.0)
                     .show(ui, |ui| {
+                        if self.choosing && self.can_choose() {
+                            self.callout_list(ui, rect.height());
+                            return;
+                        }
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("Paused").size(28.0).strong());
                             ui.add_space(14.0);
@@ -5666,6 +5678,12 @@ impl App {
                             if Self::big_button(ui, "Save game", can_save).clicked() {
                                 self.save_new();
                                 self.paused = false;
+                            }
+                            if self.can_choose() {
+                                ui.add_space(6.0);
+                                if Self::big_button(ui, "Start a callout", true).clicked() {
+                                    self.choosing = true;
+                                }
                             }
                             ui.add_space(6.0);
                             let full = Self::is_fullscreen(&ctx);
@@ -5688,6 +5706,52 @@ impl App {
                         });
                     });
             });
+    }
+
+    /// Callouts can be started by hand in free play, by whoever runs the game.
+    fn can_choose(&self) -> bool {
+        self.freeplay && !self.is_guest() && !self.in_mission() && self.finish.is_none()
+    }
+
+    /// Everything that can happen: a click lets it happen now.
+    fn callout_list(&mut self, ui: &mut egui::Ui, height: f32) {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Start a callout").size(28.0).strong());
+        });
+        ui.add_space(10.0);
+        let mut chosen = None;
+        egui::ScrollArea::vertical()
+            .max_height((height - 260.0).max(120.0))
+            .show(ui, |ui| {
+                for e in self.street.params.all_events() {
+                    // the mod's own words, and which one of the game it is
+                    let title = self.event_title(&e.title);
+                    let text = format!("{title}\n{}", crate::events::plain_name(e.tag));
+                    let button = egui::Button::new(RichText::new(text).size(15.0))
+                        .wrap()
+                        .min_size(Vec2::new(520.0, 44.0));
+                    if ui.add_sized(Vec2::new(520.0, 44.0), button).clicked() {
+                        chosen = Some(e);
+                    }
+                }
+            });
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| {
+            if Self::big_button(ui, "Back", true).clicked() {
+                self.choosing = false;
+            }
+        });
+        let Some(event) = chosen else { return };
+        self.choosing = false;
+        self.paused = false;
+        // where it happens is left to chance: not every place will do
+        match (0..5).find_map(|_| self.announce(&event)) {
+            Some(at) => {
+                self.camera.target.x = at.x;
+                self.camera.target.y = at.y;
+            }
+            None => self.toast("That cannot happen on this map right now"),
+        }
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
