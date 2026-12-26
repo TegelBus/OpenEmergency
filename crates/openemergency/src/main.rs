@@ -9,6 +9,7 @@ mod daylight;
 mod detect;
 mod events;
 mod fire;
+mod glyphs;
 mod hud;
 mod ladder;
 mod likeness;

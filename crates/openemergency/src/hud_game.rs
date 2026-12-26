@@ -3,7 +3,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use glam::Vec3;
 
-use super::App;
+use super::{hud_modern, App};
+use crate::glyphs;
 use crate::hud::{self, Dialog, Place, State, BASE_HEIGHT};
 use crate::script_host::FLOOR_ID;
 
@@ -46,7 +47,66 @@ pub struct HudState {
     pub money: i64,
     /// Modern look of the same layout (off: the original pictures).
     pub modern: bool,
+    /// What the modern look covers now, on the screen.
+    pub covers: Vec<Rect>,
+    /// Where the order menu is.
+    pub menu_at: Option<Rect>,
+    /// Short names in Dutch.
+    pub dutch: bool,
+    /// The commands as they were last, and of whom: a button keeps its place
+    /// when it changes from on to off.
+    pub last: (Vec<u32>, Vec<(String, String)>),
+    /// (test) Steps that wait for the screen, and how far the first is.
+    pub presses: std::collections::VecDeque<(String, u8)>,
 }
+
+/// A button of the bar: a vehicle to order or a command.
+struct Slot {
+    key: String,
+    picture: Option<egui::TextureHandle>,
+    on: bool,
+    /// Name of the command's picture.
+    icon: String,
+}
+
+/// What the info bar tells about.
+#[derive(Default)]
+struct Chosen {
+    any: bool,
+    name: String,
+    picture: Option<egui::TextureHandle>,
+    life: Option<f32>,
+    patients: usize,
+    seats: Vec<(u32, Option<egui::TextureHandle>)>,
+}
+
+/// Look of the services: button, icon, colour, name in English and Dutch.
+const SERVICES: [(&str, &str, Color32, [&str; 2]); 4] = [
+    (
+        "btnFireDept",
+        "fire",
+        Color32::from_rgb(216, 57, 47),
+        ["Fire", "Brandweer"],
+    ),
+    (
+        "btnPolice",
+        "police",
+        Color32::from_rgb(47, 111, 224),
+        ["Police", "Politie"],
+    ),
+    (
+        "btnAmbulance",
+        "ambulance",
+        Color32::from_rgb(201, 152, 14),
+        ["Medical", "Ambulance"],
+    ),
+    (
+        "btnTHW",
+        "wrench",
+        Color32::from_rgb(224, 122, 31),
+        ["Technical", "Techniek"],
+    ),
+];
 
 const DEPARTMENTS: [(&str, &[&str]); 4] = [
     ("btnFireDept", &["fire", "brandweer", "feuerwehr"]),
@@ -127,13 +187,123 @@ impl App {
                 return false;
             }
         }
+        let slots = self.hud_slots(ui.ctx());
+        let chosen = self.hud_chosen();
         let layouts = self.hud.layouts.take().unwrap();
-        let (nav, info, radar, _) = self.hud_places(rect);
-        self.hud_navigator(ui, &vfs, &layouts.navigator, nav);
-        self.hud_infobar(ui, &vfs, &layouts.infobar, info);
-        self.hud_radar(ui, &vfs, &layouts.radar, radar);
+        self.hud.covers.clear();
+        if self.hud.modern {
+            self.draw_modern_hud(ui, rect, &vfs, &layouts, &slots, &chosen);
+        } else {
+            let (nav, info, radar, _) = self.hud_places(rect);
+            self.hud_navigator(ui, &vfs, &layouts.navigator, nav, &[], &slots);
+            self.hud_infobar(ui, &vfs, &layouts.infobar, info, &[], &chosen);
+            self.hud_radar(ui, &vfs, &layouts.radar, radar, &[]);
+        }
         self.hud.layouts = Some(layouts);
         true
+    }
+
+    fn draw_modern_hud(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        vfs: &oe_vfs::Vfs,
+        layouts: &Layouts,
+        slots: &[Slot],
+        chosen: &Chosen,
+    ) {
+        let place = Place {
+            origin: rect.min,
+            scale: hud_modern::scale(rect.size()),
+        };
+        let pages = slots.len().div_ceil(20).max(1);
+        self.hud.page = self.hud.page.min(pages - 1);
+        let shown = hud_modern::Shown {
+            menu: self.hud.menu.is_some(),
+            // the last page as large as the others, or the buttons jump
+            slots: if pages > 1 { 20 } else { slots.len() },
+            pages: pages > 1,
+            selected: chosen.any,
+            seats: chosen.seats.len(),
+            life: chosen.life.unwrap_or(1.0),
+            nav_closed: self.hud.nav_closed,
+            info_closed: self.hud.info_closed,
+            radar_closed: self.hud.radar_closed,
+        };
+        let a = hud_modern::arrange(layouts, rect.size() / place.scale, shown);
+        let all = [&a.nav_panels, &a.info_panels, &a.radar_panels];
+        let all = all.into_iter().flatten();
+        self.hud.covers = all.map(|r| place.rect(*r)).collect();
+        self.hud.menu_at = a.title.and(a.nav_panels.last()).map(|r| place.rect(*r));
+        // the info bar first: its panel is also behind the commands
+        self.hud_infobar(ui, vfs, &a.infobar, place, &a.info_panels, chosen);
+        self.hud_navigator(ui, vfs, &a.navigator, place, &a.nav_panels, slots);
+        self.hud_radar(ui, vfs, &a.radar, place, &a.radar_panels);
+        let font = |px: f32| egui::FontId::proportional((px * place.scale).max(9.0));
+        if let Some(t) = a.title.map(|t| place.rect(t)) {
+            let of = SERVICES
+                .iter()
+                .find(|d| self.hud.menu.as_deref() == Some(d.0));
+            if let Some(d) = of {
+                let mark = Rect::from_min_size(t.min, Vec2::splat(t.height()));
+                glyphs::draw(ui.painter(), mark, d.1, d.2);
+                ui.painter().text(
+                    mark.right_center() + Vec2::new(8.0 * place.scale, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    d.3[self.hud.dutch as usize],
+                    font(15.0),
+                    hud::theme::TEXT,
+                );
+            }
+        }
+        if let Some(r) = a.next.map(|r| place.rect(r)) {
+            let hit = ui.interact(r, ui.scope_id().with("next_page"), egui::Sense::click());
+            let fill = match hit.hovered() {
+                true => hud::theme::TILE_HOVER,
+                false => hud::theme::TILE,
+            };
+            ui.painter().rect_filled(r, 6.0 * place.scale, fill);
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{} / {pages}  >", self.hud.page + 1),
+                font(11.0),
+                hud::theme::TEXT,
+            );
+            if hit.clicked() {
+                self.hud.page = (self.hud.page + 1) % pages;
+            }
+        }
+    }
+
+    /// What the bar at the top of the modern look takes: 0 without it.
+    pub(super) fn hud_top(&self, rect: Rect) -> f32 {
+        let shown = self.hud.modern && self.hud.layouts.is_some() && !self.state.lesson.no_hud;
+        match shown {
+            true => hud_modern::BELOW_BAR * hud_modern::scale(rect.size()) - 14.0,
+            false => 0.0,
+        }
+    }
+
+    /// Where the crew of a vehicle to order is chosen: a corner of the
+    /// screen and how far from it.
+    pub(super) fn beside_the_menu(&self, rect: Rect) -> (egui::Align2, Vec2) {
+        if !self.hud.modern || self.hud.layouts.is_none() {
+            let up = Vec2::new(12.0, -self.hud_height(rect) - 12.0);
+            return (egui::Align2::LEFT_BOTTOM, up);
+        }
+        let s = hud_modern::scale(rect.size());
+        let map = hud_modern::map_size(self.hud.radar_closed) * s;
+        let edge = hud_modern::EDGE * s;
+        let menu = self.hud.menu_at.map_or(0.0, |m| m.right() - rect.left());
+        // between the menu and the map, or else above the map
+        if menu > 0.0 && menu + 324.0 + 24.0 < rect.width() - map.x - edge {
+            return (egui::Align2::LEFT_BOTTOM, Vec2::new(menu + 12.0, -edge));
+        }
+        (
+            egui::Align2::RIGHT_BOTTOM,
+            Vec2::new(-edge, -edge - map.y - 12.0),
+        )
     }
 
     /// How much of the bottom of the screen the HUD takes.
@@ -149,6 +319,9 @@ impl App {
         if self.hud.layouts.is_none() {
             return false;
         }
+        if self.hud.modern {
+            return self.hud.covers.iter().any(|r| r.contains(p));
+        }
         let (nav, _, radar, s) = self.hud_places(rect);
         let nav_h = if self.hud.nav_closed && self.hud.info_closed {
             14.0
@@ -163,42 +336,102 @@ impl App {
         navr.contains(p) || rr.contains(p)
     }
 
+    fn hud_slots(&mut self, ctx: &egui::Context) -> Vec<Slot> {
+        // what the 20 buttons show: vehicles of a department, or commands
+        let mut slots: Vec<Slot> = Vec::new();
+        let menu = self.hud.menu.clone();
+        if let Some(dep) = &menu {
+            // those the player has come first: mods give several units the same
+            // picture
+            let mut units: Vec<_> = self.catalog.iter().enumerate().collect();
+            if self.has_base() {
+                units.sort_by_key(|(_, u)| self.owned(u) == 0);
+            }
+            for (i, u) in units.into_iter().filter(|u| !u.1.hidden) {
+                if dept_button(&u.department) != dep.as_str() {
+                    continue;
+                }
+                let key = format!("{}/{}", u.department, u.key);
+                slots.push(Slot {
+                    key: format!("unit:{i}"),
+                    picture: self.unit_icons.get(&key).cloned(),
+                    on: self.placing == Some(i),
+                    icon: String::new(),
+                });
+            }
+        } else {
+            // what can be taken from a vehicle is behind a button of its own
+            let (gear, all): (Vec<_>, Vec<_>) = self
+                .available_commands()
+                .into_iter()
+                .partition(|(name, _)| self.takes_gear(name));
+            self.hud.equipment &= !gear.is_empty();
+            if !gear.is_empty() {
+                slots.push(Slot {
+                    key: "cmd:GetEquipment".into(),
+                    picture: self.command_icon(ctx, "get"),
+                    on: self.hud.equipment,
+                    icon: "get".into(),
+                });
+            }
+            let open = self.hud.equipment;
+            for (name, icon) in if open { gear } else { all } {
+                slots.push(Slot {
+                    picture: self.command_icon(ctx, &icon),
+                    on: self.targeting.as_deref() == Some(name.as_str()),
+                    key: format!("cmd:{name}"),
+                    icon,
+                });
+            }
+            if self.hud.modern {
+                self.keep_in_place(&mut slots);
+            }
+        }
+        slots
+    }
+
+    /// Buttons stay where they were, also when "on" becomes "off".
+    fn keep_in_place(&mut self, slots: &mut [Slot]) {
+        let ids = self.selected_ids();
+        let look = |s: &Slot| {
+            glyphs::command(&s.icon, false)
+                .map_or("", |l| l.2)
+                .to_string()
+        };
+        if self.hud.last.0 == ids {
+            let old = &self.hud.last.1;
+            let gone = |k: &String| slots.iter().all(|s| s.key != *k);
+            let ranks: Vec<(String, usize)> = slots
+                .iter()
+                .map(|s| {
+                    let same = old.iter().position(|o| o.0 == s.key);
+                    let mine = look(s);
+                    let instead = || {
+                        old.iter()
+                            .position(|o| !mine.is_empty() && o.1 == mine && gone(&o.0))
+                    };
+                    (s.key.clone(), same.or_else(instead).unwrap_or(usize::MAX))
+                })
+                .collect();
+            slots.sort_by_key(|s| ranks.iter().find(|r| r.0 == s.key).map_or(0, |r| r.1));
+        }
+        self.hud.last = (
+            ids,
+            slots.iter().map(|s| (s.key.clone(), look(s))).collect(),
+        );
+    }
+
     fn hud_navigator(
         &mut self,
         ui: &mut egui::Ui,
         vfs: &oe_vfs::Vfs,
         d: &Dialog,
         mut place: Place,
+        panels: &[Rect],
+        slots: &[Slot],
     ) {
         let modern = self.hud.modern;
-        let panels: Vec<Rect> = [
-            hud::union(
-                d,
-                &["btnFireDept", "btnPolice", "btnAmbulance", "btnTHW"],
-                8.0,
-            ),
-            hud::union(
-                d,
-                &[
-                    "btnGroup",
-                    "btnGroup1",
-                    "btnGroup3",
-                    "btnGroup6",
-                    "btnSpeed0",
-                    "btnSpeed3",
-                    "budget",
-                    "timeofday",
-                    "survivors",
-                    "countdown",
-                ],
-                8.0,
-            ),
-            d.get("boxCommands").map(|e| e.rect.expand(6.0)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if self.hud.nav_closed {
+        if self.hud.nav_closed && !modern {
             // only the open button shows, at the bottom edge
             place.origin.y = ui.max_rect().bottom() - 13.0 * place.scale;
             let clicks = hud::draw_any(
@@ -220,46 +453,7 @@ impl App {
             }
             return;
         }
-        let ctx = ui.ctx().clone();
-        // what the 20 buttons show: vehicles of a department, or commands
-        let mut slots: Vec<(String, Option<egui::TextureHandle>, bool)> = Vec::new();
         let menu = self.hud.menu.clone();
-        if let Some(dep) = &menu {
-            // those the player has come first: mods give several units the same
-            // picture
-            let mut units: Vec<_> = self.catalog.iter().enumerate().collect();
-            if self.has_base() {
-                units.sort_by_key(|(_, u)| self.owned(u) == 0);
-            }
-            for (i, u) in units.into_iter().filter(|u| !u.1.hidden) {
-                if dept_button(&u.department) != dep.as_str() {
-                    continue;
-                }
-                let key = format!("{}/{}", u.department, u.key);
-                slots.push((
-                    format!("unit:{i}"),
-                    self.unit_icons.get(&key).cloned(),
-                    self.placing == Some(i),
-                ));
-            }
-        } else {
-            // what can be taken from a vehicle is behind a button of its own
-            let (gear, all): (Vec<_>, Vec<_>) = self
-                .available_commands()
-                .into_iter()
-                .partition(|(name, _)| self.takes_gear(name));
-            self.hud.equipment &= !gear.is_empty();
-            if !gear.is_empty() {
-                let tex = self.command_icon(&ctx, "get");
-                slots.push(("cmd:GetEquipment".into(), tex, self.hud.equipment));
-            }
-            let open = self.hud.equipment;
-            for (name, icon) in if open { gear } else { all } {
-                let tex = self.command_icon(&ctx, &icon);
-                let on = self.targeting.as_deref() == Some(name.as_str());
-                slots.push((format!("cmd:{name}"), tex, on));
-            }
-        }
         let pages = slots.len().div_ceil(20).max(1);
         self.hud.page = self.hud.page.min(pages - 1);
         let page = self.hud.page;
@@ -287,6 +481,30 @@ impl App {
         });
         let icon_content = &self.icon_content;
         let closed = &self.state.lesson.closed;
+        let dutch = self.hud.dutch;
+        // short names, unless two commands would get the same one
+        let looks: Vec<_> = slots
+            .iter()
+            .map(|s| glyphs::command(&s.icon, dutch))
+            .collect();
+        let long = |name: &str| self.texts.get(name).cloned();
+        let nav_closed = self.hud.nav_closed;
+        // what is on now
+        let car = self
+            .selected
+            .and_then(|id| self.vehicles.iter().find(|v| v.id == id));
+        let is_on = |icon: &str| {
+            let icon = icon.to_lowercase();
+            let Some(v) = car else { return false };
+            match glyphs::command(&icon, false).map(|l| l.0) {
+                Some("light") => v.blue_lights,
+                Some("lamp") => v.light_on,
+                Some("warn") => v.blinker == 3,
+                Some("siren") if icon.starts_with("auto") => icon.ends_with("off"),
+                Some("siren") => v.siren,
+                _ => false,
+            }
+        };
         let clicks = hud::draw_any(
             modern,
             ui,
@@ -295,7 +513,7 @@ impl App {
             d,
             place,
             "nav",
-            &panels,
+            panels,
             |e| {
                 let id = e.id.as_str();
                 let mut st = State::default();
@@ -304,8 +522,9 @@ impl App {
                     .and_then(|n| n.parse::<usize>().ok())
                 {
                     match slots.get(page * 20 + n) {
-                        Some((key, tex, on)) => {
-                            st.on = *on;
+                        Some(slot) => {
+                            let (key, tex) = (&slot.key, &slot.picture);
+                            st.on = slot.on;
                             st.picture = tex.clone();
                             st.picture_content = tex
                                 .as_ref()
@@ -317,6 +536,24 @@ impl App {
                                 st.text = Some(short.chars().take(7).collect());
                             }
                             st.tooltip = Some(slot_label(key, &catalog_names));
+                            let unit_slot = key.starts_with("unit:");
+                            if modern {
+                                st.text = None;
+                                st.on |= is_on(&slot.icon);
+                                let name = slot_label(key, &catalog_names);
+                                let full = long(&name).unwrap_or_else(|| match unit_slot {
+                                    true => name.clone(),
+                                    false => spaced(&name),
+                                });
+                                let look = looks[page * 20 + n];
+                                st.glyph = look.map(|l| (l.0, l.1.color()));
+                                let once = |l: &str| {
+                                    looks.iter().flatten().filter(|x| x.2 == l).count() == 1
+                                };
+                                let short = look.map(|l| l.2).filter(|l| once(l));
+                                st.label = Some(short.map_or(full.clone(), String::from));
+                                st.tooltip = Some(full);
+                            }
                             let unit = key.strip_prefix("unit:").and_then(|n| n.parse().ok());
                             let left = stock.as_ref().zip(unit);
                             if let Some((here, all)) =
@@ -335,7 +572,7 @@ impl App {
                     }
                     return st;
                 }
-                if id.starts_with("buttonEqu") || id == "btnOpen" {
+                if id.starts_with("buttonEqu") || id == "btnOpen" && !(modern && nav_closed) {
                     st.hidden = true;
                     return st;
                 }
@@ -349,8 +586,22 @@ impl App {
                             _ => "tec",
                         };
                         st.disabled = !has_dept.contains(&id) || closed.contains(name);
+                        if let Some(d) = SERVICES.iter().find(|d| modern && d.0 == id) {
+                            st.glyph = Some((d.1, Color32::WHITE));
+                            st.fill = Some(d.2);
+                            st.label = Some(d.3[dutch as usize].to_string());
+                        }
                     }
-                    "btnGroup" => st.on = self.hud.group_store,
+                    "btnGroup" => {
+                        st.on = self.hud.group_store;
+                        if modern {
+                            st.text = Some(["Save", "Opslaan"][dutch as usize].into());
+                            st.tooltip = Some(
+                                "Click here, then a number: that group is what is selected now"
+                                    .into(),
+                            );
+                        }
+                    }
                     "btnSpeed0" => st.on = speed == 0,
                     "btnSpeed1" => st.on = speed == 1,
                     "btnSpeed2" => st.on = speed == 2,
@@ -364,11 +615,11 @@ impl App {
                     }
                     "timeofday" => {
                         st.text = Some(clock.clone());
-                        st.caption = Some("Time");
+                        st.caption = Some(["Time", "Tijd"][dutch as usize]);
                     }
                     "survivors" => {
                         st.text = Some(injured.to_string());
-                        st.caption = Some("Injured");
+                        st.caption = Some(["Injured", "Gewond"][dutch as usize]);
                     }
                     "countdown" => {
                         st.text = Some(self.street.score.to_string());
@@ -398,7 +649,7 @@ impl App {
             .iter()
             .skip(page * 20)
             .take(20)
-            .map(|s| s.0.clone())
+            .map(|s| s.key.clone())
             .collect();
         self.attention_in_bar(ui, d, place, &shown);
         // mouse wheel over the buttons: next / previous page
@@ -416,8 +667,8 @@ impl App {
                 .strip_prefix("button")
                 .and_then(|n| n.parse::<usize>().ok())
             {
-                if let Some((key, _, _)) = slots.get(page * 20 + n) {
-                    self.slot_clicked(key);
+                if let Some(slot) = slots.get(page * 20 + n) {
+                    self.slot_clicked(&slot.key);
                 }
                 continue;
             }
@@ -437,6 +688,7 @@ impl App {
                     self.game_speed = id[8..].parse().unwrap_or(1);
                 }
                 "btnClose" => self.hud.nav_closed = true,
+                "btnOpen" => self.hud.nav_closed = false,
                 _ => {
                     if let Some(g) = id
                         .strip_prefix("btnGroup")
@@ -508,32 +760,7 @@ impl App {
         }
     }
 
-    fn hud_infobar(&mut self, ui: &mut egui::Ui, vfs: &oe_vfs::Vfs, d: &Dialog, mut place: Place) {
-        let modern = self.hud.modern;
-        let panels: Vec<Rect> = hud::union(d, &["selection", "passengers", "infotext"], 6.0)
-            .into_iter()
-            .collect();
-        if self.hud.info_closed {
-            place.origin.y = ui.max_rect().bottom() - 13.0 * place.scale;
-            let clicks = hud::draw_any(
-                modern,
-                ui,
-                &mut self.hud.textures,
-                vfs,
-                d,
-                place,
-                "info",
-                &[],
-                |e| State {
-                    hidden: e.id != "btnOpen",
-                    ..State::default()
-                },
-            );
-            if clicks.left.iter().any(|c| c == "btnOpen") {
-                self.hud.info_closed = false;
-            }
-            return;
-        }
+    fn hud_chosen(&mut self) -> Chosen {
         // what is selected: a vehicle (with its crew) or a person
         let vehicle = self
             .selected
@@ -607,16 +834,66 @@ impl App {
                 .filter(|p| p.patient && p.in_vehicle == Some(v.id))
                 .count();
         }
+        if let Some(v) = vehicle.filter(|v| v.energy < crate::units::MAX_ENERGY) {
+            name = format!("{name}: damaged, {:.0}%", v.energy);
+            life = Some(v.energy / crate::units::MAX_ENERGY);
+        }
+        Chosen {
+            any: vehicle.is_some() || person.is_some(),
+            name,
+            picture,
+            life,
+            patients,
+            seats,
+        }
+    }
+
+    fn hud_infobar(
+        &mut self,
+        ui: &mut egui::Ui,
+        vfs: &oe_vfs::Vfs,
+        d: &Dialog,
+        mut place: Place,
+        panels: &[Rect],
+        chosen: &Chosen,
+    ) {
+        let modern = self.hud.modern;
+        if self.hud.info_closed && !modern {
+            place.origin.y = ui.max_rect().bottom() - 13.0 * place.scale;
+            let clicks = hud::draw_any(
+                modern,
+                ui,
+                &mut self.hud.textures,
+                vfs,
+                d,
+                place,
+                "info",
+                &[],
+                |e| State {
+                    hidden: e.id != "btnOpen",
+                    ..State::default()
+                },
+            );
+            if clicks.left.iter().any(|c| c == "btnOpen") {
+                self.hud.info_closed = false;
+            }
+            return;
+        }
         let patient_icon = self
             .hud
             .textures
             .get(ui.ctx(), vfs, "UI/Game/infobar/icon_civil_on.dds")
             .map(|t| t.0);
-        if let Some(v) = vehicle.filter(|v| v.energy < crate::units::MAX_ENERGY) {
-            name = format!("{name}: damaged, {:.0}%", v.energy);
-            life = Some(v.energy / crate::units::MAX_ENERGY);
-        }
-        let has_sel = vehicle.is_some() || person.is_some();
+        let Chosen {
+            any: has_sel,
+            name,
+            picture,
+            life,
+            patients,
+            seats,
+        } = chosen;
+        let (has_sel, patients) = (*has_sel, *patients);
+        let info_closed = self.hud.info_closed;
         let icon_content = self.icon_content.clone();
         let clicks = hud::draw_any(
             modern,
@@ -626,14 +903,14 @@ impl App {
             d,
             place,
             "info",
-            &panels,
+            panels,
             |e| {
                 let id = e.id.as_str();
                 let mut st = State::default();
                 let in_sel = d.in_box("selection", id).is_some_and(|x| x.rect == e.rect);
                 let in_pass = d.in_box("passengers", id).is_some_and(|x| x.rect == e.rect);
                 match id {
-                    "btnOpen" => st.hidden = true,
+                    "btnOpen" => st.hidden = !(modern && info_closed),
                     "selected" if in_sel => {
                         st.hidden = !has_sel;
                         st.picture = picture.clone();
@@ -650,8 +927,14 @@ impl App {
                                 40,
                             )
                         });
+                        if modern && life.is_none() {
+                            st.tint = Some(Color32::from_rgb(90, 200, 120));
+                        }
                     }
-                    "infotext" => st.text = Some(name.clone()),
+                    "infotext" => {
+                        st.text = Some(name.clone());
+                        st.plain = modern;
+                    }
                     _ if id.starts_with("trans") || id == "contam" || id == "repair" => {
                         st.hidden = true
                     }
@@ -690,6 +973,8 @@ impl App {
         for c in clicks.left {
             if c == "btnClose" {
                 self.hud.info_closed = true;
+            } else if c == "btnOpen" {
+                self.hud.info_closed = false;
             } else if let Some(n) = c.strip_prefix("seat").and_then(|r| r.parse::<usize>().ok()) {
                 // a passenger: let that one get out
                 if let Some((pid, _)) = seats.get(n) {
@@ -699,14 +984,19 @@ impl App {
         }
     }
 
-    fn hud_radar(&mut self, ui: &mut egui::Ui, vfs: &oe_vfs::Vfs, d: &Dialog, mut place: Place) {
+    fn hud_radar(
+        &mut self,
+        ui: &mut egui::Ui,
+        vfs: &oe_vfs::Vfs,
+        d: &Dialog,
+        mut place: Place,
+        panels: &[Rect],
+    ) {
         let modern = self.hud.modern;
-        let panels: Vec<Rect> =
-            hud::union(d, &["radar_map", "radar_position1", "radar_vehicles"], 7.0)
-                .into_iter()
-                .collect();
         if self.hud.radar_closed {
-            place.origin.y = ui.max_rect().bottom() - 201.0 * place.scale;
+            if !modern {
+                place.origin.y = ui.max_rect().bottom() - 201.0 * place.scale;
+            }
             let clicks = hud::draw_any(
                 modern,
                 ui,
@@ -736,7 +1026,7 @@ impl App {
             d,
             place,
             "radar",
-            &panels,
+            panels,
             |e| {
                 let mut st = State::default();
                 match e.id.as_str() {
@@ -749,6 +1039,35 @@ impl App {
                     "radar_position2" => st.on = cams[1].is_some(),
                     "radar_position3" => st.on = cams[2].is_some(),
                     _ => {}
+                }
+                if modern {
+                    let of = [
+                        (
+                            "radar_fires",
+                            "fire",
+                            "Fires",
+                            Color32::from_rgb(255, 130, 90),
+                        ),
+                        (
+                            "radar_injuries",
+                            "heal",
+                            "Injured",
+                            Color32::from_rgb(255, 214, 102),
+                        ),
+                        ("radar_men", "person", "People", hud::theme::TEXT),
+                        ("radar_vehicles", "vehicle", "Vehicles", hud::theme::TEXT),
+                    ];
+                    if let Some(k) = of.iter().position(|o| o.0 == e.id) {
+                        st.on = false;
+                        st.faint = hide[k];
+                        st.glyph = Some((of[k].1, of[k].3));
+                        st.tooltip = Some(format!("{} on the map", of[k].2));
+                    } else if let Some(n) = e.id.strip_prefix("radar_position") {
+                        st.text = Some(n.to_string());
+                        st.tooltip = Some(format!(
+                            "Camera {n}: click to store, then to go there; right-click stores again"
+                        ));
+                    }
                 }
                 st
             },
@@ -954,6 +1273,28 @@ fn slot_label(key: &str, names: &[String]) -> String {
     key.strip_prefix("cmd:").unwrap_or(key).to_string()
 }
 
+/// "PCmdChangeToDiver" -> "Change to diver".
+fn spaced(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let cut = ["pcmd", "vcmd"].iter().find(|p| lower.starts_with(*p));
+    let mut out = String::new();
+    let mut before = ' ';
+    for c in name.chars().skip(cut.map_or(0, |p| p.len())) {
+        let new = c.is_uppercase() && before.is_lowercase();
+        if new || c == '_' {
+            out.push(' ');
+        }
+        if c != '_' {
+            match new {
+                true => out.extend(c.to_lowercase()),
+                false => out.push(c),
+            }
+        }
+        before = c;
+    }
+    out
+}
+
 /// 8000000 -> "8.000.000,-" like the original.
 pub fn format_money(m: i64) -> String {
     let s = m.abs().to_string();
@@ -970,6 +1311,12 @@ pub fn format_money(m: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_commands() {
+        assert_eq!(spaced("PCmdChangeToDiver"), "Change to diver");
+        assert_eq!(spaced("ParkAtBase"), "Park at base");
+    }
 
     #[test]
     fn money() {

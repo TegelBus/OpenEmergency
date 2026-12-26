@@ -103,9 +103,9 @@ impl App {
             };
             ui.add_enabled(on, button).on_hover_text(title)
         };
-        let height = self.hud_height(rect);
+        let (side, off) = self.beside_the_menu(rect);
         egui::Area::new(ui.scope_id().with("crew"))
-            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -height - 12.0))
+            .anchor(side, off)
             .show(&ctx, |ui| {
                 egui::Frame::new()
                     .fill(PANEL)

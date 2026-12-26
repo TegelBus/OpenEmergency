@@ -335,6 +335,14 @@ pub struct State {
     pub badge: Option<String>,
     /// A small caption in the modern look (e.g. "Budget").
     pub caption: Option<&'static str>,
+    /// Modern look: a drawn icon in this colour instead of the picture.
+    pub glyph: Option<(&'static str, Color32)>,
+    /// Modern look: the name under the picture.
+    pub label: Option<String>,
+    /// Modern look: colour of the button.
+    pub fill: Option<Color32>,
+    /// Modern look: text without a field behind it, over two lines.
+    pub plain: bool,
 }
 
 #[derive(Default)]
@@ -450,7 +458,18 @@ pub fn draw(
             }
         };
         if let Some(pic) = &st.picture {
-            let screen = fit(pic.resolution_vec2());
+            let size = pic.resolution_vec2();
+            let content = st.picture_content.unwrap_or(size);
+            // mods have pictures much larger than their place
+            let large = content.x > rect.width() * 1.3 || content.y > rect.height() * 1.3;
+            let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let (screen, part) = match large {
+                true => (
+                    fit_aspect(screen, content.x / content.y.max(1.0)),
+                    uv_of(content, size),
+                ),
+                false => (fit(size), whole),
+            };
             let tint = if st.disabled || st.faint {
                 Color32::from_gray(110)
             } else if hovered || st.on {
@@ -458,12 +477,7 @@ pub fn draw(
             } else {
                 Color32::from_gray(225)
             };
-            painter.image(
-                pic.id(),
-                screen,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                tint,
-            );
+            painter.image(pic.id(), screen, part, tint);
             draw_badge(&painter, frame, st.badge.as_deref(), place.scale);
             if st.on {
                 painter.rect_stroke(
@@ -701,14 +715,22 @@ pub fn draw_modern(
                     chevron(&painter, pill, e.id == "btnOpen", theme::TEXT);
                     continue;
                 }
-                let fill = if st.on || down {
+                let fill = if let Some(c) = st.fill {
+                    c.gamma_multiply(match (st.disabled, st.on || hovered) {
+                        (true, _) => 0.25,
+                        (_, true) => 1.0,
+                        _ => 0.82,
+                    })
+                } else if st.on || down {
                     theme::ACCENT_FILL
                 } else if hovered {
                     theme::TILE_HOVER
                 } else {
                     theme::TILE
                 };
-                let edge = if st.on {
+                let edge = if st.on && st.fill.is_some() {
+                    egui::Stroke::new(2.0, Color32::WHITE)
+                } else if st.on {
                     egui::Stroke::new(1.5, theme::ACCENT)
                 } else {
                     egui::Stroke::new(
@@ -723,7 +745,38 @@ pub fn draw_modern(
                 } else {
                     Color32::WHITE
                 };
-                if let Some(sp) =
+                // the name goes below the picture
+                let mut art = tile.shrink(3.0 * s);
+                if let Some(l) = &st.label {
+                    // a second row where one is not enough
+                    let one = shortened(&painter, l, font(10.5), theme::TEXT, art.width(), 1);
+                    let rows = match one.elided && tile.height() > 56.0 * s {
+                        true => 2,
+                        false => 1,
+                    };
+                    let color = if dim == Color32::WHITE {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    };
+                    let g = shortened(&painter, l, font(10.5), color, art.width(), rows);
+                    let line = g.size().y / g.rows.len().max(1) as f32;
+                    let room = line * rows as f32;
+                    let y = art.bottom() - (room + g.size().y) * 0.5;
+                    painter.galley(Pos2::new(art.center().x, y), g, color);
+                    art.max.y -= room + 1.0 * s;
+                }
+                if let Some((icon, c)) = st.glyph {
+                    let c = if st.on { Color32::WHITE } else { c };
+                    let c = match st.disabled || st.faint {
+                        true => c.gamma_multiply(0.35),
+                        false => c,
+                    };
+                    let most = Vec2::splat(30.0 * s).min(art.size());
+                    let r = Rect::from_center_size(art.center(), most);
+                    crate::glyphs::draw(&painter, r, icon, c);
+                    draw_badge(&painter, tile, st.badge.as_deref(), s);
+                } else if let Some(sp) =
                     e.id.strip_prefix("btnSpeed")
                         .and_then(|x| x.parse::<u8>().ok())
                 {
@@ -736,15 +789,14 @@ pub fn draw_modern(
                 } else if let Some(pic) = &st.picture {
                     let size = pic.resolution_vec2();
                     let content = st.picture_content.unwrap_or(size);
-                    let r = fit_aspect(tile.shrink(2.0 * s), content.x / content.y.max(1.0));
+                    let r = fit_aspect(art, content.x / content.y.max(1.0));
                     painter.image(pic.id(), r, uv_of(content, size), dim);
                     draw_badge(&painter, tile, st.badge.as_deref(), s);
                 } else if text.is_none() {
                     if let Some(p) = &e.images.normal {
                         if let Some((tex, size)) = textures.get(&ctx, vfs, p) {
                             let content = textures.content(p).unwrap_or(size);
-                            let r =
-                                fit_aspect(tile.shrink(2.0 * s), content.x / content.y.max(1.0));
+                            let r = fit_aspect(art, content.x / content.y.max(1.0));
                             painter.image(tex.id(), r, uv_of(content, size), dim);
                         }
                     }
@@ -758,6 +810,14 @@ pub fn draw_modern(
                         font(11.0),
                         color,
                     );
+                }
+            }
+            Kind::Text if st.plain => {
+                if let Some(t) = text {
+                    let color = st.text_color.unwrap_or(theme::TEXT);
+                    let g = shortened(&painter, &t, font(12.0), color, screen.width(), 2);
+                    let y = screen.center().y - g.size().y * 0.5;
+                    painter.galley(Pos2::new(screen.center().x, y), g, color);
                 }
             }
             Kind::Text => {
@@ -828,6 +888,22 @@ pub fn draw_modern(
     clicks
 }
 
+/// Text in the middle of `wide`, cut off after so many rows.
+fn shortened(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    wide: f32,
+    rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, wide);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
+}
+
 /// Draw in the chosen look (`modern` or the original).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_any(
@@ -846,15 +922,4 @@ pub fn draw_any(
     } else {
         draw(ui, textures, vfs, dialog, place, key, state)
     }
-}
-
-/// The smallest rectangle around these elements, grown by `pad`.
-pub fn union(dialog: &Dialog, ids: &[&str], pad: f32) -> Option<Rect> {
-    let mut r: Option<Rect> = None;
-    for id in ids {
-        if let Some(e) = dialog.get(id) {
-            r = Some(r.map_or(e.rect, |x| x.union(e.rect)));
-        }
-    }
-    r.map(|r| r.expand(pad))
 }

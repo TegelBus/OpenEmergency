@@ -681,13 +681,21 @@ impl App {
 
     /// The mission's goals, top left.
     pub(super) fn objectives_list(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let shown = self.objectives.iter().filter(|o| !o.0.is_empty()).cloned();
-        let events = self.street.incidents.iter();
-        let events = events.filter_map(|i| self.street.params.any_event(&i.tag));
-        let events: Vec<_> = events
-            .map(|e| (self.event_title(&e.title), false))
-            .collect();
-        let shown: Vec<_> = shown.into_iter().chain(events).collect();
+        // title, whether it is done, and where it is
+        let shown = self.objectives.iter().filter(|o| !o.0.is_empty());
+        let shown = shown.map(|(text, done)| {
+            let told = self.script_events.iter().find(|e| e.text == *text);
+            (text.clone(), *done, told.and_then(|e| e.at))
+        });
+        let events = self.street.incidents.iter().filter_map(|i| {
+            let e = self.street.params.any_event(&i.tag)?;
+            Some((
+                self.event_title(&e.title),
+                false,
+                Some(V2::from_array(i.at)),
+            ))
+        });
+        let shown: Vec<_> = shown.chain(events).collect();
         if shown.is_empty() && !self.state.lesson.on {
             return;
         }
@@ -696,9 +704,13 @@ impl App {
         if self.state.lesson.goals_hidden {
             return;
         }
+        if self.hud_top(rect) > 0.0 {
+            self.goal_cards(ui, rect, &shown);
+            return;
+        }
         let painter = ui.painter();
         let mut y = rect.top() + 56.0;
-        for (text, done) in &shown {
+        for (text, done, _) in &shown {
             let color = if *done {
                 Color32::from_rgb(120, 220, 130)
             } else {
@@ -719,6 +731,56 @@ impl App {
             painter.rect_filled(r, 5.0, PANEL);
             painter.galley(r.min + Vec2::new(8.0, 4.0), galley, color);
             y += r.height() + 4.0;
+        }
+    }
+
+    /// The goals in the modern look; a click looks at the place.
+    fn goal_cards(&mut self, ui: &mut egui::Ui, rect: Rect, shown: &[(String, bool, Option<V2>)]) {
+        use crate::hud::theme;
+        let k = crate::app::hud_modern::scale(rect.size());
+        let mut y = rect.top() + self.hud_top(rect) + 14.0;
+        // the rest does not fit above the buttons
+        let most = rect.bottom() - self.hud_height(rect) * 1.9;
+        for (text, done, at) in shown {
+            let color = if *done { theme::MUTED } else { theme::TEXT };
+            let edge = match done {
+                true => Color32::from_rgb(90, 200, 120),
+                false => Color32::from_rgb(255, 176, 60),
+            };
+            let font = FontId::proportional((13.0 * k).max(11.0));
+            let galley = ui.painter().layout(self.text(text), font, color, 250.0 * k);
+            let size = galley.size() + Vec2::new(50.0, 20.0) * k;
+            let r = Rect::from_min_size(egui::pos2(rect.left() + 14.0 * k, y), size);
+            if r.bottom() > most {
+                break;
+            }
+            let id = ui.scope_id().with(("goal", y as i32));
+            let hit = ui.interact(r, id, egui::Sense::click());
+            let fill = match hit.hovered() && at.is_some() {
+                true => theme::TILE_HOVER,
+                false => theme::PANEL,
+            };
+            let p = ui.painter();
+            p.rect_filled(r, 7.0 * k, fill);
+            let side = Rect::from_min_size(r.min, Vec2::new(4.0 * k, r.height()));
+            p.rect_filled(side.shrink2(Vec2::new(0.0, 6.0 * k)), 2.0, edge);
+            let mark = egui::pos2(r.left() + 22.0 * k, r.center().y);
+            let line = Stroke::new(2.0 * k, edge);
+            if *done {
+                let of = |x: f32, y: f32| mark + Vec2::new(x, y) * k;
+                p.add(egui::Shape::line(
+                    vec![of(-6.0, 0.0), of(-1.5, 5.0), of(6.0, -5.0)],
+                    line,
+                ));
+            } else {
+                p.circle_stroke(mark, 5.5 * k, line);
+            }
+            p.galley(r.min + Vec2::new(38.0, 10.0) * k, galley, color);
+            if let Some(at) = at.filter(|_| hit.on_hover_text("Look there").clicked()) {
+                self.camera.target.x = at.x;
+                self.camera.target.y = at.y;
+            }
+            y += r.height() + 6.0 * k;
         }
     }
 }

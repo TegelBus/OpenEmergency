@@ -15,6 +15,8 @@
 //!   the other, and sends whoever came back to the station;
 //! - `nav <what>` draws where vehicles (`#`: not) and persons (`+`: only
 //!   they) can go there;
+//! - `press <x>,<y>` is a real click on the screen, `rpress` a right one,
+//!   `hover` only points; what comes after waits for it;
 //! - `timer <name>` lets a timer of the mission go off, or lists them
 //! - `event <tag>` lets something happen (free play), `burn <what>` sets
 //!   something on fire, `hurt <what>` injures somebody, `time <hh:mm>`.
@@ -506,6 +508,12 @@ impl App {
         for step in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
             let rest = rest.trim();
+            // from the first click on, steps wait for the screen
+            let mouse = ["press", "rpress", "hover"].contains(&verb);
+            if mouse || !self.hud.presses.is_empty() {
+                self.hud.presses.push_back((step.to_string(), 0));
+                continue;
+            }
             let answer = self.play_one(verb, rest);
             println!(
                 "> {step}{}{answer}",
@@ -518,6 +526,93 @@ impl App {
                 println!("  supervisor: [{t}]");
             }
         }
+    }
+
+    /// Move and click the mouse for `press <x>,<y>`, `rpress` (right) and
+    /// `hover`, one thing per frame like a hand does.
+    pub(super) fn press(&mut self, input: &mut egui::RawInput) {
+        if self.screen != Screen::InGame {
+            return;
+        }
+        let Some((step, stage)) = self.hud.presses.front_mut() else {
+            return;
+        };
+        let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let button = match verb {
+            "press" => Some(egui::PointerButton::Primary),
+            "rpress" => Some(egui::PointerButton::Secondary),
+            "hover" => None,
+            _ => return,
+        };
+        let at = rest.split_once(',').and_then(|(x, y)| {
+            let (x, y) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+            Some(Pos2::new(x, y))
+        });
+        let pos = at.unwrap_or_default();
+        *stage += 1;
+        if *stage == 1 {
+            input.events.push(egui::Event::PointerMoved(pos));
+        }
+        if let Some(button) = button.filter(|_| [3, 5].contains(stage)) {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: *stage == 3,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+
+    /// Are all clicks done? Says what each did, and takes the steps between.
+    pub(super) fn pressed(&mut self) -> bool {
+        let Some((step, stage)) = self.hud.presses.front().cloned() else {
+            return true;
+        };
+        let (verb, rest) = step.split_once(' ').unwrap_or((step.as_str(), ""));
+        let mouse = ["press", "rpress", "hover"].contains(&verb);
+        // a tooltip takes a moment
+        if mouse && stage < if verb == "hover" { 120 } else { 8 } {
+            return false;
+        }
+        // the mouse stays there for the picture
+        if verb == "hover" && self.hud.presses.len() == 1 {
+            return true;
+        }
+        self.hud.presses.pop_front();
+        let answer = match mouse {
+            true => self.hud_so_far(),
+            false => self.play_one(verb, rest),
+        };
+        println!("> {step}: {answer}");
+        if let Some((t, _)) = self.toast.as_ref() {
+            println!("  [{t}]");
+        }
+        false
+    }
+
+    fn hud_so_far(&self) -> String {
+        let h = &self.hud;
+        let cam = self.camera.target;
+        format!(
+            "menu {:?} page {} equipment {} targeting {:?} placing {:?} selected {:?} closed nav {} info {} map {} store {} filters {:?} cams {:?} goals hidden {} speed {} paused {} camera {:.0},{:.0}",
+            h.menu,
+            h.page,
+            h.equipment,
+            self.targeting,
+            self.placing.map(|i| &self.catalog[i].name),
+            self.selected_ids(),
+            h.nav_closed,
+            h.info_closed,
+            h.radar_closed,
+            h.group_store,
+            h.radar_hide,
+            h.cams.map(|c| c.is_some()),
+            self.state.lesson.goals_hidden,
+            self.game_speed,
+            self.paused_by_speed,
+            cam.x,
+            cam.y,
+        )
     }
 
     fn play_one(&mut self, verb: &str, rest: &str) -> String {
@@ -649,6 +744,14 @@ impl App {
             "list" => {
                 let all: Vec<String> = self.available_commands().into_iter().map(|c| c.0).collect();
                 all.join(" ")
+            }
+            // how the orders show: name, picture, text
+            "icons" => {
+                let all = self.available_commands().into_iter().map(|(name, icon)| {
+                    let text = self.texts.get(&name).map_or("", |t| t.as_str());
+                    format!("\n    {name} | {icon} | {text}")
+                });
+                all.collect()
             }
             "nav" => {
                 let (Some((_, at)), Some(w)) = (self.play_find(rest), self.world.clone()) else {
@@ -1230,6 +1333,11 @@ impl App {
                     Some(v) if Some(v.id) == self.selected => self.play_state(v.id as i64),
                     _ => "not sent".into(),
                 }
+            }
+            // `hud off`: a picture of the world alone
+            "hud" => {
+                self.state.lesson.no_hud = rest == "off";
+                String::new()
             }
             // the selected vehicle drops what it does and brakes
             "halt" => {

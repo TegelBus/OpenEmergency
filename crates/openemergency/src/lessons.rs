@@ -68,7 +68,7 @@ impl App {
             let font = FontId::proportional(18.0);
             let galley = painter.layout(text, font, Color32::WHITE, 480.0);
             let size = galley.size() + Vec2::new(28.0, 20.0);
-            let at = rect.center_top() + Vec2::new(-size.x * 0.5, 52.0);
+            let at = rect.center_top() + Vec2::new(-size.x * 0.5, 52.0 + self.hud_top(rect));
             let panel = Rect::from_min_size(at, size);
             painter.rect_filled(panel, 8.0, PANEL);
             let edge = Stroke::new(1.5, Color32::from_rgb(255, 214, 60));
@@ -128,9 +128,11 @@ impl App {
             rect.left_top() + Vec2::new(14.0, 24.0),
             Vec2::new(118.0, 26.0),
         );
+        let modern = self.hud_top(rect) > 0.0;
         let r = ui.interact(at, ui.scope_id().with("goals"), egui::Sense::click());
         let fill = match r.hovered() {
             true => Color32::from_rgb(48, 56, 74),
+            false if modern => crate::hud::theme::PANEL,
             false => PANEL,
         };
         let hidden = self.state.lesson.goals_hidden;
@@ -138,7 +140,7 @@ impl App {
         let title = title.map_or("Goals", |t| t.as_str());
         let text = format!("{} {title} ({open})", if hidden { "+" } else { "–" });
         let p = ui.painter();
-        p.rect_filled(at, 5.0, fill);
+        p.rect_filled(at, if modern { 8.0 } else { 5.0 }, fill);
         p.text(
             at.left_center() + Vec2::new(8.0, 0.0),
             Align2::LEFT_CENTER,

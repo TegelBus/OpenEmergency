@@ -57,6 +57,8 @@ pub mod helpers;
 pub mod houses;
 #[path = "hud_game.rs"]
 mod hud_game;
+#[path = "hud_modern.rs"]
+mod hud_modern;
 #[path = "incidents.rs"]
 mod incidents;
 #[path = "lessons.rs"]
@@ -510,6 +512,7 @@ impl App {
             mission: None,
             hud: hud_game::HudState {
                 modern: !args.classic,
+                dutch: crate::glyphs::dutch(),
                 ..Default::default()
             },
             game_speed: 1,
@@ -548,6 +551,9 @@ impl App {
 
         if let Some(v) = stored("volume").and_then(|v| v.parse::<f32>().ok()) {
             app.audio.volume = v.clamp(0.0, 1.0);
+        }
+        if let Some(d) = stored("dutch_names") {
+            app.hud.dutch = d == "true";
         }
         if !args.classic && stored("modern_hud").as_deref() == Some("false") {
             app.hud.modern = false;
@@ -1252,6 +1258,7 @@ impl App {
                     .show_value(false)
                     .text("Sound"),
             );
+            ui.checkbox(&mut self.hud.dutch, "Dutch names on the buttons");
             ui.checkbox(&mut self.hud.modern, "Modern HUD")
                 .on_hover_text(
                     "The game's HUD layout in a clean modern look. Off = the original look.",
@@ -4767,13 +4774,20 @@ impl App {
             let known = self.run.is_some() || self.round.is_some() || self.played > 180.0;
             let quiet = self.state.lesson.on || known && !busy;
             let hint = if quiet { "" } else { &hint };
-            painter.text(
-                rect.center_top() + Vec2::new(0.0, 18.0),
-                Align2::CENTER_TOP,
-                hint,
-                FontId::proportional(14.0),
-                Color32::from_gray(240),
-            );
+            let color = Color32::from_gray(240);
+            let top = self.hud_top(rect);
+            // on a small screen smaller rather than over the goals
+            let room = rect.width() - if top > 0.0 { 480.0 } else { 0.0 };
+            let of = |px: f32| painter.layout_no_wrap(hint.into(), FontId::proportional(px), color);
+            let wide = of(14.0).size().x;
+            let hint = of((14.0 * room / wide.max(1.0)).clamp(9.0, 14.0));
+            let at = rect.center_top() + Vec2::new(-hint.size().x * 0.5, 18.0 + top);
+            if top > 0.0 && !hint.is_empty() {
+                let back = Rect::from_min_size(at, hint.size());
+                let back = back.expand2(Vec2::new(12.0, 3.0));
+                painter.rect_filled(back, 10.0, crate::hud::theme::PANEL);
+            }
+            painter.galley(at, hint, color);
         }
         self.speech(ui, rect, dt);
         if self.screenshot.is_none() {
@@ -4788,7 +4802,7 @@ impl App {
             let y = if bars {
                 rect.height() * 0.89 - size.y - 16.0
             } else {
-                42.0
+                42.0 + self.hud_top(rect)
             };
             let at = rect.center_top() + Vec2::new(-size.x * 0.5, y);
             if t.len() > 60 {
@@ -4797,18 +4811,20 @@ impl App {
             }
             painter.galley(at, galley, WARN);
         }
-        painter.text(
-            rect.right_top() + Vec2::new(-14.0, 14.0),
-            Align2::RIGHT_TOP,
-            format!(
-                "{} objects · {} drawn · {} units",
-                world.stats.instances,
-                drawn,
-                self.vehicles.len()
-            ),
-            FontId::proportional(12.0),
-            Color32::from_gray(235),
-        );
+        if self.hud_top(rect) == 0.0 {
+            painter.text(
+                rect.right_top() + Vec2::new(-14.0, 14.0),
+                Align2::RIGHT_TOP,
+                format!(
+                    "{} objects · {} drawn · {} units",
+                    world.stats.instances,
+                    drawn,
+                    self.vehicles.len()
+                ),
+                FontId::proportional(12.0),
+                Color32::from_gray(235),
+            );
+        }
 
         if !self.paused {
             self.mission_windows(ui, rect);
@@ -5833,6 +5849,7 @@ impl App {
             Screen::Viewer => false,
             _ => true,
         };
+        let ready = ready && self.pressed();
         let Some(job) = self.screenshot.as_mut() else {
             return;
         };
@@ -5924,6 +5941,10 @@ fn world_title(world: &WorldAsset) -> String {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.press(input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let switch = ctx.input_mut(|i| {
@@ -5973,6 +5994,7 @@ impl eframe::App for App {
         }
         storage.set_string("volume", self.audio.volume.to_string());
         storage.set_string("modern_hud", self.hud.modern.to_string());
+        storage.set_string("dutch_names", self.hud.dutch.to_string());
         storage.set_string("quality", self.quality.to_string());
         storage.set_string("pace", self.pace.to_string());
         storage.set_string("all_events", self.everything.to_string());
