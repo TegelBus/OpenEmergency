@@ -1706,6 +1706,11 @@ impl WorldRenderer {
         gl.depth_mask(true);
     }
 
+    /// Can finer textures be made and shown here?
+    pub fn can_sharpen(&self) -> bool {
+        self.s3tc
+    }
+
     /// (test) How the finer textures are going.
     pub fn finer(&self) -> String {
         let done = self.sharper.as_ref().map(|s| (s.done, s.pixels));

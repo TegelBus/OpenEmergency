@@ -1347,8 +1347,10 @@ impl App {
                     _ => "not sent".into(),
                 }
             }
+            // `pause ask`: with the question of the first time
             "pause" => {
                 self.paused = true;
+                self.sharpen_ask = rest == "ask";
                 String::new()
             }
             // `hud off`: a picture of the world alone

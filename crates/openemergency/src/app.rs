@@ -184,6 +184,10 @@ pub struct App {
     sharper: bool,
     /// Being made for the whole map, from the pause menu.
     sharpen_all: bool,
+    /// The player is asked whether that should be done.
+    sharpen_ask: bool,
+    /// Games, mods and maps that need no asking any more.
+    sharpen_known: Vec<String>,
     /// 0 = as the original, 1 = enhanced, 2 = that with the best shadows
     /// and edges.
     quality: u8,
@@ -419,6 +423,8 @@ impl App {
             shadows: true,
             sharper: true,
             sharpen_all: false,
+            sharpen_ask: false,
+            sharpen_known: Vec::new(),
             quality: match args.classic {
                 true => 0,
                 // most Macs do without a graphics card of their own
@@ -585,6 +591,9 @@ impl App {
             .or_else(|| stored("all_events"));
         app.everything = all.as_deref() == Some("true");
         app.fog = stored("fog").as_deref() != Some("false");
+        if let Some(all) = stored("sharpen_known") {
+            app.sharpen_known = all.lines().map(String::from).collect();
+        }
         app.sharper = stored("sharper").as_deref() != Some("false");
         app.shadows = stored("shadows").as_deref() != Some("false");
 
@@ -845,6 +854,15 @@ impl App {
                     }
                 }
                 self.again = false;
+                self.sharpen_all = false;
+                self.sharpen_ask = self.sharper
+                    && self.freeplay
+                    && (self.screenshot.is_none() || std::env::var("OE_INTRO").is_ok())
+                    && !self.is_guest()
+                    && !self.is_hosting()
+                    && self.can_sharpen()
+                    && !self.sharpen_known.contains(&self.sharpen_key());
+                self.paused |= self.sharpen_ask;
                 self.test_run();
                 if let Some(r) = self.world_renderer.lock().unwrap().as_mut() {
                     if let Some(world) = &self.world {
@@ -4843,10 +4861,12 @@ impl App {
         }
         if self.paused && self.finish.is_none() {
             self.pause_menu(ui, rect);
-            if self.sharpen_all {
+            if self.sharpen_all || self.sharpen_ask {
                 ui.ctx().request_repaint();
             }
         } else {
+            // whoever plays on does not want to be asked now
+            self.sharpen_ask = false;
             ui.ctx().request_repaint();
         }
     }
@@ -5763,6 +5783,10 @@ impl App {
                             self.sharpen_progress(ui);
                             return;
                         }
+                        if self.sharpen_ask {
+                            self.sharpen_question(ui);
+                            return;
+                        }
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("Paused").size(28.0).strong());
                             ui.add_space(14.0);
@@ -5781,7 +5805,7 @@ impl App {
                                     self.choosing = true;
                                 }
                             }
-                            if self.sharper {
+                            if self.sharper && self.can_sharpen() {
                                 ui.add_space(6.0);
                                 let r = Self::big_button(ui, "Sharpen textures", true);
                                 let r = r.on_hover_text(
@@ -5812,6 +5836,54 @@ impl App {
             });
     }
 
+    /// Which textures these are: finer ones are made for each game, mod and
+    /// map apart.
+    fn sharpen_key(&self) -> String {
+        let of = self.active_mod.as_deref().unwrap_or_default();
+        format!("{of}|{}", self.map_path.to_lowercase())
+    }
+
+    /// Can the graphics card do it?
+    fn can_sharpen(&self) -> bool {
+        let r = self.world_renderer.lock().unwrap();
+        r.as_ref().is_some_and(|r| r.can_sharpen())
+    }
+
+    /// Before the first game on a map: make its textures finer?
+    fn sharpen_question(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Sharper textures?").size(28.0).strong());
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(
+                    "Your graphics card can make the textures of this map twice as fine. \
+                     It happens once and takes about 5 to 20 minutes; after that they are kept. \
+                     You can stop at any time.",
+                )
+                .size(16.0),
+            );
+            ui.add_space(14.0);
+            if Self::big_button(ui, "Yes, start", true).clicked() {
+                self.sharpen_ask = false;
+                self.sharpen_all = true;
+            }
+            ui.add_space(6.0);
+            if Self::big_button(ui, "Later", true).clicked() {
+                self.sharpen_ask = false;
+                self.paused = false;
+            }
+            ui.add_space(6.0);
+            if Self::big_button(ui, "Don't ask again", true).clicked() {
+                self.sharpen_ask = false;
+                self.paused = false;
+                self.sharpen_known.push(self.sharpen_key());
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("It is always in the pause menu too (Esc).").small());
+        });
+    }
+
     /// How far the finer textures are.
     fn sharpen_progress(&mut self, ui: &mut egui::Ui) {
         let r = self.world_renderer.lock().unwrap();
@@ -5822,10 +5894,16 @@ impl App {
             ui.label(RichText::new("Sharper textures").size(28.0).strong());
             ui.add_space(14.0);
             let (share, ready) = progress.map_or((0.0, false), |p| (p.share, p.ready));
+            let able = self.can_sharpen();
+            let key = self.sharpen_key();
+            if ready && !self.sharpen_known.contains(&key) {
+                self.sharpen_known.push(key);
+            }
             ui.add(egui::ProgressBar::new(share).show_percentage());
             ui.add_space(6.0);
             let left = progress.and_then(|p| p.left).map(|s| (s / 60.0).ceil());
             let text = match left {
+                _ if !able => "This graphics card cannot do it.".to_string(),
                 _ if ready => "Done. They are kept for the next time.".to_string(),
                 Some(n) if n > 1.0 => format!("About {n:.0} minutes to go"),
                 Some(_) => "Less than a minute to go".to_string(),
@@ -5833,10 +5911,14 @@ impl App {
             };
             ui.label(text);
             ui.add_space(14.0);
-            let name = if ready { "Resume" } else { "Stop for now" };
+            let name = if ready || !able {
+                "Resume"
+            } else {
+                "Stop for now"
+            };
             if Self::big_button(ui, name, true).clicked() {
                 self.sharpen_all = false;
-                self.paused = !ready;
+                self.paused = !ready && able;
             }
         });
     }
@@ -6056,6 +6138,7 @@ impl eframe::App for App {
         storage.set_string("fog", self.fog.to_string());
         storage.set_string("shadows", self.shadows.to_string());
         storage.set_string("sharper", self.sharper.to_string());
+        storage.set_string("sharpen_known", self.sharpen_known.join("\n"));
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();
         let level = Difficulty::ALL.iter().position(|l| l.0 == self.difficulty);
         storage.set_string("difficulty", level.unwrap_or(1).to_string());
