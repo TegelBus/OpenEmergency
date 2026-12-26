@@ -39,6 +39,9 @@ pub struct Incident {
     /// ticks, fireworks.
     #[serde(default)]
     pub going: bool,
+    /// No engineer is to be had: the fire brigade repairs it.
+    #[serde(default)]
+    pub no_engineer: bool,
     /// Somebody died or got away.
     pub lost: bool,
 }
@@ -98,6 +101,7 @@ impl Incident {
             wait: 0.0,
             line: None,
             going: false,
+            no_engineer: false,
             lost: false,
         }
     }
@@ -298,8 +302,32 @@ impl App {
         let mut i = Incident::new(e.tag, V2::ZERO);
         let at = self.begin(e, &mut i)?;
         i.at = at.to_array();
+        i.no_engineer = !i.repairs.is_empty() && !self.has_engineer();
         self.street.incidents.push(i);
         Some(at)
+    }
+
+    /// Is there somebody, on the map or at the base, who repairs things?
+    fn has_engineer(&mut self) -> bool {
+        let able = |all: &[String]| all.iter().any(|c| c == "Use");
+        let own = self.persons.iter().filter(|p| p.role == 2 && !p.is_down());
+        if own.into_iter().any(|p| able(&p.commands)) {
+            return true;
+        }
+        let all = self.has_base();
+        let units = self.catalog.iter().filter(|u| !all || self.at_base(u) > 0);
+        let mut crew: Vec<String> = units
+            .flat_map(|u| u.personnel.iter().map(|p| p.0.to_uppercase()))
+            .collect();
+        crew.sort_unstable();
+        crew.dedup();
+        let known = self.personnel.iter();
+        let known = known.filter(|p| crew.contains(&p.id.to_uppercase()));
+        let files: Vec<String> = known.map(|p| p.prototype.clone()).collect();
+        files.iter().any(|f| {
+            let who = self.person_asset(f);
+            who.is_some_and(|a| able(&a.commands))
+        })
     }
 
     fn begin(&mut self, e: &EventDef, i: &mut Incident) -> Option<V2> {

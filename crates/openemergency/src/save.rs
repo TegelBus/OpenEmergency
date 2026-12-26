@@ -53,6 +53,8 @@ pub struct Save {
     #[serde(default)]
     script_events: Vec<(i64, String)>,
     #[serde(default)]
+    script_places: Vec<(i64, [f32; 2])>,
+    #[serde(default)]
     crews: std::collections::BTreeMap<String, Vec<String>>,
     /// Between two missions of the campaign.
     #[serde(default)]
@@ -536,6 +538,11 @@ impl App {
                 .iter()
                 .map(|e| (e.id, e.text.clone()))
                 .collect(),
+            script_places: self
+                .script_events
+                .iter()
+                .filter_map(|e| Some((e.id, e.at?.to_array())))
+                .collect(),
             crews: self.crews.clone().into_iter().collect(),
             round: self.round.as_ref().map(|r| r.progress.clone()),
             score: self.street.score,
@@ -903,10 +910,19 @@ impl App {
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
         self.sim_time = save.time;
+        let places = save.script_places;
+        let place = |id| {
+            let p = places.iter().find(|p| p.0 == id);
+            p.map(|p| V2::from_array(p.1))
+        };
         self.script_events = save
             .script_events
             .into_iter()
-            .map(|(id, text)| tactics::ScriptEvent { id, text })
+            .map(|(id, text)| tactics::ScriptEvent {
+                id,
+                text,
+                at: place(id),
+            })
             .collect();
         self.crews.extend(save.crews);
         if let Some(kept) = save.kept {

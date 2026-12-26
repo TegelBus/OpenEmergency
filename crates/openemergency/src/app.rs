@@ -2283,7 +2283,19 @@ impl App {
         }
         // whoever lies there does nothing any more
         let p = self.persons.iter().find(|p| p.id == id && !p.is_down());
-        p.map(|p| p.commands.clone()).unwrap_or_default()
+        let Some(p) = p else {
+            return Vec::new();
+        };
+        let mut all = p.commands.clone();
+        let mut open = self.street.incidents.iter();
+        if p.asset.squad_type == 1
+            && p.role == 2
+            && open.any(|i| i.no_engineer && !i.repairs.is_empty())
+            && !all.iter().any(|c| c == "Use")
+        {
+            all.push("Use".into());
+        }
+        all
     }
 
     /// Left-drag: a selection box like in the original. Returns true while
@@ -5625,6 +5637,15 @@ impl App {
                 2.5,
                 Color32::from_rgb(90, 160, 255),
             );
+        }
+        let (wanted, places) = self
+            .street
+            .on_the_map(&self.persons, &self.vehicles, &self.fires);
+        let told = self.script_events.iter().filter_map(|e| e.at);
+        for at in wanted.into_iter().chain(places).chain(told) {
+            let p = to_map(at.x, at.y);
+            painter.circle_filled(p, 4.0, Color32::from_rgb(255, 210, 60));
+            painter.circle_stroke(p, 6.0, Stroke::new(1.0, Color32::BLACK));
         }
         let blink = (self.sim_time * 3.0).sin() > -0.3;
         for o in &self.fires.objects {

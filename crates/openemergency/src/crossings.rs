@@ -169,6 +169,8 @@ pub struct Signals {
     coupled: Vec<Coupled>,
     pub lamps: crate::daylight::Lamps,
     state: Vec<Shown>,
+    /// The boxes that wait for an engineer, and the bell of each.
+    alarms: Vec<(u32, i64)>,
 }
 
 /// The numbers after `kind` in the name of an object or area: 3 and 1 for
@@ -627,6 +629,7 @@ impl App {
         self.train_step(dt, &world);
         self.pull_wagons(&world);
         self.gates_step(dt);
+        self.alarms_ring();
         let mut dark: Vec<u32> = Vec::new();
         for i in &self.street.incidents {
             for r in &i.repairs {
@@ -654,6 +657,30 @@ impl App {
         }
         let gone = self.things.gone().clone();
         self.street.signals.light_up(&world, &gone);
+    }
+
+    /// The box of a crossing out of order rings until it is repaired.
+    fn alarms_ring(&mut self) {
+        let all = self.street.incidents.iter();
+        let all = all.filter(|i| i.tag == "EFPEventRailwayCrossingFailure");
+        let out: Vec<u32> = all.flat_map(|i| i.repairs.clone()).collect();
+        let mut alarms = std::mem::take(&mut self.street.signals.alarms);
+        alarms.retain(|(id, sound)| {
+            let still = out.contains(id);
+            if !still {
+                self.stop_sound(*sound);
+            }
+            still
+        });
+        for id in out {
+            let known = alarms.iter().any(|a| a.0 == id);
+            if let Some(at) = self.place_of(id).filter(|_| !known) {
+                let at = at.w_axis.truncate();
+                let sound = self.keep_sounding("mod:Audio/FX/misc/railcrossing01.wav", at);
+                alarms.push((id, sound));
+            }
+        }
+        self.street.signals.alarms = alarms;
     }
 
     fn gates_step(&mut self, dt: f32) {

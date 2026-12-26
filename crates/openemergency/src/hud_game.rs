@@ -852,14 +852,23 @@ impl App {
                 }
             }
             // whom the police look for, and where else something is going on
-            let (wanted, places) =
+            let (wanted, mut places) =
                 self.street
                     .on_the_map(&self.persons, &self.vehicles, &self.fires);
+            places.extend(self.script_events.iter().filter_map(|e| e.at));
+            let rings = places.clone();
             for (all, icon) in [(wanted, "fleeing"), (places, "point")] {
                 for at in all {
                     let path = format!("UI/Game/radar/e3gui_radar_map_{icon}_nos3tc.tga");
                     dot(&path, to_map(at.x, at.y), 10.0);
                 }
+            }
+            // rings that grow, to find them among all the others
+            let grown = (self.sim_time * 0.8).fract();
+            for at in rings {
+                let color = Color32::from_rgb(255, 210, 60).gamma_multiply(1.0 - grown);
+                let r = (4.0 + 10.0 * grown) * place.scale;
+                painter.circle_stroke(to_map(at.x, at.y), r, Stroke::new(2.0, color));
             }
             // what the camera sees
             let (forward, right) = self.camera.ground_axes();

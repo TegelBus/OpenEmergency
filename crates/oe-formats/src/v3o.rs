@@ -198,6 +198,8 @@ impl Model {
             if line.is_empty() || line.starts_with("//") {
                 continue;
             }
+            // one model has something in front of its first header
+            let line = line.find("[VNUM=").map_or(line, |at| &line[at..]);
             if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 let (k, v) = inner.split_once('=').unwrap_or((inner, ""));
                 if k == "VNUM" {
@@ -226,7 +228,9 @@ impl Model {
                     });
                 }
                 "D" => {
-                    let v = ints(&fields, 12).map_err(err)?;
+                    // some editors leave out the last ones
+                    let mut v = ints(&fields, 8).map_err(err)?;
+                    v.resize(v.len().max(12), 0);
                     m.vertices.push(Vertex {
                         position: [
                             v[0] as f32 / POSITION_SCALE,
@@ -281,7 +285,8 @@ impl Model {
             }
         }
 
-        if !have_version {
+        // some mods leave out the header
+        if !have_version && m.polygons.is_empty() {
             return Err(V3oError::NoVersion);
         }
         m.validate()?;
@@ -403,6 +408,22 @@ BOX, 0, 0, 0, 1, 1, 0\r\n\
 N, 0, 0, 0, 1\r\n\
 CBOX, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0\r\n\
 M, open, 400\r\n";
+
+    #[test]
+    fn takes_what_the_game_takes() {
+        let bare: String = QUAD
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .map(|l| match l.strip_prefix("D") {
+                Some(_) => format!("{}\n", l.strip_suffix(", 0").unwrap()),
+                None => format!("{l}\n"),
+            })
+            .collect();
+        let m = Model::parse_str(&bare).unwrap();
+        assert_eq!((m.vertices.len(), m.polygons.len()), (4, 2));
+        assert!(Model::parse_str(&format!("ben{QUAD}")).is_ok());
+        assert!(Model::parse_str("something else").is_err());
+    }
 
     #[test]
     fn parses_bones() {

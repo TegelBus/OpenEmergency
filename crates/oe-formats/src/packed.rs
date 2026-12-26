@@ -84,11 +84,25 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>, PackedError> {
 
 /// Return the contents of a file, unpacking it first if needed.
 pub fn unpack_if_packed(data: Vec<u8>) -> Result<Vec<u8>, PackedError> {
-    if is_packed(&data) {
-        unpack(&data)
-    } else {
-        Ok(data)
+    if !is_packed(&data) {
+        return Ok(data);
     }
+    unpack(&data).or_else(|e| cut_model(&data).ok_or(e))
+}
+
+/// Some models the game came with are cut off at a multiple of 64 KiB. Only
+/// the end of their animation is gone, so they are used up to there.
+fn cut_model(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let r = ZlibDecoder::new(data.get(HEADER_LEN..)?).read_to_end(&mut out);
+    let cut = r.is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof);
+    if !cut || !out.starts_with(b"[VNUM=") {
+        return None;
+    }
+    // the last line is not whole
+    let end = out.iter().rposition(|b| *b == b'\n')?;
+    out.truncate(end + 1);
+    Some(out)
 }
 
 /// Create a packed file that the original game can read.
@@ -136,6 +150,18 @@ mod tests {
         let text = b"[VNUM=1.43]".to_vec();
         assert!(!is_packed(&text));
         assert_eq!(unpack_if_packed(text.clone()).unwrap(), text);
+    }
+
+    #[test]
+    fn keeps_a_cut_model() {
+        let row = |i: u32| format!("D, {i}, {}\r\n", i.wrapping_mul(2654435761));
+        let text: String = (0..5000).map(row).collect();
+        let whole = pack(format!("[VNUM=1.43]\r\n{text}").as_bytes());
+        let cut = unpack_if_packed(whole[..whole.len() / 2].to_vec()).unwrap();
+        assert!(cut.len() > 1000 && cut.ends_with(b"\n"));
+        // anything else has to be whole
+        let other = pack(text.as_bytes());
+        assert!(unpack_if_packed(other[..other.len() / 2].to_vec()).is_err());
     }
 
     #[test]

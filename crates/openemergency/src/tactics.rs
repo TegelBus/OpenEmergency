@@ -14,6 +14,8 @@ const SHOT_RANGE: f32 = 1600.0;
 pub struct ScriptEvent {
     pub id: i64,
     pub text: String,
+    /// Saves from before this was kept do not know it.
+    pub at: Option<V2>,
 }
 
 /// How far a water cannon reaches people.
@@ -35,6 +37,15 @@ impl App {
                 _ => V2::splat(f32::MAX / 4.0),
             })
             .collect();
+        // who lies there, and what stands there: how much room each needs
+        let mut below: Vec<(V2, f32)> = Vec::new();
+        if self.vehicles.iter().any(|v| v.flight.is_some()) {
+            let lying = self.persons.iter().filter(|p| p.is_down() && p.on_foot());
+            below.extend(lying.map(|p| (p.position, 60.0)));
+            let cars = self.vehicles.iter();
+            let cars = cars.filter(|v| !v.flies && !v.hidden && !v.is_moving());
+            below.extend(cars.map(|v| (v.position, v.half_length())));
+        }
         for i in 0..self.vehicles.len() {
             if !self.vehicles[i].flies || self.vehicles[i].raid.is_some() {
                 continue;
@@ -60,23 +71,45 @@ impl App {
             }
             let v = &mut self.vehicles[i];
             if let Some((to, land)) = v.flight {
-                // not in the water or on a roof
+                // not in the water, on a roof, on somebody or on a car
                 let to = match land && !v.leaving {
                     true => {
                         // and not on top of each other
-                        let clear = |p: V2| taken[..i].iter().all(|o| o.distance(p) > 480.0);
-                        let around = (0..24).map(|k| {
-                            let ring = 540.0 * (1 + k / 8) as f32;
-                            to + V2::from_angle(k as f32 * 0.785) * ring
-                        });
-                        std::iter::once(to)
-                            .chain(around)
-                            .filter_map(|p| world.nav.nearest_free(p))
-                            .find(|p| clear(*p))
-                            .unwrap_or(to)
+                        let half = v.half_length() + 40.0;
+                        let clear = |p: V2| {
+                            taken[..i].iter().all(|o| o.distance(p) > 480.0)
+                                && below.iter().all(|(at, r)| at.distance(p) > half + r)
+                        };
+                        // flat and empty all around, not over a fence
+                        let open = |p: &V2| {
+                            let r = v.half_length() * 0.7;
+                            (0..8).all(|k| {
+                                let q =
+                                    *p + V2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * r;
+                                world.nav_person.is_free(q)
+                                    && world.map.water_at(q.x, q.y).is_none()
+                            })
+                        };
+                        let around = |k: i32| {
+                            let ring = 150.0 * (1 + k / 16) as f32;
+                            to + V2::from_angle(k as f32 * std::f32::consts::FRAC_PI_8) * ring
+                        };
+                        let there = world.nav.nearest_free(to).filter(|p| clear(*p));
+                        let near = || {
+                            let all = (0..192).map(around).filter(|p| world.nav.is_free(*p));
+                            all.filter(|p| clear(*p)).find(open)
+                        };
+                        let any = || {
+                            let all = (0..192).map(around);
+                            let all = all.filter_map(|p| world.nav.nearest_free(p));
+                            all.into_iter().find(|p| clear(*p))
+                        };
+                        there.or_else(near).or_else(any).unwrap_or(to)
                     }
                     false => to,
                 };
+                // it stays with the place it has found
+                v.flight = Some((to, land));
                 let d = to - v.position;
                 let dist = d.length();
                 let high = v.altitude > FLIGHT_HEIGHT * 0.6;
@@ -558,7 +591,11 @@ impl App {
     pub(super) fn show_event(&mut self, id: i64, text: String, at: V2) {
         self.toast(text.clone());
         self.incident_marker = Some((at, self.sim_time));
-        self.script_events.push(ScriptEvent { id, text });
+        self.script_events.push(ScriptEvent {
+            id,
+            text,
+            at: Some(at),
+        });
     }
 
     pub(super) fn finish_event(&mut self, id: i64, good: bool, points: i64) {
