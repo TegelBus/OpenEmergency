@@ -329,6 +329,10 @@ pub struct State {
     pub tint: Option<Color32>,
     /// The used part of `picture` (it may be padded).
     pub picture_content: Option<Vec2>,
+    /// There is none of it now, but it can be clicked.
+    pub faint: bool,
+    /// How many there are, in the corner of the picture.
+    pub badge: Option<String>,
     /// A small caption in the modern look (e.g. "Budget").
     pub caption: Option<&'static str>,
 }
@@ -342,6 +346,17 @@ pub struct Clicks {
 }
 
 const SKIP_DRAW: [&str; 1] = ["."];
+
+/// The number in the corner of a button.
+fn draw_badge(painter: &egui::Painter, tile: Rect, text: Option<&str>, scale: f32) {
+    let Some(text) = text else { return };
+    let font = egui::FontId::proportional((9.0 * scale).max(9.0));
+    let text = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let size = text.size() + Vec2::new(4.0, 0.0);
+    let r = Rect::from_min_size(tile.right_bottom() - size, size);
+    painter.rect_filled(r, 2.0, Color32::from_black_alpha(190));
+    painter.galley(r.min + Vec2::new(2.0, 0.0), text, Color32::WHITE);
+}
 
 /// Draw a dialog and report clicks on its buttons. `state` says per element
 /// id how it should look; ids it marks hidden are neither drawn nor clicked.
@@ -436,7 +451,7 @@ pub fn draw(
         };
         if let Some(pic) = &st.picture {
             let screen = fit(pic.resolution_vec2());
-            let tint = if st.disabled {
+            let tint = if st.disabled || st.faint {
                 Color32::from_gray(110)
             } else if hovered || st.on {
                 Color32::WHITE
@@ -449,6 +464,7 @@ pub fn draw(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 tint,
             );
+            draw_badge(&painter, frame, st.badge.as_deref(), place.scale);
             if st.on {
                 painter.rect_stroke(
                     frame.shrink(0.5),
@@ -702,7 +718,7 @@ pub fn draw_modern(
                 };
                 let tile = screen.shrink(0.5);
                 painter.rect(tile, 4.0 * s, fill, edge, egui::StrokeKind::Inside);
-                let dim = if st.disabled {
+                let dim = if st.disabled || st.faint {
                     Color32::from_gray(90)
                 } else {
                     Color32::WHITE
@@ -722,6 +738,7 @@ pub fn draw_modern(
                     let content = st.picture_content.unwrap_or(size);
                     let r = fit_aspect(tile.shrink(2.0 * s), content.x / content.y.max(1.0));
                     painter.image(pic.id(), r, uv_of(content, size), dim);
+                    draw_badge(&painter, tile, st.badge.as_deref(), s);
                 } else if text.is_none() {
                     if let Some(p) = &e.images.normal {
                         if let Some((tex, size)) = textures.get(&ctx, vfs, p) {

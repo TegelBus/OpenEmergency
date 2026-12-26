@@ -225,7 +225,13 @@ impl App {
         let mut slots: Vec<(String, Option<egui::TextureHandle>, bool)> = Vec::new();
         let menu = self.hud.menu.clone();
         if let Some(dep) = &menu {
-            for (i, u) in self.catalog.iter().enumerate().filter(|u| !u.1.hidden) {
+            // those the player has come first: mods give several units the same
+            // picture
+            let mut units: Vec<_> = self.catalog.iter().enumerate().collect();
+            if self.has_base() {
+                units.sort_by_key(|(_, u)| self.owned(u) == 0);
+            }
+            for (i, u) in units.into_iter().filter(|u| !u.1.hidden) {
                 if dept_button(&u.department) != dep.as_str() {
                     continue;
                 }
@@ -275,6 +281,10 @@ impl App {
         let money = format_money(self.hud.money);
         let groups_filled: Vec<bool> = self.groups.iter().map(|g| !g.is_empty()).collect();
         let catalog_names: Vec<String> = self.catalog.iter().map(|u| u.name.clone()).collect();
+        let stock: Option<Vec<(u32, u32)>> = self.has_base().then(|| {
+            let all = self.catalog.iter();
+            all.map(|u| (self.at_base(u), self.owned(u))).collect()
+        });
         let icon_content = &self.icon_content;
         let closed = &self.state.lesson.closed;
         let clicks = hud::draw_any(
@@ -307,6 +317,19 @@ impl App {
                                 st.text = Some(short.chars().take(7).collect());
                             }
                             st.tooltip = Some(slot_label(key, &catalog_names));
+                            let unit = key.strip_prefix("unit:").and_then(|n| n.parse().ok());
+                            let left = stock.as_ref().zip(unit);
+                            if let Some((here, all)) =
+                                left.and_then(|(s, n): (_, usize)| s.get(n).copied())
+                            {
+                                st.faint = here == 0;
+                                st.badge = Some(here.to_string());
+                                let name = slot_label(key, &catalog_names);
+                                st.tooltip = Some(match all {
+                                    0 => format!("{name}: none, buy one first"),
+                                    _ => format!("{name}: {here} of {all} at the base"),
+                                });
+                            }
                         }
                         None => st.hidden = true,
                     }
