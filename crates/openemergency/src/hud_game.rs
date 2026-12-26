@@ -57,7 +57,7 @@ pub struct HudState {
     /// when it changes from on to off.
     pub last: (Vec<u32>, Vec<(String, String)>),
     /// (test) Steps that wait for the screen, and how far the first is.
-    pub presses: std::collections::VecDeque<(String, u8)>,
+    pub presses: std::collections::VecDeque<(String, u16)>,
 }
 
 /// A button of the bar: a vehicle to order or a command.

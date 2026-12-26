@@ -16,7 +16,7 @@
 //! - `nav <what>` draws where vehicles (`#`: not) and persons (`+`: only
 //!   they) can go there;
 //! - `press <x>,<y>` is a real click on the screen, `rpress` a right one,
-//!   `hover` only points; what comes after waits for it;
+//!   `hover` only points, `rest <n>` lets so many pictures pass; what comes after waits for it;
 //! - `timer <name>` lets a timer of the mission go off, or lists them
 //! - `event <tag>` lets something happen (free play), `burn <what>` sets
 //!   something on fire, `hurt <what>` injures somebody, `time <hh:mm>`.
@@ -509,7 +509,7 @@ impl App {
             let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
             let rest = rest.trim();
             // from the first click on, steps wait for the screen
-            let mouse = ["press", "rpress", "hover"].contains(&verb);
+            let mouse = ["press", "rpress", "hover", "rest"].contains(&verb);
             if mouse || !self.hud.presses.is_empty() {
                 self.hud.presses.push_back((step.to_string(), 0));
                 continue;
@@ -542,6 +542,10 @@ impl App {
             "press" => Some(egui::PointerButton::Primary),
             "rpress" => Some(egui::PointerButton::Secondary),
             "hover" => None,
+            "rest" => {
+                *stage = stage.saturating_add(1);
+                return;
+            }
             _ => return,
         };
         let at = rest.split_once(',').and_then(|(x, y)| {
@@ -569,9 +573,14 @@ impl App {
             return true;
         };
         let (verb, rest) = step.split_once(' ').unwrap_or((step.as_str(), ""));
-        let mouse = ["press", "rpress", "hover"].contains(&verb);
+        let mouse = ["press", "rpress", "hover", "rest"].contains(&verb);
         // a tooltip takes a moment
-        if mouse && stage < if verb == "hover" { 120 } else { 8 } {
+        let frames = match verb {
+            "hover" => 120,
+            "rest" => rest.parse().unwrap_or(60),
+            _ => 8,
+        };
+        if mouse && stage < frames {
             return false;
         }
         // the mouse stays there for the picture
@@ -580,6 +589,10 @@ impl App {
         }
         self.hud.presses.pop_front();
         let answer = match mouse {
+            true if verb == "rest" => {
+                let r = self.world_renderer.lock().unwrap();
+                r.as_ref().map_or(String::new(), |r| r.finer())
+            }
             true => self.hud_so_far(),
             false => self.play_one(verb, rest),
         };
@@ -1333,6 +1346,10 @@ impl App {
                     Some(v) if Some(v.id) == self.selected => self.play_state(v.id as i64),
                     _ => "not sent".into(),
                 }
+            }
+            "pause" => {
+                self.paused = true;
+                String::new()
             }
             // `hud off`: a picture of the world alone
             "hud" => {

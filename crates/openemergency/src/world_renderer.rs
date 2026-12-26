@@ -2,7 +2,9 @@
 //! the player's vehicles, sun shadows, water, selection rings and the
 //! flashing emergency lights.
 
-use std::collections::{hash_map::Entry, HashMap};
+use crate::sharper::{Edge, Sharper};
+use std::cell::RefCell;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::daylight::{falling, Sky};
@@ -201,6 +203,20 @@ pub struct WorldDrawOptions {
     pub enhanced: bool,
     /// On top of that: finer and softer shadows, smooth edges.
     pub high: bool,
+    /// Textures twice as fine.
+    pub sharper: bool,
+    /// Make them for the whole map now, while the game waits.
+    pub sharpen_all: bool,
+}
+
+/// How far finer textures for the whole map are.
+#[derive(Clone, Copy, Debug)]
+pub struct Progress {
+    /// 0 to 1.
+    pub share: f32,
+    /// About so many seconds more.
+    pub left: Option<f32>,
+    pub ready: bool,
 }
 
 struct Mesh {
@@ -229,6 +245,10 @@ enum Pass {
 struct TerrainCell {
     mesh: Mesh,
     texture: Option<glow::Texture>,
+    /// Column and row.
+    at: (usize, usize),
+    /// Is a finer one on its way?
+    asked: bool,
 }
 
 struct LightMap {
@@ -280,6 +300,25 @@ pub struct WorldRenderer {
     post_tried: bool,
     anisotropy: Option<f32>,
     pending: Option<Arc<WorldAsset>>,
+    /// Makes finer textures; none where that cannot be done.
+    sharper: Option<Sharper>,
+    s3tc: bool,
+    /// Textures that are still as they came.
+    plain: HashMap<glow::Texture, (Arc<Texture>, Edge)>,
+    /// What was on the screen the last time.
+    seen: RefCell<HashSet<glow::Texture>>,
+    /// The map, for the ground.
+    world: Option<Arc<WorldAsset>>,
+    /// Ground that was asked for.
+    finer_ground: HashSet<glow::Texture>,
+    /// When the last picture was drawn, about how many seconds from one to the next.
+    /// How far the textures of the whole map are, when that was asked.
+    pub progress: Option<Progress>,
+    speed: f32,
+    painted: Option<std::time::Instant>,
+    pace: f32,
+    /// (test) When everything was fine enough to look at.
+    started: Option<std::time::Instant>,
     pub ready: bool,
     pub drawn_last_frame: usize,
 }
@@ -840,6 +879,43 @@ unsafe fn upload_ground_tile(
     upload_rgba(gl, &decoded, glow::CLAMP_TO_EDGE, anisotropy)
 }
 
+/// The ground of a cell with a bit of the cells around it, so that finer
+/// ones still fit together.
+fn ground_with_edge(world: &WorldAsset, at: (usize, usize)) -> Option<Texture> {
+    let ground = world.ground.as_ref()?;
+    let (size, m) = (TILE_PIXELS as isize, crate::sharper::MARGIN as isize);
+    let mut near: Vec<Option<Texture>> = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let spot = |n: usize, d: isize| n.checked_add_signed(d).filter(|n| *n < GRID);
+            near.push(spot(at.0, dx).zip(spot(at.1, dy)).and_then(|(col, row)| {
+                let tile = ground.tile(ground.tile_at(col, row)?);
+                decode_dxt1(tile, size as u32, size as u32).ok()
+            }));
+        }
+    }
+    let middle = near[4].as_ref()?;
+    let wide = size + 2 * m;
+    let mut rgba = Vec::with_capacity((wide * wide * 4) as usize);
+    for y in -m..size + m {
+        for x in -m..size + m {
+            let (dx, dy) = (x.div_euclid(size), y.div_euclid(size));
+            let (t, x, y) = match &near[((dy + 1) * 3 + dx + 1) as usize] {
+                Some(t) => (t, x.rem_euclid(size), y.rem_euclid(size)),
+                None => (middle, x.clamp(0, size - 1), y.clamp(0, size - 1)),
+            };
+            let i = ((y * size + x) * 4) as usize;
+            rgba.extend_from_slice(&t.rgba[i..i + 4]);
+        }
+    }
+    Some(Texture {
+        width: wide as u32,
+        height: wide as u32,
+        rgba,
+        has_alpha: false,
+    })
+}
+
 /// Terrain mesh for one cell of the 16x16 world grid.
 fn terrain_cell_mesh(world: &WorldAsset, col: usize, row: usize) -> (Vec<[f32; 8]>, Vec<u32>) {
     let map = &world.map;
@@ -1121,6 +1197,20 @@ impl WorldRenderer {
             post_tried: false,
             anisotropy,
             pending: None,
+            sharper: None,
+            s3tc: gl
+                .supported_extensions()
+                .iter()
+                .any(|e| e.contains("texture_compression_s3tc")),
+            plain: HashMap::new(),
+            seen: RefCell::default(),
+            world: None,
+            finer_ground: HashSet::new(),
+            progress: None,
+            speed: 0.0,
+            painted: None,
+            pace: 0.0,
+            started: None,
             ready: false,
             drawn_last_frame: 0,
         })
@@ -1153,6 +1243,12 @@ impl WorldRenderer {
             delete_mesh(gl, &m);
         }
         self.by_name.clear();
+        self.plain.clear();
+        self.finer_ground.clear();
+        self.seen.borrow_mut().clear();
+        if let Some(s) = &mut self.sharper {
+            s.forget();
+        }
         for (_, t) in self.textures.drain() {
             gl.delete_texture(t);
         }
@@ -1164,10 +1260,7 @@ impl WorldRenderer {
 
     unsafe fn upload(&mut self, gl: &glow::Context, world: &WorldAsset) {
         self.clear(gl);
-        let s3tc = gl
-            .supported_extensions()
-            .iter()
-            .any(|e| e.contains("texture_compression_s3tc"));
+        let s3tc = self.s3tc;
 
         // Terrain: every grid cell that overlaps the map border.
         let b = world.map.shown();
@@ -1191,7 +1284,12 @@ impl WorldRenderer {
                     tile_textures.insert(tile, t);
                     Some(t)
                 });
-                self.terrain.push(TerrainCell { mesh, texture });
+                self.terrain.push(TerrainCell {
+                    mesh,
+                    texture,
+                    at: (col, row),
+                    asked: false,
+                });
             }
         }
         self.terrain_textures = tile_textures.into_values().collect();
@@ -1211,7 +1309,9 @@ impl WorldRenderer {
                 None => upload_rgba(gl, &d.texture, glow::CLAMP_TO_EDGE, self.anisotropy),
             };
             if let (Some(t), Some(m)) = (texture, upload_mesh(gl, &d.vertices, &d.indices)) {
-                self.textures.insert(key, t);
+                if self.textures.insert(key, t).is_none() {
+                    self.plain.insert(t, (d.texture.clone(), Edge::Clamp));
+                }
                 self.decals.push((m, t));
             }
         }
@@ -1245,6 +1345,7 @@ impl WorldRenderer {
                 }
                 let gt = upload_rgba(gl, t, glow::REPEAT, self.anisotropy)?;
                 self.textures.insert(key, gt);
+                self.plain.insert(gt, (t.clone(), Edge::Wrap));
                 self.by_name.insert(name, gt);
                 Some(gt)
             });
@@ -1350,6 +1451,9 @@ impl WorldRenderer {
             );
             gl.bind_texture(glow::TEXTURE_2D, s.texture);
             gl.bind_vertex_array(Some(s.mesh.vao));
+            if let Some(t) = s.texture.filter(|_| !shadow_pass) {
+                self.seen.borrow_mut().insert(t);
+            }
         };
         let mut drawn = 0;
         gl.uniform_1_f32(u_spec.as_ref(), 0.0);
@@ -1602,6 +1706,115 @@ impl WorldRenderer {
         gl.depth_mask(true);
     }
 
+    /// (test) How the finer textures are going.
+    pub fn finer(&self) -> String {
+        let done = self.sharper.as_ref().map(|s| (s.done, s.pixels));
+        let pace = self.pace * 1000.0;
+        format!(
+            "{done:?} finer, {pace:.1} ms a picture, {:?}",
+            self.progress
+        )
+    }
+
+    /// Go on with making finer textures of what is on the screen.
+    unsafe fn sharpen(&mut self, gl: &glow::Context, whole_map: bool, view: &[Vec4; 6]) {
+        let now = std::time::Instant::now();
+        let long = now - self.painted.replace(now).unwrap_or(now);
+        self.pace = self.pace * 0.95 + long.as_secs_f32().min(0.2) * 0.05;
+        // (test) all of it before anything is drawn, for so many seconds;
+        // none below 0
+        let at_once = std::env::var("OE_SHARP").ok().and_then(|s| s.parse().ok());
+        if !self.s3tc || at_once.is_some_and(|s: f32| s < 0.0) {
+            return;
+        }
+        let sharper = self.sharper.get_or_insert_with(Sharper::new);
+        let mut seen = std::mem::take(&mut *self.seen.borrow_mut());
+        if whole_map {
+            seen.extend(self.textures.values());
+            // one that did not get here in time
+            seen.extend(self.finer_ground.iter());
+        }
+        for t in &seen {
+            if let Some((picture, edge)) = self.plain.remove(t) {
+                sharper.add(*t, &picture, edge);
+            }
+        }
+        if let Some(world) = &self.world {
+            let mut fresh = 0;
+            for c in &mut self.terrain {
+                let b = GroundTexture::cell_bounds(c.at.0, c.at.1);
+                let (x, y) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+                let r = (b[2] - b[0]).hypot(b[3] - b[1]) * 0.5;
+                let middle = Vec4::new(x, y, world.map.terrain_at(x, y), r);
+                let Some(t) = c
+                    .texture
+                    .filter(|_| whole_map || sphere_visible(view, middle))
+                else {
+                    continue;
+                };
+                seen.insert(t);
+                // one each time: it takes a moment
+                if fresh > 0 && !whole_map {
+                    continue;
+                }
+                if !std::mem::replace(&mut c.asked, true) && self.finer_ground.insert(t) {
+                    fresh += 1;
+                    if let Some(p) = ground_with_edge(world, c.at) {
+                        sharper.add(t, &Arc::new(p), Edge::Around);
+                    }
+                }
+            }
+        }
+        let screen = crate::post::Screen::capture(gl);
+        // making them takes too much of most graphics cards to do it while
+        // playing: then only those that are there already
+        let much = match at_once {
+            Some(_) => 34,
+            None if whole_map => 12,
+            None => 0,
+        };
+        let before = sharper.pixels.0;
+        let start = *self.started.get_or_insert_with(std::time::Instant::now);
+        loop {
+            if let Err(e) = sharper.step(gl, much, &seen) {
+                eprintln!("no finer textures: {e}");
+                self.s3tc = false;
+                break;
+            }
+            let more = at_once.is_some_and(|s| start.elapsed().as_secs_f32() < s);
+            if !more || !sharper.busy(&seen) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.progress = whole_map.then(|| {
+            let (done, all) = sharper.pixels;
+            // pixels a second, once it is clear what is there already
+            if sharper.looked() || self.speed > 0.0 {
+                let now = (done - before) as f32 / long.as_secs_f32().max(0.001);
+                self.speed = match self.speed {
+                    0.0 => 150_000.0,
+                    v => v * 0.99 + now * 0.01,
+                };
+            }
+            let left = (all - done) as f32 / self.speed.max(1000.0);
+            let ready = !sharper.busy(&seen);
+            Progress {
+                share: if ready {
+                    1.0
+                } else {
+                    done as f32 / all.max(1) as f32
+                },
+                left: (self.speed > 0.0).then_some(left),
+                ready,
+            }
+        });
+        if at_once.is_some() {
+            println!("{} finer textures in {:?}", sharper.done, start.elapsed());
+        }
+        screen.restore(gl);
+    }
+
     pub fn paint(
         &mut self,
         gl: &glow::Context,
@@ -1613,10 +1826,18 @@ impl WorldRenderer {
         unsafe {
             if let Some(world) = self.pending.take() {
                 self.upload(gl, &world);
+                self.world = Some(world);
                 self.ready = true;
             }
             self.ensure_dynamic(gl, scene);
             self.show_picture(gl, scene);
+            if opts.sharper {
+                self.sharpen(
+                    gl,
+                    opts.sharpen_all,
+                    &frustum_planes(&camera.view_proj(aspect)),
+                );
+            }
             let soft = opts.enhanced && opts.high;
             let fineness = if soft { 4096 } else { 2048 };
             if opts.shadows && self.shadow_tried != fineness {

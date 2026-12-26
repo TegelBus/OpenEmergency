@@ -31,6 +31,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Strategy camera, minimap | ✅ |
 | Sun shadows, sky, mipmapped ground, flashing blue lights | ✅ |
 | Enhanced graphics (HDR, ambient occlusion, glow, filmic colour, FXAA, glossy paint, moving water, wet streets, light from fires); "Best" adds soft shadows and smooth edges, "Original look" switches it all off | ✅ |
+| Sharper textures: twice as fine, made once by a small neural network on your own graphics card (pause menu → Sharpen textures) and kept for the next time | ✅ |
 | Fullscreen (F11, Alt+Enter, Options or the pause menu) | ✅ |
 | Order units (incl. mod units), select, drive with pathfinding | ✅ |
 | Mods: overlay, `mod:` paths, case-insensitive files | ✅ |
@@ -47,7 +48,7 @@ extinguishers, with the game's own flame and smoke effects.
 | Vehicles and persons placed on the map are real units (stations, dispatch) | ✅ |
 | Unit groups 1–6 | ✅ |
 | The original HUD from the game's own layout files (navigator, info bar, radar) — a mod's changed HUD files are used too | ✅ |
-| Modern look for that same HUD layout (Options → Modern HUD; off = the original pictures) | ✅ |
+| Modern look for that same HUD: drawn icons with names, goals you can click, nothing overlaps (Options → Modern HUD; off = the original pictures) | ✅ |
 | Alarming station units of a mod via groups 1–6 (also when the target click lands on a building) | ✅ |
 | Casualties: doctor treats, stretcher team lifts, ambulance takes them to hospital, through the game's (or mod's) own scripts | ✅ |
 | Freeplay events, start budget, clock and scores from the game's own `Specs/fp_params_endless.xml` | ✅ |
@@ -201,7 +202,9 @@ Sixteen Tons Entertainment or any publisher of Emergency 4. File formats are
 worked out by inspecting game files for interoperability. Do not commit or
 share original game files or assets in this repository.
 
-Licensed under the [GNU GPL v3 or later](LICENSE).
+Licensed under the [GNU GPL v3 or later](LICENSE). The network for sharper
+textures is `realesr-general-x4v3` of [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)
+([BSD 3-Clause](crates/openemergency/model/LICENSE-Real-ESRGAN)).
 
 ## On a Mac
 

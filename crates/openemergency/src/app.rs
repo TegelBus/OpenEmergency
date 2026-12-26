@@ -180,6 +180,10 @@ pub struct App {
     paused: bool,
     fog: bool,
     shadows: bool,
+    /// Finer textures.
+    sharper: bool,
+    /// Being made for the whole map, from the pause menu.
+    sharpen_all: bool,
     /// 0 = as the original, 1 = enhanced, 2 = that with the best shadows
     /// and edges.
     quality: u8,
@@ -413,6 +417,8 @@ impl App {
             paused: false,
             fog: true,
             shadows: true,
+            sharper: true,
+            sharpen_all: false,
             quality: match args.classic {
                 true => 0,
                 // most Macs do without a graphics card of their own
@@ -579,6 +585,7 @@ impl App {
             .or_else(|| stored("all_events"));
         app.everything = all.as_deref() == Some("true");
         app.fog = stored("fog").as_deref() != Some("false");
+        app.sharper = stored("sharper").as_deref() != Some("false");
         app.shadows = stored("shadows").as_deref() != Some("false");
 
         if let Some(n) = stored("difficulty").and_then(|n| n.parse::<usize>().ok()) {
@@ -1253,6 +1260,8 @@ impl App {
             });
             ui.checkbox(&mut fog, "Distance fog");
             ui.checkbox(&mut shadows, "Shadows");
+            ui.checkbox(&mut self.sharper, "Sharper textures")
+                .on_hover_text("Uses finer textures. Make them once with the button in the pause menu; they are kept. Turning this off counts from the next map on.");
             ui.add(
                 egui::Slider::new(&mut self.audio.volume, 0.0..=1.0)
                     .show_value(false)
@@ -4670,6 +4679,8 @@ impl App {
             shadows: self.shadows,
             enhanced: self.quality > 0,
             high: self.quality > 1,
+            sharper: self.sharper,
+            sharpen_all: self.sharpen_all && self.paused,
         };
         let scene = Arc::new(self.frame_scene());
         ui.painter().add(egui::PaintCallback {
@@ -4832,6 +4843,9 @@ impl App {
         }
         if self.paused && self.finish.is_none() {
             self.pause_menu(ui, rect);
+            if self.sharpen_all {
+                ui.ctx().request_repaint();
+            }
         } else {
             ui.ctx().request_repaint();
         }
@@ -5745,6 +5759,10 @@ impl App {
                             self.callout_list(ui, rect.height());
                             return;
                         }
+                        if self.sharpen_all {
+                            self.sharpen_progress(ui);
+                            return;
+                        }
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("Paused").size(28.0).strong());
                             ui.add_space(14.0);
@@ -5762,6 +5780,14 @@ impl App {
                                 if Self::big_button(ui, "Start a callout", true).clicked() {
                                     self.choosing = true;
                                 }
+                            }
+                            if self.sharper {
+                                ui.add_space(6.0);
+                                let r = Self::big_button(ui, "Sharpen textures", true);
+                                let r = r.on_hover_text(
+                                    "Makes the textures of this map finer, all at once. The first time takes a while; they are kept.",
+                                );
+                                self.sharpen_all = r.clicked();
                             }
                             ui.add_space(6.0);
                             let full = Self::is_fullscreen(&ctx);
@@ -5784,6 +5810,35 @@ impl App {
                         });
                     });
             });
+    }
+
+    /// How far the finer textures are.
+    fn sharpen_progress(&mut self, ui: &mut egui::Ui) {
+        let r = self.world_renderer.lock().unwrap();
+        let progress = r.as_ref().and_then(|r| r.progress);
+        drop(r);
+        ui.vertical_centered(|ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Sharper textures").size(28.0).strong());
+            ui.add_space(14.0);
+            let (share, ready) = progress.map_or((0.0, false), |p| (p.share, p.ready));
+            ui.add(egui::ProgressBar::new(share).show_percentage());
+            ui.add_space(6.0);
+            let left = progress.and_then(|p| p.left).map(|s| (s / 60.0).ceil());
+            let text = match left {
+                _ if ready => "Done. They are kept for the next time.".to_string(),
+                Some(n) if n > 1.0 => format!("About {n:.0} minutes to go"),
+                Some(_) => "Less than a minute to go".to_string(),
+                None => "Looking what is there already".to_string(),
+            };
+            ui.label(text);
+            ui.add_space(14.0);
+            let name = if ready { "Resume" } else { "Stop for now" };
+            if Self::big_button(ui, name, true).clicked() {
+                self.sharpen_all = false;
+                self.paused = !ready;
+            }
+        });
     }
 
     /// Callouts can be started by hand in free play, by whoever runs the game.
@@ -6000,6 +6055,7 @@ impl eframe::App for App {
         storage.set_string("all_events", self.everything.to_string());
         storage.set_string("fog", self.fog.to_string());
         storage.set_string("shadows", self.shadows.to_string());
+        storage.set_string("sharper", self.sharper.to_string());
         let done: Vec<&str> = self.missions_done.iter().map(|m| m.as_str()).collect();
         let level = Difficulty::ALL.iter().position(|l| l.0 == self.difficulty);
         storage.set_string("difficulty", level.unwrap_or(1).to_string());

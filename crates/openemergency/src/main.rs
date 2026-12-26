@@ -20,6 +20,7 @@ mod persons;
 mod post;
 mod renderer;
 mod script_host;
+mod sharper;
 mod things;
 mod units;
 mod vdoors;
