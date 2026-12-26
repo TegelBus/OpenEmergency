@@ -3501,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "oe-assets"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "glam",
  "image",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "oe-cli"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "oe-formats"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "oe-script"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3542,7 +3542,7 @@ dependencies = [
 
 [[package]]
 name = "oe-vfs"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "oe-formats",
  "thiserror 2.0.21",
@@ -3563,7 +3563,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openemergency"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "eframe",
  "flate2",
