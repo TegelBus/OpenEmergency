@@ -852,6 +852,16 @@ impl App {
                         }
                     }
                 }
+                let stands = |p: &&Person| p.role == 1 && p.on_foot() && !p.is_down();
+                let stands = self.persons.iter().filter(stands);
+                for p in stands.filter(|p| !p.is_moving() && p.house.is_none()) {
+                    for v in all.iter().filter(|v| v.selectable) {
+                        let deep = over(v, p.position.extend(v.transform.w_axis.z));
+                        if deep > 0.0 {
+                            out.push(format!("{} stands in {} {}", p.id, v.id, v.unit));
+                        }
+                    }
+                }
                 format!("{}\n    {}", out.len(), out.join("\n    "))
             }
             "dismiss" => match me {

@@ -1171,6 +1171,7 @@ impl App {
                 stroll_on(p, &world);
             }
         }
+        self.make_way();
         self.lead_arrested(&world);
         let crews: Vec<V2> = self
             .persons

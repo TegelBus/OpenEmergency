@@ -445,6 +445,42 @@ impl Vehicle {
         self.reaches(at, heading, p, margin)
     }
 
+    /// Is `p` closer than `margin` to it, or to where it drives in a moment?
+    pub fn comes_by(&self, p: Vec2, margin: f32) -> bool {
+        if self.hidden || self.loaded_on.is_some() || self.flies {
+            return false;
+        }
+        let far = self.asset.size.x + margin;
+        let mut ahead = if self.is_moving() {
+            250.0 + self.speed
+        } else {
+            0.0
+        };
+        if self.position.distance(p) > far + ahead {
+            return false;
+        }
+        if self.reaches(self.position, self.heading, p, margin) {
+            return true;
+        }
+        let wide = self.asset.size.y * 0.5 + margin;
+        let mut from = self.position;
+        for &to in &self.path[self.next.min(self.path.len())..] {
+            let d = to - from;
+            let long = d.length();
+            let dir = d.normalize_or_zero();
+            let along = (p - from).dot(dir).clamp(0.0, long.min(ahead));
+            if (from + dir * along).distance(p) < wide {
+                return true;
+            }
+            ahead -= long;
+            if ahead <= 0.0 {
+                return false;
+            }
+            from = to;
+        }
+        self.is_moving() && self.takes_up(p, margin)
+    }
+
     /// Where it stands at the end of its way, and which way it looks then.
     fn will_stand(&self) -> (Vec2, f32) {
         match self.path[self.next.min(self.path.len())..] {
@@ -499,14 +535,18 @@ impl Vehicle {
 
     /// Stop a little earlier when the nose would end in a fence or a wall:
     /// the way is planned for the middle of the vehicle.
-    pub fn stop_short(&self, nav: &NavGrid, others: &[Vehicle]) -> Option<Vec<Vec2>> {
+    pub fn stop_short(&self, nav: &NavGrid, map: &Map, others: &[Vehicle]) -> Option<Vec<Vec2>> {
         const STEP: f32 = 15.0;
         const MOST: f32 = 240.0;
         let size = self.asset.size;
         // the grid keeps half the width clear already
         let ahead = self.asset.center.x + (size.x - size.y) * 0.5;
-        let fits =
-            |p: Vec2, dir: Vec2| (1..=4).all(|k| nav.is_free(p + dir * (ahead * k as f32 / 4.0)));
+        let nose = self.asset.center.x + size.x * 0.5;
+        let fits = |p: Vec2, dir: Vec2| {
+            let front = p + dir * nose;
+            (1..=4).all(|k| nav.is_free(p + dir * (ahead * k as f32 / 4.0)))
+                && map.water_at(front.x, front.y).is_none()
+        };
         let mut gone = 0.0;
         let mut i = self.path.len().saturating_sub(1);
         while i >= self.next.max(1) {

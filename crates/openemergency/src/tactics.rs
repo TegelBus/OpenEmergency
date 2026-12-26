@@ -567,6 +567,61 @@ impl App {
         p.busy_anim = Some(gesture);
     }
 
+    /// Bystanders go out of the way of a vehicle of the player that comes
+    /// their way, or that stands where they are.
+    pub(super) fn make_way(&mut self) {
+        /// How close they let it come, and how far they go at least, cm.
+        const NEAR: f32 = 30.0;
+        const ROOM: f32 = 60.0;
+        let Some(world) = self.world.clone() else {
+            return;
+        };
+        let nav = &world.nav_person;
+        let patients = |id: u32| {
+            let mut all = self.street.incidents.iter();
+            all.any(|i| i.patients.contains(&id))
+        };
+        let mut go = Vec::new();
+        for (pi, p) in self.persons.iter().enumerate() {
+            let stands = p.role == 1
+                && !p.selectable
+                && p.on_foot()
+                && !p.is_moving()
+                && !p.is_down()
+                && !p.victim
+                && !p.flies()
+                && p.house.is_none()
+                && p.trapped_in.is_none()
+                && p.arrested_by.is_none()
+                && p.jump.is_none()
+                && p.busy_anim.is_none()
+                && p.held <= 0.0
+                && p.actions.is_idle();
+            if !stands {
+                continue;
+            }
+            let at = p.position;
+            let ours = || self.vehicles.iter().filter(|v| v.selectable);
+            if !ours().any(|v| v.comes_by(at, NEAR)) || patients(p.id) {
+                continue;
+            }
+            let ring = |r: i32| {
+                let turn = std::f32::consts::TAU / 16.0;
+                (0..16).map(move |a| V2::from_angle(a as f32 * turn) * r as f32 * 40.0)
+            };
+            let good = |q: &V2| nav.is_free(*q) && !ours().any(|v| v.comes_by(*q, ROOM));
+            if let Some(to) = (1..=12).flat_map(ring).map(|d| at + d).find(good) {
+                go.push((pi, to));
+            }
+        }
+        for (pi, to) in go {
+            let p = &mut self.persons[pi];
+            p.path = vec![p.position, to];
+            p.next = 1;
+            p.running = true;
+        }
+    }
+
     /// Somebody who stands where cars have to turn makes room for them.
     fn step_off_the_road(&mut self, pi: usize) {
         let Some(world) = self.world.clone() else {

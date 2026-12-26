@@ -2441,7 +2441,7 @@ impl App {
         }
         // on a call; at home it goes in as far as it has to
         if self.vehicles[vi].blue_lights {
-            if let Some(path) = self.vehicles[vi].stop_short(nav, &self.vehicles) {
+            if let Some(path) = self.vehicles[vi].stop_short(nav, &world.map, &self.vehicles) {
                 self.vehicles[vi].path = path;
             }
         }
