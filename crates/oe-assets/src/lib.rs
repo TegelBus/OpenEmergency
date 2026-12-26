@@ -57,6 +57,16 @@ impl SurfaceMesh {
     pub fn has_holes(&self) -> bool {
         self.see_through && self.texture.as_ref().is_some_and(|t| t.has_alpha)
     }
+
+    /// Nowhere more than half there, like skid marks: cut out, nothing would
+    /// be left of it.
+    pub fn is_thin(&self) -> bool {
+        self.has_holes()
+            && self.texture.as_ref().is_some_and(|t| {
+                let most = t.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).max();
+                most.is_some_and(|a| (16..128).contains(&a))
+            })
+    }
 }
 
 #[derive(Debug, Clone)]

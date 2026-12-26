@@ -214,6 +214,16 @@ struct GpuSurface {
     mesh: Mesh,
     texture: Option<glow::Texture>,
     alpha: bool,
+    /// Blended over what is below it.
+    thin: bool,
+}
+
+/// What of the objects is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Shadow,
+    Solid,
+    Thin,
 }
 
 struct TerrainCell {
@@ -1242,6 +1252,7 @@ impl WorldRenderer {
                 mesh,
                 texture,
                 alpha: s.has_holes(),
+                thin: s.is_thin(),
             });
         }
         out
@@ -1319,8 +1330,10 @@ impl WorldRenderer {
         gl: &glow::Context,
         planes: &[Vec4; 6],
         scene: &FrameScene,
-        shadow_pass: bool,
+        pass: Pass,
     ) -> usize {
+        let shadow_pass = pass == Pass::Shadow;
+        let wanted = |s: &&GpuSurface| s.thin == (pass == Pass::Thin);
         let loc = |name: &str| gl.get_uniform_location(self.program, name);
         let u_even = loc("u_even");
         let (u_model, u_use_tex, u_alpha, u_spec) = (
@@ -1331,13 +1344,19 @@ impl WorldRenderer {
         );
         let bind = |s: &GpuSurface| {
             gl.uniform_1_i32(u_use_tex.as_ref(), s.texture.is_some() as i32);
-            gl.uniform_1_i32(u_alpha.as_ref(), (s.texture.is_some() && s.alpha) as i32);
+            gl.uniform_1_i32(
+                u_alpha.as_ref(),
+                (s.texture.is_some() && s.alpha && !s.thin) as i32,
+            );
             gl.bind_texture(glow::TEXTURE_2D, s.texture);
             gl.bind_vertex_array(Some(s.mesh.vao));
         };
         let mut drawn = 0;
         gl.uniform_1_f32(u_spec.as_ref(), 0.0);
         for (n, (surfaces, instances)) in self.models.iter().zip(&self.instances).enumerate() {
+            if !surfaces.iter().any(|s| wanted(&s)) {
+                continue;
+            }
             let look = self.looks.get(&n).copied().unwrap_or_default();
             if shadow_pass && !look.casts_shadow {
                 continue;
@@ -1364,7 +1383,7 @@ impl WorldRenderer {
                 (true, false) => 2,
             };
             gl.uniform_1_i32(u_even.as_ref(), even);
-            for s in surfaces {
+            for s in surfaces.iter().filter(wanted) {
                 if shadow_pass && s.alpha && s.texture.is_none() {
                     continue;
                 }
@@ -1388,13 +1407,13 @@ impl WorldRenderer {
             };
             drawn += 1;
             gl.uniform_matrix_4_f32_slice(u_model.as_ref(), false, &d.transform.to_cols_array());
-            for s in surfaces {
+            for s in surfaces.iter().filter(wanted) {
                 bind(s);
                 gl.draw_elements(glow::TRIANGLES, s.mesh.count, glow::UNSIGNED_INT, 0);
             }
         }
         gl.uniform_1_f32(u_spec.as_ref(), 0.0);
-        for d in &scene.skinned {
+        for d in scene.skinned.iter().filter(|_| pass != Pass::Thin) {
             let c = d.transform.transform_point3(Vec3::from(d.model.center()));
             if !sphere_visible(planes, c.extend(d.model.radius())) {
                 continue;
@@ -1654,7 +1673,7 @@ impl WorldRenderer {
                 gl.uniform_matrix_4_f32_slice(u_vp.as_ref(), false, &light_vp.to_cols_array());
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(1.5, 2.0);
-                self.draw_objects(gl, &frustum_planes(&light_vp), scene, true);
+                self.draw_objects(gl, &frustum_planes(&light_vp), scene, Pass::Shadow);
                 gl.disable(glow::POLYGON_OFFSET_FILL);
                 gl.color_mask(true, true, true, true);
                 gl.uniform_1_i32(u_pass.as_ref(), 0);
@@ -1855,12 +1874,24 @@ impl WorldRenderer {
                 gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE);
                 gl.uniform_1_i32(loc("u_coverage").as_ref(), 1);
             }
-            self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, false);
+            self.drawn_last_frame = self.draw_objects(gl, &frustum_planes(&vp), scene, Pass::Solid);
             if smooth {
                 gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
                 gl.uniform_1_i32(loc("u_coverage").as_ref(), 0);
             }
             gl.disable(glow::CULL_FACE);
+            // skid marks and the like, over what is there
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.enable(glow::POLYGON_OFFSET_FILL);
+            gl.polygon_offset(-2.0, -4.0);
+            gl.uniform_1_i32(loc("u_blend").as_ref(), 1);
+            self.draw_objects(gl, &frustum_planes(&vp), scene, Pass::Thin);
+            gl.uniform_1_i32(loc("u_blend").as_ref(), 0);
+            gl.disable(glow::POLYGON_OFFSET_FILL);
+            gl.depth_mask(true);
+            gl.disable(glow::BLEND);
 
             let glow = if enhanced { 1.3 } else { 1.0 };
             self.draw_panes(gl, 0, &scene.panes, glow);

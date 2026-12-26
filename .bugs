@@ -17,7 +17,6 @@
 - [ ] Nog niet getest tussen twee huizen.
 - [ ] Het versturen kost de host ongeveer 12 ms per keer (5x per seconde).
 - [ ] Stap 4: lobby, chat en eenheden overdragen.
-- [ ] Remsporen (`skidmarks03`) zijn onzichtbaar: hun doorzichtigheid blijft onder de grens waar wij punten weglaten; dunne plaatjes moeten gemengd worden getekend.
 
 ## Wacht op Jesse
 - [ ] Installer, F11 en snelheid testen op Windows.
