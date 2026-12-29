@@ -39,7 +39,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, ScriptError> {
             line_start = true;
             continue;
         }
-        if c.is_whitespace() {
+        // a letter that is none, slipped in by accident
+        if c.is_whitespace() || !c.is_ascii() {
             i += 1;
             continue;
         }

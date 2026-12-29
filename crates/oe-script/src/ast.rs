@@ -55,6 +55,8 @@ pub struct ObjectDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Global(Decl),
+    /// `list[0] = 5;` outside of everything: fills a global.
+    Set(Expr),
     Function(Func),
     Object(ObjectDef),
     Enum(Vec<(String, Option<Expr>)>),

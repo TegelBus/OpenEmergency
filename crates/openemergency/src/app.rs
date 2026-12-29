@@ -2809,11 +2809,10 @@ impl App {
             }
             let v = &mut self.vehicles[vi];
             let (id, before) = (v.id, v.actions.current.take());
-            // it stands straight now, on purpose
-            let straight = match before {
-                Some(Action::TurnTo(at)) => Some(at),
-                _ => None,
-            };
+            // it stands straight now, on purpose; also while its door opens
+            if let Some(Action::TurnTo(at)) = before {
+                v.faces = Some(at);
+            }
             if let Some(a) = before {
                 self.has_ended(id, &a);
             }
@@ -2822,6 +2821,7 @@ impl App {
             }
             let v = &mut self.vehicles[vi];
             let Some(next) = v.actions.queue.pop_front() else {
+                v.faces = None;
                 continue;
             };
             match self.may_start(id, &next) {
@@ -2890,7 +2890,8 @@ impl App {
                 Action::Move(p) => {
                     // not on top of another one, unless it only passes by
                     let last = !matches!(v.actions.queue.front(), Some(Action::Move(_)));
-                    let near = v.position.distance(*p) < 600.0;
+                    let near = v.position.distance(*p) < 800.0;
+                    let straight = v.faces.take();
                     if let Some(facing) = straight.filter(|_| near) {
                         v.shunts = Some((*p, facing));
                     } else {

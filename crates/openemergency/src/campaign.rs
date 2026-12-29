@@ -92,11 +92,10 @@ pub fn read_strings(text: &str, into: &mut Texts) {
 /// The texts in the best language there is.
 pub fn load_texts(vfs: &Vfs) -> Texts {
     let mut texts = Texts::new();
-    // the later one wins
-    for language in ["fr", "de", "en"] {
-        let folder = format!("lang/{language}/");
+    // the later one wins; `Strings` holds the texts of a mod for every language
+    for folder in ["lang/fr/", "lang/de/", "lang/en/", "strings/"] {
         for key in vfs.files().into_keys() {
-            let Some(file) = key.strip_prefix(folder.as_str()) else {
+            let Some(file) = key.strip_prefix(folder) else {
                 continue;
             };
             if file.contains('/') || !file.ends_with(".xml") {
@@ -328,6 +327,11 @@ impl App {
 
     /// Everything the mission has to hear about since the last step.
     pub(super) fn mission_step(&mut self, dt: f32) {
+        if self.run.is_none() && !self.state.followers.is_empty() {
+            // the scripts of a mod send them along paths without a mission too
+            self.move_along(dt);
+            self.hold_paused();
+        }
         if self.run.as_ref().is_none_or(|r| r.outcome.is_some()) {
             return;
         }

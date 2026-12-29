@@ -707,6 +707,18 @@ impl ScriptWorld<'_> {
             _ => false,
         };
         let mut out = Vec::new();
+        // the places of the map were there before anything that came driving: a mod looks
+        // for the place of a new vehicle by the name they share
+        if places {
+            let map = &self.world.map;
+            let areas = map.areas.iter().map(|a| &a.name).zip(VIRTUAL_ID_BASE..);
+            let spots = map.triggers.iter().map(|t| &t.name);
+            for (n, id) in areas.chain(spots.zip(crate::mission::TRIGGER_ID_BASE..)) {
+                if !n.is_empty() && hit(n) {
+                    out.push(Value::handle("Actor", id));
+                }
+            }
+        }
         for v in self.vehicles.iter() {
             if hit(&v.name) {
                 out.push(Value::handle("Vehicle", v.id as i64));
@@ -720,16 +732,6 @@ impl ScriptWorld<'_> {
         for d in self.dummies.iter() {
             if hit(&d.name) {
                 out.push(Value::handle("GameObject", d.id as i64));
-            }
-        }
-        if places {
-            let map = &self.world.map;
-            let areas = map.areas.iter().map(|a| &a.name).zip(VIRTUAL_ID_BASE..);
-            let spots = map.triggers.iter().map(|t| &t.name);
-            for (n, id) in areas.chain(spots.zip(crate::mission::TRIGGER_ID_BASE..)) {
-                if !n.is_empty() && hit(n) {
-                    out.push(Value::handle("Actor", id));
-                }
             }
         }
         out
@@ -1556,7 +1558,7 @@ impl Host for ScriptWorld<'_> {
                 }
                 Value::Void
             }
-            ("Math", "rand") => Value::Int((self.rng.next_u32() % 32768) as i64),
+            ("Math" | "", "rand") => Value::Int((self.rng.next_u32() % 32768) as i64),
             ("Math", "dist") => {
                 let a: Vec<f64> = args.iter().map(|v| v.as_float()).collect();
                 let d = if a.len() >= 4 {
@@ -1935,7 +1937,10 @@ impl Host for ScriptWorld<'_> {
                 let proto = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let asset = self.spawner.vehicle(&proto);
                 if let Some(a) = asset.filter(|a| !a.parts.is_empty()) {
-                    let at = glam::Mat4::from_translation(self.command_pos);
+                    // out of sight until the script gives it a place: helpers a mod only
+                    // plays sounds from or remembers something by never get one
+                    let nowhere = self.command_pos - Vec3::Z * 1.0e5;
+                    let at = glam::Mat4::from_translation(nowhere);
                     self.things.add(id, &a, at);
                 }
                 self.dummies.push(Dummy {

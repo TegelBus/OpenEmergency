@@ -150,6 +150,8 @@ pub struct Vehicle {
     /// The last bit into its place, often backwards, and what it keeps
     /// facing meanwhile.
     pub shunts: Option<(Vec2, Vec2)>,
+    /// What it was told to face, until it drives on.
+    pub faces: Option<Vec2>,
     /// Told to turn around.
     pub turn_round: bool,
     /// Turning around right now.
@@ -368,6 +370,7 @@ impl Vehicle {
             held_up: 0.0,
             for_crew: 0.0,
             shunts: None,
+            faces: None,
             turn_round: false,
             u_turn: None,
             sent_back: 0.0,
@@ -783,6 +786,7 @@ impl Vehicle {
     /// Brakes along the way it was going: straight on may be a house.
     pub fn stop(&mut self) {
         self.shunts = None;
+        self.faces = None;
         let mut left = self.speed * self.speed / (2.0 * BRAKING);
         if self.speed < 60.0 || self.next >= self.path.len() {
             self.path.clear();

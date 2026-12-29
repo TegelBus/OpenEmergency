@@ -431,7 +431,7 @@ impl NavGrid {
         let skip = |i: usize| below.is_some_and(|b| !b[i]);
         let b = map.bounds();
         let border = [b[0], b[1], b[3], b[4]];
-        let half = oe_formats::e4m::WORLD_HALF_SIZE;
+        let half = map.half_size();
         // only near what is parked there: nobody drives around a map
         let parked: Vec<Vec2> = map
             .objects

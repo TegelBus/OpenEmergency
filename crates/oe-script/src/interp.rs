@@ -16,6 +16,7 @@ pub struct Program {
     objects: HashMap<String, Rc<ObjectDef>>,
     object_order: Vec<String>,
     global_decls: Vec<Decl>,
+    global_sets: Vec<Expr>,
     enums: Vec<(String, Option<Expr>)>,
     globals: RefCell<HashMap<String, Value>>,
     initialised: RefCell<bool>,
@@ -83,6 +84,7 @@ impl Program {
             objects: HashMap::new(),
             object_order: Vec::new(),
             global_decls: Vec::new(),
+            global_sets: Vec::new(),
             enums: Vec::new(),
             globals: RefCell::new(HashMap::new()),
             initialised: RefCell::new(false),
@@ -98,6 +100,7 @@ impl Program {
                     p.objects.insert(o.name.clone(), Rc::new(o));
                 }
                 Item::Global(d) => p.global_decls.push(d),
+                Item::Set(e) => p.global_sets.push(e),
                 Item::Enum(e) => p.enums.extend(e),
             }
         }
@@ -151,6 +154,9 @@ impl Program {
         for d in &self.global_decls {
             let v = ctx.init_decl(&mut frame, d)?;
             self.globals.borrow_mut().insert(d.name.clone(), v);
+        }
+        for e in &self.global_sets {
+            ctx.eval(&mut frame, e)?;
         }
         Ok(())
     }
@@ -1008,6 +1014,24 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
             }
             Expr::Scoped(scope, name) => {
                 let mut argv = self.eval_args(frame, args)?;
+                // a helper class of the script itself: `Xmlutil::init(v, v.GetName())`
+                if let Some(def) = self.prog.objects.get(scope).cloned() {
+                    if let Some(m) = def.methods.iter().find(|m| m.name == *name).cloned() {
+                        let mut inst = Instance {
+                            object: scope.clone(),
+                            ..Default::default()
+                        };
+                        let mut ctx = Ctx {
+                            prog: self.prog,
+                            host: &mut *self.host,
+                            inst: Some(&mut inst),
+                            steps: self.steps,
+                        };
+                        let r = ctx.call_func(&m, argv);
+                        self.steps = ctx.steps;
+                        return r;
+                    }
+                }
                 let before = argv.clone();
                 let r = self
                     .host

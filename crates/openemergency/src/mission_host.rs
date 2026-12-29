@@ -1362,6 +1362,16 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "GetPrototypeName" => {
+                // the name within the prototype; mods call their vehicles
+                // by it ("01_46_01")
+                let given = match self.find(id) {
+                    Ent::Vehicle(i) => Some(self.vehicles[i].asset.name.clone()),
+                    Ent::Person(i) => Some(self.persons[i].asset.name.clone()),
+                    _ => None,
+                };
+                if let Some(name) = given.filter(|n| !n.is_empty()) {
+                    return Some(Value::str(&name));
+                }
                 let p = self.object_prototype(id);
                 let f = p.rsplit('/').next().unwrap_or(&p);
                 Value::str(f.trim_end_matches(".e4p"))

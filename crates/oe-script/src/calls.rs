@@ -29,7 +29,7 @@ pub(crate) fn collect(items: &[Item]) -> BTreeSet<EngineCall> {
                     func(m, &mut out);
                 }
             }
-            Item::Enum(_) => {}
+            Item::Enum(_) | Item::Set(_) => {}
         }
     }
     // the script's own objects are not the engine's

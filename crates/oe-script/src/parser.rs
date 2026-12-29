@@ -100,10 +100,16 @@ impl Parser {
             if self.eat(";") {
                 continue;
             }
-            if self.is_kw("object") || self.is_kw("class") || self.is_kw("struct") {
+            let capital = self.is_kw("Object") && self.is_at(2, ":");
+            if self.is_kw("object") || self.is_kw("class") || self.is_kw("struct") || capital {
                 items.push(Item::Object(self.object()?));
             } else if self.is_kw("enum") {
                 items.push(Item::Enum(self.enum_def()?));
+            } else if matches!(self.peek(), Tok::Ident(_))
+                && (self.is_at(1, "[") || self.is_at(1, "="))
+            {
+                items.push(Item::Set(self.expr()?));
+                self.expect(";")?;
             } else {
                 items.extend(self.declaration_or_function()?);
             }
@@ -656,6 +662,14 @@ impl Parser {
                 _ => {}
             }
         }
+        // a stray word at the end of a line
+        if matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.peek_at(1), Tok::Ident(_))
+            && self.is_at(2, "::")
+        {
+            self.next();
+            return self.stmt();
+        }
         if self.at_declaration() {
             let ty = self.type_ref()?;
             let name = self.ident()?;
@@ -683,6 +697,7 @@ impl Parser {
         self.expect("(")?;
         let mut c = self.expr()?;
         self.expect(")")?;
+        while self.eat(")") {}
         while matches!(self.peek(), Tok::Punct("&&" | "||")) {
             let and = self.is("&&");
             self.next();
@@ -849,7 +864,14 @@ impl Parser {
                 e = Expr::Call(Box::new(e), args);
             } else if self.eat(".") || self.eat("->") {
                 not ^= self.eat("!");
-                let name = self.ident()?;
+                let mut name = self.ident()?;
+                // a space within a name: "v.EnableTraffic Light(x)"
+                if self.is_at(1, "(") && self.line() == self.last_line() {
+                    if let Tok::Ident(rest) = self.peek().clone() {
+                        self.next();
+                        name += &rest;
+                    }
+                }
                 e = Expr::Member(Box::new(e), name);
             } else if self.eat("[") {
                 let i = self.expr()?;
@@ -988,6 +1010,8 @@ object EmptyCar : CommandScript
         let items = parse(
             r#"
 const char HALF[] = "halfway";
+int list[2];
+list[0] = 5;¨
 object M : MissionScript
 {
     enum State { ONE, TWO };
@@ -1003,12 +1027,16 @@ object M : MissionScript
         }
         if (v.IsValid() && v.!IsCivilCar()) s = 3;
         if (v.IsValid()) && s == 1) s = 4;
+        v.Enable Light(1);
+        if (f(1) == 2 || s == 3)) s = 5;
+        s
+        Game::Do(1);
         s = f(1)
     }
 };
 "#,
         );
-        let Item::Object(o) = &items[1] else { panic!() };
+        let Item::Object(o) = &items[3] else { panic!() };
         assert_eq!(o.enums.len(), 2);
         let Stmt::Switch(_, cases) = &o.methods[1].body[0] else {
             panic!()

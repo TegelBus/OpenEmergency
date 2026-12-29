@@ -13,7 +13,7 @@ use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 use oe_assets::house::Show;
 use oe_assets::{decode_dxt1, ModelAsset, Texture, WorldAsset};
-use oe_formats::eft::{GroundTexture, GRID, TILE_PIXELS};
+use oe_formats::eft::{GroundTexture, TILE_PIXELS};
 
 /// Strategy-game camera looking down at a point on the ground.
 #[derive(Clone, Copy, Debug)]
@@ -887,7 +887,7 @@ fn ground_with_edge(world: &WorldAsset, at: (usize, usize)) -> Option<Texture> {
     let mut near: Vec<Option<Texture>> = Vec::new();
     for dy in -1..=1 {
         for dx in -1..=1 {
-            let spot = |n: usize, d: isize| n.checked_add_signed(d).filter(|n| *n < GRID);
+            let spot = |n: usize, d: isize| n.checked_add_signed(d).filter(|n| *n < ground.cells);
             near.push(spot(at.0, dx).zip(spot(at.1, dy)).and_then(|(col, row)| {
                 let tile = ground.tile(ground.tile_at(col, row)?);
                 decode_dxt1(tile, size as u32, size as u32).ok()
@@ -916,13 +916,13 @@ fn ground_with_edge(world: &WorldAsset, at: (usize, usize)) -> Option<Texture> {
     })
 }
 
-/// Terrain mesh for one cell of the 16x16 world grid.
+/// Terrain mesh for one cell of the ground texture.
 fn terrain_cell_mesh(world: &WorldAsset, col: usize, row: usize) -> (Vec<[f32; 8]>, Vec<u32>) {
     let map = &world.map;
-    let per_cell = (map.width - 1) / GRID; // 32 height samples per cell
+    let per_cell = (map.width - 1) / map.cells(); // 32 height samples per cell
     let n = per_cell + 1;
     let mut vertices = Vec::with_capacity(n * n);
-    let step = 2.0 * oe_formats::e4m::WORLD_HALF_SIZE / (map.width - 1) as f32;
+    let step = 2.0 * map.half_size() / (map.width - 1) as f32;
     for j in 0..n {
         for i in 0..n {
             let (gc, gr) = (col * per_cell + i, row * per_cell + j);
@@ -1265,9 +1265,9 @@ impl WorldRenderer {
         // Terrain: every grid cell that overlaps the map border.
         let b = world.map.shown();
         let mut tile_textures: HashMap<usize, glow::Texture> = HashMap::new();
-        for row in 0..GRID {
-            for col in 0..GRID {
-                let cb = GroundTexture::cell_bounds(col, row);
+        for row in 0..world.map.cells() {
+            for col in 0..world.map.cells() {
+                let cb = world.map.cell_bounds(col, row);
                 if cb[2] < b[0] || cb[0] > b[2] || cb[3] < b[1] || cb[1] > b[3] {
                     continue;
                 }
@@ -1747,7 +1747,7 @@ impl WorldRenderer {
         if let Some(world) = &self.world {
             let mut fresh = 0;
             for c in &mut self.terrain {
-                let b = GroundTexture::cell_bounds(c.at.0, c.at.1);
+                let b = world.map.cell_bounds(c.at.0, c.at.1);
                 let (x, y) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
                 let r = (b[2] - b[0]).hypot(b[3] - b[1]) * 0.5;
                 let middle = Vec4::new(x, y, world.map.terrain_at(x, y), r);

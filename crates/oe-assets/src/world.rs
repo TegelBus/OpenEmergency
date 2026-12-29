@@ -849,9 +849,9 @@ pub fn load_world(
     let mut ground_mips = HashMap::new();
     if let Some(g) = &ground {
         let b = map.shown();
-        for row in 0..oe_formats::eft::GRID {
-            for col in 0..oe_formats::eft::GRID {
-                let cb = GroundTexture::cell_bounds(col, row);
+        for row in 0..map.cells() {
+            for col in 0..map.cells() {
+                let cb = map.cell_bounds(col, row);
                 if cb[2] < b[0] || cb[0] > b[2] || cb[3] < b[1] || cb[1] > b[3] {
                     continue;
                 }
@@ -1251,7 +1251,7 @@ fn dxt1_block_color(block: &[u8]) -> [u8; 3] {
 /// Build a top-down minimap from the ground texture, `size` pixels on the
 /// longest side, covering the map's outer border.
 pub fn build_minimap(map: &Map, ground: &GroundTexture, size: u32) -> Texture {
-    use oe_formats::eft::{GRID, TILE_PIXELS};
+    use oe_formats::eft::TILE_PIXELS;
     let b = map.bounds();
     let (w_world, h_world) = ((b[3] - b[0]).max(1.0), (b[4] - b[1]).max(1.0));
     let (w, h) = if w_world >= h_world {
@@ -1265,15 +1265,16 @@ pub fn build_minimap(map: &Map, ground: &GroundTexture, size: u32) -> Texture {
             size,
         )
     };
-    let half = oe_formats::e4m::WORLD_HALF_SIZE;
-    let cell = 2.0 * half / GRID as f32;
+    let half = map.half_size();
+    let cells = map.cells() as f32;
+    let cell = 2.0 * half / cells;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for py in 0..h {
         for px in 0..w {
             let x = b[0] + (px as f32 + 0.5) / w as f32 * w_world;
             let y = b[4] - (py as f32 + 0.5) / h as f32 * h_world;
-            let gx = ((x + half) / cell).clamp(0.0, GRID as f32 - 0.001);
-            let gy = ((half - y) / cell).clamp(0.0, GRID as f32 - 0.001);
+            let gx = ((x + half) / cell).clamp(0.0, cells - 0.001);
+            let gy = ((half - y) / cell).clamp(0.0, cells - 0.001);
             let color = ground
                 .tile_at(gx as usize, gy as usize)
                 .map(|t| {

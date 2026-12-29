@@ -22,7 +22,10 @@
 
 use thiserror::Error;
 
+/// Half the width of a map of the original; see [`Map::half_size`].
 pub const WORLD_HALF_SIZE: f32 = 16384.0;
+/// Heights per side in a map of the original.
+const USUAL_HEIGHTS: usize = 513;
 pub const HEIGHT_SCALE: f32 = 0.06;
 pub const HEIGHT_OFFSET: f32 = -1981.1875;
 
@@ -1072,13 +1075,34 @@ impl Map {
         self.water_at(x, y).map_or(h, |w| w.max(h))
     }
 
+    /// The map covers x, y in [-half, half]. Every map of the original has
+    /// 513 heights a side; ours may have more, with the same distance
+    /// between them, and are larger.
+    pub fn half_size(&self) -> f32 {
+        WORLD_HALF_SIZE * self.cells() as f32 / crate::eft::GRID as f32
+    }
+
+    /// Cells of the ground texture per side.
+    pub fn cells(&self) -> usize {
+        let per_cell = (USUAL_HEIGHTS - 1) / crate::eft::GRID;
+        ((self.width - 1) / per_cell).max(crate::eft::GRID)
+    }
+
+    /// World bounds of a cell of the ground texture, row 0 = north:
+    /// min x, min y, max x, max y.
+    pub fn cell_bounds(&self, col: usize, row: usize) -> [f32; 4] {
+        let half = self.half_size();
+        let size = 2.0 * half / self.cells() as f32;
+        let (x0, y1) = (-half + col as f32 * size, half - row as f32 * size);
+        [x0, y1 - size, x0 + size, y1]
+    }
+
     /// Ground height (cm) at world position x, y, bilinear.
     pub fn terrain_at(&self, x: f32, y: f32) -> f32 {
         let (w, h) = (self.width, self.height);
-        let u = ((x + WORLD_HALF_SIZE) / (2.0 * WORLD_HALF_SIZE) * (w - 1) as f32)
-            .clamp(0.0, (w - 1) as f32 - 0.001);
-        let v = ((WORLD_HALF_SIZE - y) / (2.0 * WORLD_HALF_SIZE) * (h - 1) as f32)
-            .clamp(0.0, (h - 1) as f32 - 0.001);
+        let half = self.half_size();
+        let u = ((x + half) / (2.0 * half) * (w - 1) as f32).clamp(0.0, (w - 1) as f32 - 0.001);
+        let v = ((half - y) / (2.0 * half) * (h - 1) as f32).clamp(0.0, (h - 1) as f32 - 0.001);
         let (i, j) = (u as usize, v as usize);
         let (fu, fv) = (u - i as f32, v - j as f32);
         let at = |i: usize, j: usize| self.heights[j * w + i] as f32;
@@ -1096,10 +1120,11 @@ impl Map {
 
     /// World position of grid vertex (col, row).
     pub fn grid_xy(&self, col: usize, row: usize) -> [f32; 2] {
-        let s = 2.0 * WORLD_HALF_SIZE;
+        let half = self.half_size();
+        let s = 2.0 * half;
         [
-            -WORLD_HALF_SIZE + col as f32 / (self.width - 1) as f32 * s,
-            WORLD_HALF_SIZE - row as f32 / (self.height - 1) as f32 * s,
+            -half + col as f32 / (self.width - 1) as f32 * s,
+            half - row as f32 / (self.height - 1) as f32 * s,
         ]
     }
 
@@ -1134,11 +1159,11 @@ impl Map {
     pub fn bounds(&self) -> [f32; 6] {
         self.borders.first().map_or(
             [
-                -WORLD_HALF_SIZE,
-                -WORLD_HALF_SIZE,
+                -self.half_size(),
+                -self.half_size(),
                 0.0,
-                WORLD_HALF_SIZE,
-                WORLD_HALF_SIZE,
+                self.half_size(),
+                self.half_size(),
                 0.0,
             ],
             |b| b.bounds,

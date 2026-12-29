@@ -424,6 +424,17 @@ mod pointer_tests {
     }
 
     #[test]
+    fn a_helper_class_of_the_script_is_called_by_its_name() {
+        let src = r#"
+class Helper : CommandScript { int Twice(int a) { return Add(a, a); } int Add(int a, int b) { return a + b; } };
+object T : MissionScript { int Test() { return Helper::Twice(21); } };"#;
+        let p = Program::parse("t", src).unwrap();
+        let mut i = p.instantiate("T", &mut Nobody).unwrap();
+        let r = p.call_method(&mut i, "Test", vec![], &mut Nobody);
+        assert_eq!(r.unwrap().as_int(), 42);
+    }
+
+    #[test]
     fn a_script_writes_through_a_pointer_of_the_engine() {
         let src = r#"
 object T : MissionScript {
