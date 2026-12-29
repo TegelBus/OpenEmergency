@@ -660,6 +660,12 @@ impl ScriptWorld<'_> {
                 let ids = hit.map(|v| Value::handle("Vehicle", v.id as i64));
                 return Some(Value::list(ty, ids.collect()));
             }
+            if ty == "PersonList" {
+                // `PersonList x(ROLE_CIVILIAN)`
+                let hit = self.persons.iter().filter(|p| i64::from(p.role) == *k);
+                let ids = hit.map(|p| Value::handle("Person", p.id as i64));
+                return Some(Value::list(ty, ids.collect()));
+            }
             return Some(Value::list(ty, self.of_kind(*k)));
         }
         let Value::Str(n) = first else { return None };
