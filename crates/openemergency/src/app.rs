@@ -1755,6 +1755,9 @@ impl App {
             });
             return;
         };
+        if let Some(at) = self.gate_of("arrival", &asset) {
+            start = at;
+        }
         // facing the way it will go
         let heading = nav
             .find_path(start, to)
@@ -2933,9 +2936,10 @@ impl App {
                     }
                 }
                 Action::ReturnToBase => {
+                    let gate = self.gate_of("departure", &self.vehicles[vi].asset);
                     let v = &mut self.vehicles[vi];
-                    if let Some(exit) = units::exit_point(world.nav_for(v.asset.mover), v.position)
-                    {
+                    let near = || units::exit_point(world.nav_for(v.asset.mover), v.position);
+                    if let Some(exit) = gate.or_else(near) {
                         if v.flies {
                             v.flight = Some((exit, false));
                             v.leaving = true;
@@ -3592,19 +3596,35 @@ impl App {
         }
     }
 
+    /// A map may say where a department comes from and leaves to, with areas
+    /// called `arrival_Ambulance` and `departure_Ambulance`; without them it
+    /// is the nearest road off the map.
+    fn gate_of(&self, word: &str, asset: &oe_assets::VehicleAsset) -> Option<V2> {
+        if asset.mover != oe_assets::Mover::Land {
+            return None;
+        }
+        let same = |u: &&UnitEntry| u.prototype.eq_ignore_ascii_case(&asset.prototype);
+        let unit = self.catalog.iter().find(same)?;
+        let name = format!("{word}_{}", unit.department);
+        let areas = &self.world.as_ref()?.map.areas;
+        let area = areas.iter().find(|a| a.name.eq_ignore_ascii_case(&name))?;
+        let sum: V2 = area.points.iter().map(|p| V2::new(p[0], p[1])).sum();
+        Some(sum / area.points.len().max(1) as f32)
+    }
+
     fn send_vehicle_home(&mut self, id: u32) -> bool {
         let Some(world) = self.world.clone() else {
             return false;
         };
-        let Some(v) = self
-            .vehicles
-            .iter_mut()
-            .find(|v| v.id == id && v.selectable)
-        else {
+        let own = |v: &Vehicle| v.id == id && v.selectable;
+        let Some(vi) = self.vehicles.iter().position(own) else {
             return false;
         };
+        let gate = self.gate_of("departure", &self.vehicles[vi].asset);
+        let v = &mut self.vehicles[vi];
         let nav = world.nav_for(v.asset.mover);
-        let ok = units::exit_point(nav, v.position).is_some_and(|exit| v.drive_to(nav, exit));
+        let exit = gate.or_else(|| units::exit_point(nav, v.position));
+        let ok = exit.is_some_and(|exit| v.drive_to(nav, exit));
         if ok {
             v.leaving = true;
         }
