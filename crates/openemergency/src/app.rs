@@ -2279,7 +2279,8 @@ impl App {
         }
         for h in requests.help {
             // nothing to say: close the window
-            let time = 14.0 + h.len() as f32 / 12.0;
+            // as long as it takes to read, a short radio message only briefly
+            let time = 4.0 + h.len() as f32 / 8.0;
             self.help_text = (!h.is_empty()).then(|| (self.text(&h), time));
         }
         for (id, g) in requests.groups {

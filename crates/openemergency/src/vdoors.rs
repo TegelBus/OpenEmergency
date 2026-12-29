@@ -2,7 +2,7 @@
 //! doors and masts. They open for whoever uses them and close again.
 
 use glam::{Mat4, Vec2, Vec3};
-use oe_assets::VehicleAsset;
+use oe_assets::{PartKind, VehicleAsset, VehiclePart};
 
 /// `DAT_…` of the script interface, `ActionType` of a door.
 pub const EQUIPMENT: i32 = 1;
@@ -11,6 +11,9 @@ pub const SPECIAL: i32 = 3;
 
 /// The door of a wreck under the shears, bent open bit by bit.
 pub const SLICE: &str = "slice";
+
+/// The animation of a door that doesn't simply turn.
+const OPEN: &str = "open";
 
 /// Seconds a door takes, and stays open for somebody.
 const SWING: f32 = 0.5;
@@ -49,6 +52,29 @@ impl Doors {
                 s.time = secs.max(0.05);
             }
         }
+    }
+
+    /// Open or close the doors with this name: `PlayAnimOpenDoor("G_1", …)`.
+    pub fn set_named(&mut self, asset: &VehicleAsset, name: &str, open: bool, secs: f32) {
+        for (n, s) in self.states.iter_mut().enumerate() {
+            if leaf(asset, n).is_some_and(|p| p.name.eq_ignore_ascii_case(name)) {
+                s.stay = if open { f32::INFINITY } else { 0.0 };
+                s.time = secs.max(0.05);
+            }
+        }
+    }
+
+    /// How a door that comes with an animation of its own stands now: the
+    /// animation and the time (ms) in it.
+    pub fn unfolded(
+        &self,
+        asset: &VehicleAsset,
+        part: &VehiclePart,
+    ) -> Option<(&'static str, f32)> {
+        let n = part.door.filter(|n| asset.doors[*n].door.shutter)?;
+        let s = self.states.get(n).filter(|s| s.open > 0.0)?;
+        let long = part.model.length(OPEN).filter(|_| animated(part))?;
+        Some((OPEN, s.open * long * 1000.0 * part.model.way(OPEN).1))
     }
 
     /// Somebody at `from` (seen from the vehicle) uses a door: the nearest of
@@ -96,7 +122,10 @@ impl Doors {
         }
         // slow at both ends
         let k = s.open * s.open * (3.0 - 2.0 * s.open);
-        let turn = if d.door.shutter {
+        let turn = if d.door.shutter && leaf(asset, n).is_some_and(animated) {
+            // its model says itself how it opens
+            return Mat4::IDENTITY;
+        } else if d.door.shutter {
             // rolls up under its upper edge
             let top = Mat4::from_translation(Vec3::new(0.0, 0.0, d.bounds[5]));
             top * Mat4::from_scale(Vec3::new(1.0, 1.0, (1.0 - k).max(0.02))) * top.inverse()
@@ -106,6 +135,16 @@ impl Doors {
         };
         d.hinge * turn * d.hinge.inverse()
     }
+}
+
+/// The door itself, without what hangs on it.
+fn leaf(asset: &VehicleAsset, n: usize) -> Option<&VehiclePart> {
+    let mut all = asset.parts.iter();
+    all.find(|p| p.door == Some(n) && p.kind == PartKind::Door)
+}
+
+fn animated(part: &VehiclePart) -> bool {
+    part.kind == PartKind::Door && part.model.can(OPEN)
 }
 
 /// Where one cuts somebody out of a wreck, in the car's own space.
@@ -194,6 +233,24 @@ mod tests {
             d.update(1.0);
         }
         assert_ne!(d.moved(&a, 2), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn a_named_door_opens_alone() {
+        let part = |name: &str, n| VehiclePart {
+            model: Default::default(),
+            local: Mat4::IDENTITY,
+            kind: PartKind::Door,
+            name: name.into(),
+            door: Some(n),
+        };
+        let mut a = asset(vec![door(0, 0.0, 0.0), door(0, 50.0, 0.0)]);
+        a.parts = vec![part("", 0), part("g_1", 1)];
+        let mut d = Doors::of(&a);
+        d.set_named(&a, "G_1", true, 1.0);
+        d.update(1.0);
+        assert_eq!(d.moved(&a, 0), Mat4::IDENTITY);
+        assert_ne!(d.moved(&a, 1), Mat4::IDENTITY);
     }
 
     #[test]

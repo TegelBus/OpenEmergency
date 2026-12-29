@@ -2184,6 +2184,16 @@ impl Host for ScriptWorld<'_> {
                     }
                 });
             }
+            // a named part of a vehicle, or simply where it is
+            "GetChildPosition" => {
+                let part = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let at = match ent {
+                    Ent::Vehicle(i) => self.vehicles[i].part_position(&part),
+                    _ => None,
+                };
+                let at = at.or_else(|| self.position_of(id));
+                return Ok(vec3_value(at.unwrap_or(Vec3::ZERO)));
+            }
             "PushActionScoutHouse" => {
                 let h = args.get(1).map_or(-1, number);
                 return Ok(match self.house_of(h) {
@@ -3390,11 +3400,16 @@ impl ScriptWorld<'_> {
                 Value::Void
             }
             "PlayAnimOpenDoor" | "PlayAnimCloseDoor" => {
-                let kind = args.first().map_or(0, |v| v.as_int()) as i32;
                 let secs = args.get(1).map_or(1.0, |v| v.as_float()) as f32;
+                let open = name == "PlayAnimOpenDoor";
                 let v = &mut self.vehicles[i];
-                v.doors
-                    .set(&v.asset, kind, name == "PlayAnimOpenDoor", secs);
+                match args.first() {
+                    Some(Value::Str(door)) => v.doors.set_named(&v.asset, door, open, secs),
+                    kind => {
+                        let kind = kind.map_or(0, |v| v.as_int()) as i32;
+                        v.doors.set(&v.asset, kind, open, secs);
+                    }
+                }
                 Value::Void
             }
             "SetUpgradeLevel" | "UpdatePlacement" => Value::Void,
@@ -3650,6 +3665,14 @@ fn format_printf(args: &[Value]) -> String {
             }
             match chars.next() {
                 Some('%') => out.push('%'),
+                Some('c') => match rest.next() {
+                    // a character is a number to a script
+                    Some(Value::Int(c)) => {
+                        out.extend(u32::try_from(*c).ok().and_then(char::from_u32));
+                    }
+                    Some(v) => out.push_str(&v.as_str()),
+                    None => {}
+                },
                 Some(_) => out.push_str(&rest.next().map(|v| v.as_str()).unwrap_or_default()),
                 None => {}
             }
@@ -3697,5 +3720,23 @@ impl Host for LoadHost<'_> {
         _args: &mut [Value],
     ) -> Result<Value, String> {
         Ok(default_result(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_are_letters_in_text() {
+        let c = |c: char| Value::Int(c as i64);
+        let args = [
+            Value::str("%c%c.%i %s"),
+            c('0'),
+            c('1'),
+            c('2'),
+            Value::str("x"),
+        ];
+        assert_eq!(format_printf(&args), "01.50 x");
     }
 }

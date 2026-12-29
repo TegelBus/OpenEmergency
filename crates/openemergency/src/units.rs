@@ -1052,6 +1052,13 @@ impl Vehicle {
         });
     }
 
+    /// Where the part with this name is on the map.
+    pub fn part_position(&self, name: &str) -> Option<Vec3> {
+        let mut all = self.asset.parts.iter();
+        let part = all.find(|p| p.name.eq_ignore_ascii_case(name))?;
+        Some((self.transform * part.local).w_axis.truncate())
+    }
+
     /// Is this part of it there now?
     pub fn shows(&self, part: &oe_assets::VehiclePart) -> bool {
         // scripts switch named children on and off
@@ -1104,6 +1111,10 @@ impl Vehicle {
                 };
                 let mut all = names.iter();
                 all.find_map(|n| part.model.posed(n, t, false))
+            });
+            let posed = posed.or_else(|| {
+                let (name, t) = self.doors.unfolded(&self.asset, part)?;
+                part.model.posed(name, t, false)
             });
             let cut = self.doors.cut;
             let posed = posed.or_else(|| {

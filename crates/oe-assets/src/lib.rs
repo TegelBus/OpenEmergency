@@ -69,7 +69,7 @@ impl SurfaceMesh {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelAsset {
     pub path: String,
     pub surfaces: Vec<SurfaceMesh>,
