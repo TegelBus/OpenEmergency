@@ -55,6 +55,27 @@ struct Frame {
 }
 
 impl Frame {
+    /// `Vehicle car; switch (n) { case 1: Vehicle car = …; }`: to the game's
+    /// interpreter that is one and the same variable. Only an object or place
+    /// that has nothing in it yet is filled, so that nothing else changes.
+    fn fill_outer(&mut self, name: &str, v: &Value) {
+        let Some((_, outer)) = self.scopes.split_last_mut() else {
+            return;
+        };
+        let known = outer.iter_mut().rev().find_map(|s| s.get_mut(name));
+        match known {
+            Some(old @ Value::Handle { id: ..0, .. }) if matches!(v, Value::Handle { .. }) => {
+                *old = v.clone();
+            }
+            Some(old @ Value::Vec3(_)) if matches!(v, Value::Vec3(_)) => {
+                if matches!(old, Value::Vec3(p) if *p == [0.0; 3]) {
+                    *old = v.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn leave_block(&mut self) {
         if let Some(b) = self.scopes.pop() {
             self.left.extend(b);
@@ -524,6 +545,9 @@ impl<H: Host + ?Sized> Ctx<'_, H> {
             Stmt::Decl(decls) => {
                 for d in decls {
                     let v = self.init_decl(frame, d)?;
+                    if d.init.is_some() {
+                        frame.fill_outer(&d.name, &v);
+                    }
                     frame.scopes.last_mut().unwrap().insert(d.name.clone(), v);
                 }
                 Ok(Flow::Normal)

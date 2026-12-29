@@ -454,4 +454,14 @@ object T : MissionScript {
         assert_eq!(r.unwrap().as_float(), 8.0);
         assert_eq!(place.borrow()[0].as_float(), 8.0);
     }
+
+    #[test]
+    fn a_variable_declared_again_in_a_block_is_the_same() {
+        let src = "object T { float Test() { Vector pos; \
+            if (true) { Vector pos = Vector(3, 4, 0); } return pos.y; } };";
+        let p = Program::parse("t", src).unwrap();
+        let mut i = p.instantiate("T", &mut Nobody).unwrap();
+        let r = p.call_method(&mut i, "Test", vec![], &mut Nobody);
+        assert_eq!(r.unwrap().as_float(), 4.0);
+    }
 }

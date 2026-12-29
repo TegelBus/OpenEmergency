@@ -1513,6 +1513,9 @@ impl Host for ScriptWorld<'_> {
     }
 
     fn constant(&mut self, name: &str) -> Option<Value> {
+        if name == "NULLVECTOR" {
+            return Some(vec3_value(Vec3::ZERO));
+        }
         self.consts.get(name).map(Value::Int)
     }
 
