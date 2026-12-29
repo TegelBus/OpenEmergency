@@ -2282,14 +2282,16 @@ impl App {
     /// Vehicles too close to a fire suffer.
     pub(super) fn damage_vehicles(&mut self, dt: f32) {
         let mut broken = false;
+        // a town has thousands of points that can burn, and few that do
+        let all = self.fires.points.iter().filter(|p| p.active());
+        let hot: Vec<Vec3> = all.map(|p| p.world).collect();
+        if hot.is_empty() {
+            return;
+        }
         for v in self.vehicles.iter_mut().filter(|v| !v.ambient && !v.wreck) {
             let at = v.center();
-            let heat = self
-                .fires
-                .points
-                .iter()
-                .filter(|p| p.active() && p.world.distance(at) < v.half_length() + 90.0)
-                .count();
+            let close = |p: &&Vec3| p.distance(at) < v.half_length() + 90.0;
+            let heat = hot.iter().filter(close).count();
             if heat > 0 {
                 let before = v.energy;
                 v.energy =

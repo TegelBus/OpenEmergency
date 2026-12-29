@@ -656,6 +656,11 @@ impl Vehicle {
         Some(if around { free + 25.0 } else { free - 130.0 })
     }
 
+    /// Mods make oil on the road a vehicle: one drives over it.
+    fn is_flat(&self) -> bool {
+        self.asset.size.z < 10.0
+    }
+
     /// Half of how long and wide it is, seen along `heading`: a wreck may
     /// stand across the road.
     fn half_seen(&self, heading: f32) -> Vec2 {
@@ -1271,11 +1276,32 @@ pub fn in_front(vehicles: &[Vehicle]) -> Vec<Option<(f32, u32)>> {
         let look = a.half_length() + other.x + 120.0 + a.speed * 0.8;
         (along > 0.0 && along < look && side < width).then(|| along - a.half_length() - other.x)
     };
+    // only those close by count: a town may have thousands of parked cars
+    let size = |v: &Vehicle| v.half_length() + v.asset.size.y * 0.5;
+    let largest = vehicles.iter().map(size).fold(0.0, f32::max);
+    let mut line: Vec<(f32, usize)> = vehicles
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.position.x, i))
+        .collect();
+    line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut near: Vec<usize> = vec![];
     vehicles
         .iter()
         .map(|a| {
-            vehicles
+            let reach = size(a) + largest * 1.5 + 520.0 + a.speed.abs();
+            let from = line.partition_point(|l| l.0 < a.position.x - reach);
+            let close = line[from..]
                 .iter()
+                .take_while(|l| l.0 <= a.position.x + reach)
+                .map(|l| l.1)
+                .filter(|i| (vehicles[*i].position.y - a.position.y).abs() <= reach);
+            near.clear();
+            near.extend(close);
+            near.sort_unstable();
+            near.iter()
+                .map(|i| &vehicles[*i])
+                .filter(|b| !b.is_flat())
                 // crews on a call find their way through the traffic
                 .filter(|b| b.id != a.id && !a.wreck && !b.hidden && (a.ambient || !b.ambient))
                 .filter(|b| b.wreck && a.ambient || a.passing.is_none_or(|p| p.0 != b.id))
@@ -1338,7 +1364,7 @@ pub fn overtake(vehicles: &mut [Vehicle], world: &WorldAsset, dt: f32) {
         let look = a.half_length() + 350.0;
         let Some(b) = vehicles
             .iter()
-            .filter(|b| b.id != a.id && !b.is_moving())
+            .filter(|b| b.id != a.id && !b.is_moving() && !b.is_flat())
             .filter(|b| {
                 let d = b.position - a.position;
                 let along = d.dot(fwd);
