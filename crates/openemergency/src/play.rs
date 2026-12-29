@@ -1090,6 +1090,32 @@ impl App {
                 String::new()
             }
             // move the camera: ground x, y, height, turn
+            // `view x,y,far,yaw,pitch`: look from there, whatever happened before
+            "view" => {
+                let mut n: Vec<f32> = rest.split(',').filter_map(|n| n.parse().ok()).collect();
+                if rest.starts_with("traffic,") {
+                    // where most cars are near each other
+                    let at: Vec<V2> = self
+                        .vehicles
+                        .iter()
+                        .filter(|v| v.ambient)
+                        .map(|v| v.position)
+                        .collect();
+                    let near = |a: &V2| at.iter().filter(|b| b.distance(*a) < 1200.0).count();
+                    if let Some(a) = at.iter().max_by_key(|a| near(a)) {
+                        n.splice(0..0, [a.x, a.y]);
+                    }
+                }
+                if let [x, y, far, yaw, pitch] = n[..] {
+                    let z = self.camera.target.z;
+                    self.camera.target = Vec3::new(x, y, z);
+                    self.camera.distance = far;
+                    self.camera.yaw = yaw.to_radians();
+                    self.camera.pitch = pitch.to_radians();
+                    self.test_view = Some(self.camera);
+                }
+                String::new()
+            }
             "cam" => {
                 let n: Vec<f32> = rest
                     .split(',')

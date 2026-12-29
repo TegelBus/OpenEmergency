@@ -805,7 +805,11 @@ impl NavGrid {
             let d = (old[i] - old[i - 1]).normalize_or_zero()
                 + (old[i + 1] - old[i]).normalize_or_zero();
             let right = Vec2::new(d.y, -d.x).normalize_or_zero();
-            let p = old[i] + right * offset;
+            // a narrow street has narrow lanes: half a car more has to be road too
+            let fits = |o: &f32| self.is_road(old[i] + right * (o + 45.0));
+            let lanes = [offset, offset * 0.8, offset * 0.6, offset * 0.45];
+            let lane = lanes.into_iter().find(fits).filter(|_| street);
+            let p = old[i] + right * lane.unwrap_or(offset);
             if (self.is_road(p) || !street) && self.line_free(old[i], p) {
                 path[i] = p;
             }

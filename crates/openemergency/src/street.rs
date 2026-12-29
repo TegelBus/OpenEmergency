@@ -1550,7 +1550,10 @@ impl App {
     fn map_traffic(&mut self, dt: f32, world: &WorldAsset) {
         // those the map begins with drive off it one by one; it stays as busy
         let mut cars = self.vehicles.iter().filter(|v| v.ambient).count();
-        self.street.busy = self.street.busy.max(cars).max(CARS);
+        // a town twice as wide needs more of them to look as busy
+        let wide = world.map.half_size() / 16384.0;
+        let many = |n: usize| (n as f32 * wide.clamp(1.0, 2.5)) as usize;
+        self.street.busy = self.street.busy.max(cars).max(many(CARS));
         let mut walkers = self.persons.iter().filter(|p| p.ambient).count();
         let mut sources = std::mem::take(&mut self.street.sources);
         let doors: Vec<V2> = sources
@@ -1572,7 +1575,7 @@ impl App {
             }
             if s.cars && cars < self.street.busy {
                 cars += self.route_car(world, s) as usize;
-            } else if !s.cars && walkers < WALKERS {
+            } else if !s.cars && walkers < many(WALKERS) {
                 walkers += self.route_walker(s, early, &doors) as usize;
             }
         }
