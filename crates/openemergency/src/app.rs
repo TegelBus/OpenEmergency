@@ -2498,6 +2498,10 @@ impl App {
                 self.vehicles[vi].path = path;
             }
         }
+        if let Some(path) = self.vehicles[vi].pull_out(nav, &self.vehicles) {
+            self.vehicles[vi].path = path;
+            self.vehicles[vi].next = 1;
+        }
         true
     }
 

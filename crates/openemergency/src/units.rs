@@ -578,6 +578,41 @@ impl Vehicle {
         nearest_place(at, 2500.0, 60.0, clear)
     }
 
+    /// Out of a row of parked vehicles: straight ahead first, past the nose of
+    /// the one beside it, before it turns that way.
+    pub fn pull_out(&self, nav: &NavGrid, others: &[Vehicle]) -> Option<Vec<Vec2>> {
+        if self.speed > 5.0 || self.path.len() < 2 || self.flies {
+            return None;
+        }
+        let half = self.asset.size.truncate() * 0.5;
+        let fwd = Vec2::from_angle(self.heading);
+        let row = others.iter().filter(|b| b.id != self.id && !b.is_moving());
+        let row = row.filter(|b| !b.is_flat() && !b.hidden && !b.flies);
+        let row = row.map(|b| {
+            let d = b.position - self.position;
+            let half = b.half_seen(self.heading);
+            (Vec2::new(d.dot(fwd), fwd.perp_dot(d)), half)
+        });
+        let way = |k: usize| {
+            let d = self.path[k] - self.position;
+            Vec2::new(d.dot(fwd), fwd.perp_dot(d))
+        };
+        let way: Vec<Vec2> = (1..self.path.len()).map(way).collect();
+        let ahead = clear_of_row(half, &way, row)?;
+        let out = self.position + fwd * ahead;
+        if !nav.line_free(self.position, out) {
+            return None;
+        }
+        let mut rest = nav.find_path(out, *self.path.last()?)?;
+        if rest.len() < 2 {
+            return None;
+        }
+        nav.keep_right(&mut rest, LANE);
+        rest[0] = out;
+        rest.insert(0, self.position);
+        Some(rest)
+    }
+
     /// Stop a little earlier when the nose would end in a fence or a wall:
     /// the way is planned for the middle of the vehicle.
     pub fn stop_short(&self, nav: &NavGrid, map: &Map, others: &[Vehicle]) -> Option<Vec<Vec2>> {
@@ -1583,6 +1618,43 @@ pub fn pick_ground(map: &Map, origin: Vec3, dir: Vec3) -> Option<Vec3> {
     None
 }
 
+/// How far straight ahead a vehicle has to go before it can turn: `way` is where
+/// it wants to go and `row` who stands around it (place and half the size), all
+/// seen from the vehicle, x ahead and y to the left. None when nobody is in the
+/// way.
+fn clear_of_row(half: Vec2, way: &[Vec2], row: impl Iterator<Item = (Vec2, Vec2)>) -> Option<f32> {
+    const FAR: f32 = 2200.0;
+    let row: Vec<(Vec2, Vec2)> = row
+        .filter(|(d, b)| d.x.abs() < b.x + half.x && d.y.abs() < FAR)
+        .collect();
+    // the first one it would run into
+    let mut from = Vec2::ZERO;
+    let mut met = None;
+    for to in way {
+        let steps = (from.distance(*to) / 30.0).ceil().max(1.0);
+        for k in 1..=steps as usize {
+            let p = from.lerp(*to, k as f32 / steps);
+            if p.length() > FAR {
+                break;
+            }
+            let hit = |(d, b): &&(Vec2, Vec2)| {
+                let gap = (p - *d).abs() - *b;
+                gap.max_element() < half.y + 45.0
+            };
+            met = met.or(row.iter().find(hit));
+        }
+        from = *to;
+    }
+    let side = met?.0.y.signum();
+    let nose = row
+        .iter()
+        .filter(|(d, _)| d.y * side > 0.0)
+        .map(|(d, b)| d.x + b.x)
+        .max_by(f32::total_cmp)?;
+    let ahead = nose + half.y + 60.0;
+    (ahead > 60.0).then_some(ahead)
+}
+
 /// The vehicle under a ray, if any (closest to the camera).
 pub fn pick_vehicle(vehicles: &[Vehicle], origin: Vec3, dir: Vec3) -> Option<u32> {
     let mut best: Option<(f32, u32)> = None;
@@ -1658,6 +1730,21 @@ mod tests {
         // the crew keeps apart as well, and a full row has no place left
         assert_eq!(nth_clear(places(), &lying, 1).unwrap().0.x, 220.0);
         assert!(nth_clear(places(), &lying, 3).is_none());
+    }
+
+    #[test]
+    fn leaves_a_row_straight_ahead() {
+        let half = Vec2::new(200.0, 60.0);
+        let beside = [(Vec2::new(0.0, 230.0), half)];
+        let left = [Vec2::new(300.0, 500.0)];
+        // past the nose of the neighbour, and its own width
+        assert_eq!(clear_of_row(half, &left, beside.into_iter()), Some(320.0));
+        // to the other side, far ahead, or alone: nothing to do
+        let right = [Vec2::new(300.0, -500.0)];
+        assert_eq!(clear_of_row(half, &right, beside.into_iter()), None);
+        let far = [Vec2::new(900.0, 0.0), Vec2::new(900.0, 500.0)];
+        assert_eq!(clear_of_row(half, &far, beside.into_iter()), None);
+        assert_eq!(clear_of_row(half, &left, std::iter::empty()), None);
     }
 
     #[test]
